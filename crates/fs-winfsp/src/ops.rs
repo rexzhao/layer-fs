@@ -254,7 +254,8 @@ pub struct DirOutcome {
 }
 
 /// Pre-encoded, UTF-16-sorted directory listing snapshot (including `.` and `..` for non-root dirs).
-pub type DirListingUtf16 = std::sync::Arc<Vec<(Vec<u16>, NodeInfo)>>;
+/// Uses `Arc<[u16]>` per filename so cached listings share encoded names with zero per-entry heap cloning (Q6).
+pub type DirListingUtf16 = std::sync::Arc<Vec<(std::sync::Arc<[u16]>, NodeInfo)>>;
 
 /// Target node kind requested by an `open_entry` call (derived from WinFsp `FILE_DIRECTORY_FILE` /
 /// `FILE_NON_DIRECTORY_FILE` create options).
@@ -620,23 +621,22 @@ pub trait WorkspaceOps {
     /// [`OpsError::NotFound`] or [`OpsError::NotADirectory`].
     fn read_dir_utf16_cached(&self, dir_id: u64) -> OpsResult<DirListingUtf16> {
         let items = self.read_dir_with_info(dir_id)?;
-        let mut children: Vec<(Vec<u16>, NodeInfo)> = items
+        let mut children: Vec<(std::sync::Arc<[u16]>, NodeInfo)> = items
             .into_iter()
             .map(|(name, info)| {
-                (
-                    String::from_utf8_lossy(&name)
-                        .encode_utf16()
-                        .collect::<Vec<u16>>(),
-                    info,
-                )
+                let wide: Vec<u16> = String::from_utf8_lossy(&name).encode_utf16().collect();
+                (std::sync::Arc::<[u16]>::from(wide), info)
             })
             .collect();
-        children.sort_by(|a, b| a.0.cmp(&b.0));
+        children.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
         if dir_id != crate::ROOT {
             if let Ok(self_info) = self.get_info(dir_id) {
                 let mut entries = Vec::with_capacity(children.len() + 2);
-                entries.push((vec![u16::from(b'.')], self_info.clone()));
-                entries.push((vec![u16::from(b'.'), u16::from(b'.')], self_info));
+                entries.push((std::sync::Arc::from([u16::from(b'.')].as_slice()), self_info.clone()));
+                entries.push((
+                    std::sync::Arc::from([u16::from(b'.'), u16::from(b'.')].as_slice()),
+                    self_info,
+                ));
                 entries.extend(children);
                 return Ok(std::sync::Arc::new(entries));
             }

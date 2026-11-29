@@ -1600,10 +1600,19 @@ fn r4_n7_n9_n10_n11_cached_utf16_listing_sparse_once_dir_error_codes_and_clean_t
         );
         let l2 = backend.read_dir_utf16_cached(dir.file_id).unwrap();
         assert_eq!(backend.cached_sorted_names_ptr(dir.file_id), Some(ptr_sub_1));
+        let a_entry_1 = l1
+            .iter()
+            .find(|(name, _)| String::from_utf16_lossy(name) == "a.txt")
+            .unwrap();
         let a_entry = l2
             .iter()
             .find(|(name, _)| String::from_utf16_lossy(name) == "a.txt")
             .unwrap();
+        // Q6: Cached UTF-16 filename shares the exact same `Arc<[u16]>` allocation!
+        assert!(
+            std::sync::Arc::ptr_eq(&a_entry_1.0, &a_entry.0),
+            "cached UTF-16 filename must share Arc<[u16]> without per-entry cloning"
+        );
         assert_eq!(a_entry.1.size, 11);
 
         // Re-populating `/Other` then creating a file inside `/Sub` invalidates ONLY `/Sub`!

@@ -89,7 +89,7 @@ impl RoConnPool {
 
 type DentryVal = (u64, u8, Vec<u8>);
 
-type CachedSortedNames = Arc<Vec<(Vec<u16>, u64)>>;
+type CachedSortedNames = Arc<Vec<(Arc<[u16]>, u64)>>;
 
 #[derive(Default)]
 struct CachedDir {
@@ -100,92 +100,94 @@ struct CachedDir {
     /// Monotonic generation bumped on every mutation to this directory so concurrent `read_dir`
     /// never overwrites newer mutations or sets `complete = true` from a stale snapshot.
     generation: u64,
-    /// Cached sorted `(utf16_name, child_id)` list for this directory (M2 / N7).
-    /// Invalidated ONLY on dentry mutations in THIS directory, never by file content writes or
-    /// mutations in unrelated directories; live `NodeInfo` is resolved per `child_id` from
-    /// `inode_cache`.
+    /// Cached sorted `(utf16_name, child_id)` list for this directory (M2 / N7 / Q6).
+    /// Uses `Arc<[u16]>` per filename so cached listings share encoded names with zero per-entry
+    /// heap cloning; invalidated ONLY on dentry mutations in THIS directory.
     sorted_names: Option<CachedSortedNames>,
     /// CLOCK reference bit so hot directories (`/`, `Assets/`) survive partial shard eviction.
     referenced: AtomicBool,
 }
 
+/// O(evicted) CLOCK dentry shard backed by a dense `entries` array + `index` HashMap + rotating
+/// `evict_cursor` (Q4), eliminating `HashMap::iter().skip(start)` O(D) eviction pauses.
 #[derive(Default)]
 struct DentryShardMap {
-    dirs: HashMap<u64, CachedDir>,
+    entries: Vec<(u64, CachedDir)>,
+    index: HashMap<u64, usize>,
     total: usize,
     /// Shard-wide mutation counter bumped on every create/mkdir/remove/rename in this shard so
-    /// `read_dir` detects concurrent mutations even for directories not yet in `dirs`.
+    /// `read_dir` detects concurrent mutations even for directories not yet in `entries`.
     mut_gen: u64,
-    /// Rotating CLOCK hand offset so consecutive evictions sweep across the entire `HashMap`
-    /// instead of repeatedly scanning bucket 0.
     evict_cursor: usize,
 }
 
 impl DentryShardMap {
-    /// Two-pass CLOCK eviction with rotating cursor: removes ~25% of cold cached entries by whole
-    /// directory (giving recently accessed directories a second chance and preserving `complete`
-    /// invariants). Runs in linear O(D) time (removes Pass-1 victims before scanning Pass-2).
+    #[inline]
+    fn get(&self, dir_id: u64) -> Option<&CachedDir> {
+        let &slot = self.index.get(&dir_id)?;
+        Some(&self.entries[slot].1)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, dir_id: u64) -> Option<&mut CachedDir> {
+        let &slot = self.index.get(&dir_id)?;
+        Some(&mut self.entries[slot].1)
+    }
+
+    fn get_or_insert_with(&mut self, dir_id: u64, f: impl FnOnce() -> CachedDir) -> &mut CachedDir {
+        if let Some(&slot) = self.index.get(&dir_id) {
+            return &mut self.entries[slot].1;
+        }
+        let slot = self.entries.len();
+        self.entries.push((dir_id, f()));
+        self.index.insert(dir_id, slot);
+        &mut self.entries[slot].1
+    }
+
+    fn insert(&mut self, dir_id: u64, dir: CachedDir) -> Option<CachedDir> {
+        if let Some(&slot) = self.index.get(&dir_id) {
+            return Some(std::mem::replace(&mut self.entries[slot].1, dir));
+        }
+        let slot = self.entries.len();
+        self.entries.push((dir_id, dir));
+        self.index.insert(dir_id, slot);
+        None
+    }
+
+    /// O(evicted) CLOCK eviction by whole directory: scans directly from `evict_cursor` in the
+    /// dense `entries` array, clearing ref bits on hot dirs and swap-removing cold dirs until
+    /// ~25% of cached dentries are freed (preserving `protect_dir` and `complete` invariants).
     fn evict_quarter(&mut self, protect_dir: u64) {
-        let len = self.dirs.len();
-        if len == 0 {
+        if self.entries.is_empty() {
             return;
         }
         let target = (self.total / 4).max(1);
-        let start = self.evict_cursor % len;
         let mut freed = 0usize;
-        let mut scanned = 0usize;
-        let mut to_remove = Vec::new();
-        // Pass 1: collect cold directories starting at `start` (wrapping around), clearing ref bit.
-        for (&dir_id, dir) in self
-            .dirs
-            .iter()
-            .skip(start)
-            .chain(self.dirs.iter().take(start))
-        {
-            scanned += 1;
-            if dir_id == protect_dir {
-                continue;
-            }
-            if dir.referenced.swap(false, Ordering::Relaxed) {
-                continue;
-            }
-            to_remove.push(dir_id);
-            freed += dir.entries.len().max(1);
-            if freed >= target {
-                break;
-            }
-        }
-        for dir_id in to_remove.drain(..) {
-            if let Some(removed) = self.dirs.remove(&dir_id) {
-                self.total = self.total.saturating_sub(removed.entries.len());
-            }
-        }
-        // Pass 2: if everything was hot, evict remaining needed directories from surviving keys.
-        if freed < target && !self.dirs.is_empty() {
-            let start2 = (start + scanned) % self.dirs.len();
-            for (&dir_id, dir) in self
-                .dirs
-                .iter()
-                .skip(start2)
-                .chain(self.dirs.iter().take(start2))
+        let max_steps = self.entries.len().saturating_mul(2).max(1);
+        let mut steps = 0usize;
+        while freed < target && !self.entries.is_empty() && steps < max_steps {
+            steps += 1;
+            let len = self.entries.len();
+            let idx = self.evict_cursor % len;
+            let dir_id = self.entries[idx].0;
+            if dir_id == protect_dir
+                || self.entries[idx].1.referenced.swap(false, Ordering::Relaxed)
             {
-                scanned += 1;
-                if dir_id == protect_dir {
-                    continue;
-                }
-                to_remove.push(dir_id);
-                freed += dir.entries.len().max(1);
-                if freed >= target {
-                    break;
-                }
-            }
-            for dir_id in to_remove {
-                if let Some(removed) = self.dirs.remove(&dir_id) {
-                    self.total = self.total.saturating_sub(removed.entries.len());
+                self.evict_cursor = (idx + 1) % len;
+            } else {
+                self.index.remove(&dir_id);
+                let (_, removed) = self.entries.swap_remove(idx);
+                self.total = self.total.saturating_sub(removed.entries.len());
+                freed += removed.entries.len().max(1);
+                if idx < self.entries.len() {
+                    let moved_id = self.entries[idx].0;
+                    self.index.insert(moved_id, idx);
+                    self.evict_cursor = idx;
+                } else {
+                    self.evict_cursor = 0;
                 }
             }
         }
-        self.evict_cursor = (start + scanned) % self.dirs.len().max(1);
     }
 }
 
@@ -413,8 +415,7 @@ impl DedupWorkspaceBackend {
     pub fn cached_sorted_names_ptr(&self, dir_id: u64) -> Option<usize> {
         let guard = self.dentry_shard(dir_id).read().unwrap();
         guard
-            .dirs
-            .get(&dir_id)
+            .get(dir_id)
             .and_then(|d| d.sorted_names.as_ref().map(|a| Arc::as_ptr(a) as usize))
     }
 
@@ -435,7 +436,7 @@ impl DedupWorkspaceBackend {
         guard.mut_gen = guard.mut_gen.wrapping_add(1);
         let new_gen = guard.mut_gen;
         let added = {
-            let dir = guard.dirs.entry(parent_id).or_default();
+            let dir = guard.get_or_insert_with(parent_id, CachedDir::default);
             dir.generation = new_gen;
             dir.sorted_names = None;
             dir.referenced.store(true, Ordering::Relaxed);
@@ -458,7 +459,7 @@ impl DedupWorkspaceBackend {
     ) {
         let mut guard = self.dentry_shard(parent_id).write().unwrap();
         let mutated = match start_dir_gen {
-            Some(g) => guard.dirs.get(&parent_id).map(|d| d.generation) != Some(g),
+            Some(g) => guard.get(parent_id).map(|d| d.generation) != Some(g),
             None => guard.mut_gen != start_shard_gen,
         };
         if mutated {
@@ -469,7 +470,7 @@ impl DedupWorkspaceBackend {
         }
         let gen = start_dir_gen.unwrap_or(start_shard_gen);
         let added = {
-            let dir = guard.dirs.entry(parent_id).or_insert_with(|| CachedDir {
+            let dir = guard.get_or_insert_with(parent_id, || CachedDir {
                 entries: HashMap::new(),
                 complete: false,
                 generation: gen,
@@ -489,7 +490,7 @@ impl DedupWorkspaceBackend {
         let mut guard = self.dentry_shard(parent_id).write().unwrap();
         guard.mut_gen = guard.mut_gen.wrapping_add(1);
         let new_gen = guard.mut_gen;
-        let removed = if let Some(dir) = guard.dirs.get_mut(&parent_id) {
+        let removed = if let Some(dir) = guard.get_mut(parent_id) {
             dir.generation = new_gen;
             dir.sorted_names = None;
             dir.entries.remove(folded).is_some()
@@ -511,7 +512,7 @@ impl DedupWorkspaceBackend {
     ) -> OpsResult<Option<DentryVal>> {
         let (start_dir_gen, start_shard_gen) = {
             let guard = self.dentry_shard(parent_id).read().unwrap();
-            if let Some(dir) = guard.dirs.get(&parent_id) {
+            if let Some(dir) = guard.get(parent_id) {
                 dir.referenced.store(true, Ordering::Relaxed);
                 if let Some(hit) = dir.entries.get(folded) {
                     return Ok(Some(hit.clone()));
@@ -835,6 +836,7 @@ impl DedupWorkspaceBackend {
             deleted
         };
         self.store.invalidate_chunk_locs(&deleted_chunks);
+        self.note_write_activity(ts);
         inode.size = new_size;
         inode.storage_mode = STORAGE_OVERLAY;
         inode.manifest.clear();
@@ -878,7 +880,7 @@ impl DedupWorkspaceBackend {
         // without touching SQLite or acquiring any write locks!
         {
             let guard = self.dentry_shard(dir_id).read().unwrap();
-            if let Some(dir) = guard.dirs.get(&dir_id) {
+            if let Some(dir) = guard.get(dir_id) {
                 if dir.complete {
                     dir.referenced.store(true, Ordering::Relaxed);
                     let mut keyed = Vec::with_capacity(dir.entries.len());
@@ -919,7 +921,7 @@ impl DedupWorkspaceBackend {
         // concurrent create/mkdir/remove/rename invalidates negative-cache promotion.
         let (start_dir_gen, start_shard_gen) = {
             let guard = self.dentry_shard(dir_id).read().unwrap();
-            let dg = guard.dirs.get(&dir_id).map(|d| d.generation);
+            let dg = guard.get(dir_id).map(|d| d.generation);
             (dg, guard.mut_gen)
         };
 
@@ -1016,20 +1018,20 @@ impl DedupWorkspaceBackend {
         {
             let mut guard = self.dentry_shard(dir_id).write().unwrap();
             let mutated = match start_dir_gen {
-                Some(g) => guard.dirs.get(&dir_id).map(|d| d.generation) != Some(g),
+                Some(g) => guard.get(dir_id).map(|d| d.generation) != Some(g),
                 None => guard.mut_gen != start_shard_gen,
             };
             if !mutated {
                 if guard.total.saturating_add(new_dentries.len()) >= MAX_DENTRY_PER_SHARD {
                     guard.evict_quarter(dir_id);
                 }
-                let prev_len = guard.dirs.get(&dir_id).map_or(0, |d| d.entries.len());
+                let prev_len = guard.get(dir_id).map_or(0, |d| d.entries.len());
                 let mut map = HashMap::with_capacity(new_dentries.len());
                 for (folded, val) in new_dentries {
                     map.insert(folded.into_boxed_slice(), val);
                 }
                 let new_len = map.len();
-                guard.dirs.insert(
+                guard.insert(
                     dir_id,
                     CachedDir {
                         entries: map,
@@ -1446,6 +1448,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                         .create_empty(self.ws_id, child_id)
                         .map_err(map_err)?;
                     self.clear_dirty(child_id);
+                    self.note_write_activity(ts);
                     self.store.put_cached_inode(
                         self.ws_id,
                         Arc::new(CachedInode {
@@ -1705,6 +1708,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             }),
         );
         self.clear_dirty(file_id);
+        self.note_write_activity(ts);
         Ok(())
     }
 
@@ -1735,7 +1739,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
     fn is_dir_empty(&self, dir_id: u64) -> OpsResult<bool> {
         {
             let guard = self.dentry_shard(dir_id).read().unwrap();
-            if let Some(dir) = guard.dirs.get(&dir_id) {
+            if let Some(dir) = guard.get(dir_id) {
                 if !dir.entries.is_empty() {
                     return Ok(false);
                 }
@@ -1812,6 +1816,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         if updated == 0 {
             return Err(OpsError::NotFound);
         }
+        self.note_write_activity(now_ns());
         if let Some(prev) = self.store.get_cached_inode(self.ws_id, file_id) {
             self.store.put_cached_inode(
                 self.ws_id,
@@ -1861,6 +1866,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         if updated == 0 {
             return Err(OpsError::NotFound);
         }
+        self.note_write_activity(now_ns());
         if let Some(prev) = self.store.get_cached_inode(self.ws_id, file_id) {
             self.store.put_cached_inode(
                 self.ws_id,
@@ -2277,12 +2283,24 @@ impl WorkspaceOps for DedupWorkspaceBackend {
     }
 
     fn read_dir_utf16_cached(&self, dir_id: u64) -> OpsResult<fs_winfsp::ops::DirListingUtf16> {
-        // M2 / N7: Per-directory cached sorted `(utf16_name, child_id)` table — zero global
-        // `meta_version` contention and immune to writes in other directories or in-place file
-        // writes! Live `NodeInfo` is resolved per `child_id` directly from RAM `inode_cache`.
+        static DOT_NAME: std::sync::OnceLock<Arc<[u16]>> = std::sync::OnceLock::new();
+        static DOTDOT_NAME: std::sync::OnceLock<Arc<[u16]>> = std::sync::OnceLock::new();
+        let dot = || {
+            Arc::clone(DOT_NAME.get_or_init(|| Arc::from([u16::from(b'.')].as_slice())))
+        };
+        let dotdot = || {
+            Arc::clone(
+                DOTDOT_NAME
+                    .get_or_init(|| Arc::from([u16::from(b'.'), u16::from(b'.')].as_slice())),
+            )
+        };
+
+        // M2 / N7 / Q6: Per-directory cached sorted `(Arc<[u16]>, child_id)` table — zero global
+        // `meta_version` contention, zero per-filename heap allocations on hit, and live `NodeInfo`
+        // resolved per `child_id` directly from RAM `inode_cache`.
         let (cached_names, start_dir_gen, start_shard_gen) = {
             let guard = self.dentry_shard(dir_id).read().unwrap();
-            if let Some(dir) = guard.dirs.get(&dir_id) {
+            if let Some(dir) = guard.get(dir_id) {
                 dir.referenced.store(true, Ordering::Relaxed);
                 let names = if dir.complete {
                     dir.sorted_names.clone()
@@ -2305,13 +2323,13 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                     .map(|c| cached_to_node_info(&c))
                     .or_else(|| self.get_info(dir_id).ok());
                 if let Some(info) = self_info {
-                    out.push((vec![u16::from(b'.')], info.clone()));
-                    out.push((vec![u16::from(b'.'), u16::from(b'.')], info));
+                    out.push((dot(), info.clone()));
+                    out.push((dotdot(), info));
                 }
             }
             for (u16_name, child_id) in names.iter() {
                 if let Some(cached) = self.store.get_cached_inode(self.ws_id, *child_id) {
-                    out.push((u16_name.clone(), cached_to_node_info(&cached)));
+                    out.push((Arc::clone(u16_name), cached_to_node_info(&cached)));
                 } else {
                     all_hit = false;
                     break;
@@ -2323,30 +2341,26 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         }
 
         let items = self.read_dir_inner(dir_id)?;
-        let mut children: Vec<(Vec<u16>, NodeInfo)> = items
+        let mut children: Vec<(Arc<[u16]>, NodeInfo)> = items
             .into_iter()
             .map(|(name, _, info)| {
-                (
-                    String::from_utf8_lossy(&name)
-                        .encode_utf16()
-                        .collect::<Vec<u16>>(),
-                    info,
-                )
+                let wide: Vec<u16> = String::from_utf8_lossy(&name).encode_utf16().collect();
+                (Arc::<[u16]>::from(wide), info)
             })
             .collect();
-        children.sort_by(|a, b| a.0.cmp(&b.0));
+        children.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
 
         let names_arc: CachedSortedNames = Arc::new(
             children
                 .iter()
-                .map(|(u16_name, info)| (u16_name.clone(), info.file_id))
+                .map(|(u16_name, info)| (Arc::clone(u16_name), info.file_id))
                 .collect(),
         );
 
         // Publish per-directory `sorted_names` only if no dentry mutation raced in `dir_id`.
         {
             let mut guard = self.dentry_shard(dir_id).write().unwrap();
-            if let Some(dir) = guard.dirs.get_mut(&dir_id) {
+            if let Some(dir) = guard.get_mut(dir_id) {
                 let unchanged = match start_dir_gen {
                     Some(g) => dir.generation == g,
                     None => dir.generation == start_shard_gen,
@@ -2360,8 +2374,8 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         let entries = if dir_id != ROOT_INODE {
             if let Ok(self_info) = self.get_info(dir_id) {
                 let mut out = Vec::with_capacity(children.len() + 2);
-                out.push((vec![u16::from(b'.')], self_info.clone()));
-                out.push((vec![u16::from(b'.'), u16::from(b'.')], self_info));
+                out.push((dot(), self_info.clone()));
+                out.push((dotdot(), self_info));
                 out.extend(children);
                 out
             } else {

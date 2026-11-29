@@ -54,7 +54,7 @@ pub struct EntryContext {
 
 /// Where the volume answer comes from: configuration set before the mount starts.
 /// One directory entry as the callbacks see it: the name in UTF-16 (what WinFsp wants) and its metadata.
-pub type ListEntry = (Vec<u16>, NodeInfo);
+pub type ListEntry = (std::sync::Arc<[u16]>, NodeInfo);
 
 /// A directory source: `file_id -> entries`.
 pub type Lister = fn(u64) -> Vec<ListEntry>;
@@ -217,19 +217,19 @@ pub unsafe fn read_directory_from(
         let first_real = entries
             .iter()
             .take_while(|(c, _)| {
-                c.as_slice() == [u16::from(b'.')]
-                    || c.as_slice() == [u16::from(b'.'), u16::from(b'.')]
+                c.as_ref() == [u16::from(b'.')]
+                    || c.as_ref() == [u16::from(b'.'), u16::from(b'.')]
             })
             .count();
         if let Some(dot_idx) = entries[..first_real]
             .iter()
-            .position(|(candidate, _)| candidate.as_slice() == name)
+            .position(|(candidate, _)| candidate.as_ref() == name)
         {
             dot_idx + 1
         } else {
             // `entries[first_real..]` is sorted by UTF-16 code units: O(log N) resume!
             let real = &entries[first_real..];
-            match real.binary_search_by(|(candidate, _)| candidate.as_slice().cmp(name)) {
+            match real.binary_search_by(|(candidate, _)| candidate.as_ref().cmp(name)) {
                 Ok(idx) => first_real + idx + 1,
                 Err(ins) => first_real + ins,
             }

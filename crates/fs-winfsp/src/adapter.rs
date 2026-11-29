@@ -53,7 +53,7 @@ impl std::fmt::Debug for AdapterConfig {
 }
 
 /// One directory entry as the callbacks see it.
-pub type ListEntry = (Vec<u16>, NodeInfo);
+pub type ListEntry = (std::sync::Arc<[u16]>, NodeInfo);
 
 /// A backend plus the handle table that gives its operations Windows handle semantics.
 pub struct Adapter<B: WorkspaceOps> {

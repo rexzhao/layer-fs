@@ -211,24 +211,93 @@ impl KnownChunks {
     }
 }
 
+/// O(evicted) CLOCK shard backed by a dense `entries` array + `index` HashMap + rotating `cursor` (Q4).
+/// Direct array indexing + `swap_remove` eliminates `HashMap::iter().skip(start)` O(N) stalls.
 struct ClockShard<K, V, S = std::collections::hash_map::RandomState> {
-    map: HashMap<K, (V, AtomicBool), S>,
+    entries: Vec<(K, V, AtomicBool)>,
+    index: HashMap<K, usize, S>,
     cursor: usize,
 }
 
-impl<K, V, S> ClockShard<K, V, S> {
+impl<K: Eq + std::hash::Hash + Copy, V, S: std::hash::BuildHasher> ClockShard<K, V, S> {
     fn with_hasher(hasher: S) -> Self {
         Self {
-            map: HashMap::with_hasher(hasher),
+            entries: Vec::new(),
+            index: HashMap::with_hasher(hasher),
             cursor: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn get(&self, key: &K) -> Option<(&V, &AtomicBool)> {
+        let &slot = self.index.get(key)?;
+        let (_, val, ref_bit) = &self.entries[slot];
+        Some((val, ref_bit))
+    }
+
+    #[inline]
+    fn get_mut_val(&mut self, key: &K) -> Option<&mut V> {
+        let &slot = self.index.get(key)?;
+        Some(&mut self.entries[slot].1)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn contains_key(&self, key: &K) -> bool {
+        self.index.contains_key(key)
+    }
+
+    fn insert(&mut self, key: K, val: V) {
+        if let Some(&slot) = self.index.get(&key) {
+            self.entries[slot].1 = val;
+            self.entries[slot].2.store(true, Ordering::Relaxed);
+            return;
+        }
+        let slot = self.entries.len();
+        self.entries.push((key, val, AtomicBool::new(true)));
+        self.index.insert(key, slot);
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let slot = self.index.remove(key)?;
+        let (_, removed_val, _) = self.entries.swap_remove(slot);
+        if slot < self.entries.len() {
+            let moved_key = self.entries[slot].0;
+            self.index.insert(moved_key, slot);
+        }
+        Some(removed_val)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.cursor = 0;
+    }
+
+    fn evict_slot(&mut self, idx: usize) {
+        let evicted_key = self.entries[idx].0;
+        self.index.remove(&evicted_key);
+        self.entries.swap_remove(idx);
+        if idx < self.entries.len() {
+            let moved_key = self.entries[idx].0;
+            self.index.insert(moved_key, idx);
+            self.cursor = idx;
+        } else {
+            self.cursor = 0;
         }
     }
 }
 
-impl<K, V> ClockShard<K, V> {
+impl<K: Eq + std::hash::Hash + Copy, V> ClockShard<K, V> {
     fn new() -> Self {
         Self {
-            map: HashMap::new(),
+            entries: Vec::new(),
+            index: HashMap::new(),
             cursor: 0,
         }
     }
@@ -237,125 +306,50 @@ impl<K, V> ClockShard<K, V> {
 type InodeCacheShard = RwLock<ClockShard<(u64, u64), Arc<CachedInode>>>;
 type ChunkLocCacheShard = RwLock<ClockShard<Hash32, ChunkLoc, Hash32BuildHasher>>;
 
-/// CLOCK-style partial eviction with rotating cursor: removes ~25% of unreferenced entries
-/// (giving referenced entries a second chance) starting at `shard.cursor` instead of always
-/// scanning from bucket 0.
+/// O(evicted) CLOCK partial eviction: scans directly from `shard.cursor` in the dense `entries`
+/// array, clearing ref bits on hot entries and swap-removing ~25% cold entries in O(1) each.
 fn clock_evict_quarter<K: Eq + std::hash::Hash + Copy, V, S: std::hash::BuildHasher>(
     shard: &mut ClockShard<K, V, S>,
     limit: usize,
 ) {
-    let len = shard.map.len();
-    if len == 0 {
-        return;
-    }
     let target_remove = (limit / 4).max(1);
-    let start = shard.cursor % len;
-    let mut to_remove: Vec<K> = Vec::with_capacity(target_remove);
-    let mut scanned = 0usize;
-    // Pass 1: evict cold entries (`referenced == false`) from rotating cursor, clear ref bit on hot.
-    for (&k, (_, ref_bit)) in shard
-        .map
-        .iter()
-        .skip(start)
-        .chain(shard.map.iter().take(start))
-    {
-        scanned += 1;
-        if ref_bit.swap(false, Ordering::Relaxed) {
-            continue;
-        }
-        to_remove.push(k);
-        if to_remove.len() >= target_remove {
-            break;
+    let mut removed = 0usize;
+    let max_steps = shard.entries.len().saturating_mul(2).max(1);
+    let mut steps = 0usize;
+    while removed < target_remove && !shard.entries.is_empty() && steps < max_steps {
+        steps += 1;
+        let len = shard.entries.len();
+        let idx = shard.cursor % len;
+        if shard.entries[idx].2.swap(false, Ordering::Relaxed) {
+            shard.cursor = (idx + 1) % len;
+        } else {
+            shard.evict_slot(idx);
+            removed += 1;
         }
     }
-    for k in to_remove.drain(..) {
-        shard.map.remove(&k);
-    }
-    // Pass 2 (if almost everything was hot): evict remaining needed count from surviving keys.
-    if scanned > 0 && shard.map.len() + target_remove > len && !shard.map.is_empty() {
-        let removed_so_far = len.saturating_sub(shard.map.len());
-        let remaining = target_remove.saturating_sub(removed_so_far);
-        if remaining > 0 {
-            let start2 = (start + scanned) % shard.map.len();
-            for &k in shard
-                .map
-                .keys()
-                .skip(start2)
-                .chain(shard.map.keys().take(start2))
-            {
-                scanned += 1;
-                to_remove.push(k);
-                if to_remove.len() >= remaining {
-                    break;
-                }
-            }
-            for k in to_remove {
-                shard.map.remove(&k);
-            }
-        }
-    }
-    shard.cursor = (start + scanned) % shard.map.len().max(1);
 }
 
-/// CLOCK-style partial eviction for `inode_cache` with rotating cursor: removes ~25% of clean
-/// entries, never evicting `dirty == true` entries that carry authoritative unflushed metadata.
+/// O(evicted) CLOCK partial eviction for `inode_cache`: removes ~25% of clean entries,
+/// never evicting `dirty == true` entries that carry authoritative unflushed metadata.
 fn clock_evict_quarter_inodes(
     shard: &mut ClockShard<(u64, u64), Arc<CachedInode>>,
     limit: usize,
 ) {
-    let len = shard.map.len();
-    if len == 0 {
-        return;
-    }
     let target_remove = (limit / 4).max(1);
-    let start = shard.cursor % len;
-    let mut to_remove: Vec<(u64, u64)> = Vec::with_capacity(target_remove);
-    let mut scanned = 0usize;
-    for (&k, (inode, ref_bit)) in shard
-        .map
-        .iter()
-        .skip(start)
-        .chain(shard.map.iter().take(start))
-    {
-        scanned += 1;
-        if inode.dirty {
-            continue;
-        }
-        if ref_bit.swap(false, Ordering::Relaxed) {
-            continue;
-        }
-        to_remove.push(k);
-        if to_remove.len() >= target_remove {
-            break;
+    let mut removed = 0usize;
+    let max_steps = shard.entries.len().saturating_mul(2).max(1);
+    let mut steps = 0usize;
+    while removed < target_remove && !shard.entries.is_empty() && steps < max_steps {
+        steps += 1;
+        let len = shard.entries.len();
+        let idx = shard.cursor % len;
+        if shard.entries[idx].1.dirty || shard.entries[idx].2.swap(false, Ordering::Relaxed) {
+            shard.cursor = (idx + 1) % len;
+        } else {
+            shard.evict_slot(idx);
+            removed += 1;
         }
     }
-    for k in to_remove.drain(..) {
-        shard.map.remove(&k);
-    }
-    let removed_so_far = len.saturating_sub(shard.map.len());
-    let remaining = target_remove.saturating_sub(removed_so_far);
-    if remaining > 0 && !shard.map.is_empty() {
-        let start2 = (start + scanned) % shard.map.len();
-        for (&k, (inode, _)) in shard
-            .map
-            .iter()
-            .skip(start2)
-            .chain(shard.map.iter().take(start2))
-        {
-            scanned += 1;
-            if inode.dirty {
-                continue;
-            }
-            to_remove.push(k);
-            if to_remove.len() >= remaining {
-                break;
-            }
-        }
-        for k in to_remove {
-            shard.map.remove(&k);
-        }
-    }
-    shard.cursor = (start + scanned) % shard.map.len().max(1);
 }
 
 struct ByteBudgetState {
@@ -645,17 +639,17 @@ impl DedupStore {
     /// Looks up a chunk's pack location using the sharded CLOCK RAM cache before falling back to SQLite.
     pub fn resolve_chunk_loc(&self, conn: &Connection, hash: &Hash32) -> Result<Option<ChunkLoc>> {
         let shard = (hash[0] as usize) & (META_CACHE_SHARDS - 1);
-        if let Some((loc, ref_bit)) = self.chunk_loc_cache[shard].read().unwrap().map.get(hash) {
+        if let Some((loc, ref_bit)) = self.chunk_loc_cache[shard].read().unwrap().get(hash) {
             ref_bit.store(true, Ordering::Relaxed);
             return Ok(Some(*loc));
         }
         let loc = get_chunk_loc(conn, hash)?;
         if let Some(found) = loc {
             let mut guard = self.chunk_loc_cache[shard].write().unwrap();
-            if guard.map.len() >= CHUNK_LOC_CACHE_PER_SHARD {
+            if guard.len() >= CHUNK_LOC_CACHE_PER_SHARD {
                 clock_evict_quarter(&mut guard, CHUNK_LOC_CACHE_PER_SHARD);
             }
-            guard.map.insert(*hash, (found, AtomicBool::new(true)));
+            guard.insert(*hash, found);
         }
         Ok(loc)
     }
@@ -664,7 +658,7 @@ impl DedupStore {
     pub fn get_cached_inode(&self, ws_id: u64, inode_id: u64) -> Option<Arc<CachedInode>> {
         let shard = ((ws_id ^ inode_id) as usize) & (META_CACHE_SHARDS - 1);
         let guard = self.inode_cache[shard].read().unwrap();
-        let (inode, ref_bit) = guard.map.get(&(ws_id, inode_id))?;
+        let (inode, ref_bit) = guard.get(&(ws_id, inode_id))?;
         ref_bit.store(true, Ordering::Relaxed);
         Some(Arc::clone(inode))
     }
@@ -673,12 +667,10 @@ impl DedupStore {
     pub fn put_cached_inode(&self, ws_id: u64, inode: Arc<CachedInode>) {
         let shard = ((ws_id ^ inode.inode_id) as usize) & (META_CACHE_SHARDS - 1);
         let mut guard = self.inode_cache[shard].write().unwrap();
-        if guard.map.len() >= INODE_CACHE_PER_SHARD {
+        if guard.len() >= INODE_CACHE_PER_SHARD {
             clock_evict_quarter_inodes(&mut guard, INODE_CACHE_PER_SHARD);
         }
-        guard
-            .map
-            .insert((ws_id, inode.inode_id), (inode, AtomicBool::new(true)));
+        guard.insert((ws_id, inode.inode_id), inode);
     }
 
     /// Marks a cached inode clean (`dirty = false`) once its `(size, written_ns)` has been
@@ -686,7 +678,7 @@ impl DedupStore {
     pub fn clear_inode_dirty(&self, ws_id: u64, inode_id: u64, flushed_size: u64, flushed_ts: i64) {
         let shard = ((ws_id ^ inode_id) as usize) & (META_CACHE_SHARDS - 1);
         let mut guard = self.inode_cache[shard].write().unwrap();
-        if let Some((prev, _)) = guard.map.get_mut(&(ws_id, inode_id)) {
+        if let Some(prev) = guard.get_mut_val(&(ws_id, inode_id)) {
             if prev.dirty && prev.size == flushed_size && prev.written_ns == flushed_ts {
                 let mut clean = (**prev).clone();
                 clean.dirty = false;
@@ -712,11 +704,11 @@ impl DedupStore {
                 continue;
             }
             let mut guard = self.inode_cache[shard_idx].write().unwrap();
-            if guard.map.len().saturating_add(items.len()) >= INODE_CACHE_PER_SHARD {
+            if guard.len().saturating_add(items.len()) >= INODE_CACHE_PER_SHARD {
                 clock_evict_quarter_inodes(&mut guard, INODE_CACHE_PER_SHARD);
             }
             for mut item in items {
-                if let Some((prev, _)) = guard.map.get(&(ws_id, item.inode_id)) {
+                if let Some((prev, _)) = guard.get(&(ws_id, item.inode_id)) {
                     // Authoritative dirty write metadata must never be clobbered by a `read_dir` snapshot.
                     if prev.dirty {
                         continue;
@@ -730,10 +722,7 @@ impl DedupStore {
                         item.chunk_offsets = prev.chunk_offsets.clone();
                     }
                 }
-                guard.map.insert(
-                    (ws_id, item.inode_id),
-                    (Arc::new(item), AtomicBool::new(true)),
-                );
+                guard.insert((ws_id, item.inode_id), Arc::new(item));
             }
         }
     }
@@ -744,7 +733,6 @@ impl DedupStore {
         self.inode_cache[shard]
             .write()
             .unwrap()
-            .map
             .remove(&(ws_id, inode_id));
     }
 
@@ -867,7 +855,7 @@ impl DedupStore {
             if !list.is_empty() {
                 let mut guard = self.chunk_loc_cache[shard_idx].write().unwrap();
                 for h in list {
-                    guard.map.remove(&h);
+                    guard.remove(&h);
                 }
             }
         }
@@ -875,9 +863,7 @@ impl DedupStore {
 
     fn clear_chunk_loc_cache(&self) {
         for shard in &self.chunk_loc_cache {
-            let mut guard = shard.write().unwrap();
-            guard.map.clear();
-            guard.cursor = 0;
+            shard.write().unwrap().clear();
         }
     }
 
@@ -3484,20 +3470,23 @@ mod tests {
     fn clock_evict_quarter_rotates_cursor_and_preserves_hot_entries() {
         let mut shard: ClockShard<u64, u64> = ClockShard::new();
         for i in 0..100u64 {
-            // Mark first 50 entries as hot (`referenced == true`), rest cold.
-            shard.map.insert(i, (i, AtomicBool::new(i < 50)));
+            shard.insert(i, i);
+            if i >= 50 {
+                // Mark upper 50 entries cold (`referenced == false`), keep lower 50 hot.
+                shard.entries[i as usize].2.store(false, Ordering::Relaxed);
+            }
         }
         assert_eq!(shard.cursor, 0);
         clock_evict_quarter(&mut shard, 100);
-        assert_eq!(shard.map.len(), 75);
+        assert_eq!(shard.len(), 75);
         assert!(shard.cursor > 0, "CLOCK eviction hand must advance past 0");
         // All 50 hot entries should survive the first eviction pass.
         for i in 0..50u64 {
-            assert!(shard.map.contains_key(&i), "hot entry {i} must survive pass 1");
+            assert!(shard.contains_key(&i), "hot entry {i} must survive pass 1");
         }
         let prev_cursor = shard.cursor;
         clock_evict_quarter(&mut shard, 100);
-        assert_eq!(shard.map.len(), 50);
+        assert_eq!(shard.len(), 50);
         assert_ne!(shard.cursor, prev_cursor);
     }
 }

@@ -58,7 +58,12 @@ fn info(kind: Kind) -> NodeInfo {
 fn entries(names: &[&str]) -> Vec<ListEntry> {
     names
         .iter()
-        .map(|name| (name.encode_utf16().collect::<Vec<u16>>(), info(Kind::File)))
+        .map(|name| {
+            (
+                std::sync::Arc::from(name.encode_utf16().collect::<Vec<u16>>()),
+                info(Kind::File),
+            )
+        })
         .collect()
 }
 
@@ -227,7 +232,10 @@ fn binary_search_pagination_handles_dots_and_pre_dot_names() {
             } else {
                 Kind::File
             };
-            (n.encode_utf16().collect(), info(kind))
+            (
+                std::sync::Arc::from(n.encode_utf16().collect::<Vec<u16>>()),
+                info(kind),
+            )
         })
         .collect();
 
