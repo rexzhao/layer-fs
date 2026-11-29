@@ -1553,30 +1553,67 @@ fn r4_n7_n9_n10_n11_cached_utf16_listing_sparse_once_dir_error_codes_and_clean_t
         let dir = backend
             .open_entry(&OpsPath::new(b"/Sub"), Disposition::Create, OpenTarget::DirOnly)
             .unwrap();
+        let other_dir = backend
+            .open_entry(&OpsPath::new(b"/Other"), Disposition::Create, OpenTarget::DirOnly)
+            .unwrap();
         let f = backend
             .open_entry(&OpsPath::new(b"/Sub/a.txt"), Disposition::Create, OpenTarget::FileOnly)
             .unwrap();
         backend.write(f.file_id, 0, b"hello").unwrap();
 
-        // N7: Second `read_dir_utf16_cached` returns the exact same `Arc` pointer (O(1) cache hit!).
+        // M2 / N7: Populates per-directory cached sorted UTF-16 `(name, child_id)` table.
         let l1 = backend.read_dir_utf16_cached(dir.file_id).unwrap();
-        let l2 = backend.read_dir_utf16_cached(dir.file_id).unwrap();
-        assert!(
-            std::sync::Arc::ptr_eq(&l1, &l2),
-            "repeated read_dir_utf16_cached with no mutations must return cached Arc"
-        );
+        let _ = backend.read_dir_utf16_cached(other_dir.file_id).unwrap();
+        let ptr_sub_1 = backend
+            .cached_sorted_names_ptr(dir.file_id)
+            .expect("Sub sorted_names must be cached");
+        let ptr_other_1 = backend
+            .cached_sorted_names_ptr(other_dir.file_id)
+            .expect("Other sorted_names must be cached");
         // Includes `.` and `..` plus `a.txt`.
         assert_eq!(l1.len(), 3);
 
-        // Mutating file size bumps `meta_version` and invalidates the cached UTF-16 listing!
+        // M2: Writing to `a.txt` AND creating/writing files in `/Other` MUST NOT invalidate
+        // `/Sub`'s cached `sorted_names`, while `read_dir_utf16_cached(/Sub)` still reflects
+        // the live updated size of `a.txt` directly from `inode_cache`!
         backend.write(f.file_id, 5, b"-world").unwrap();
-        let l3 = backend.read_dir_utf16_cached(dir.file_id).unwrap();
-        assert!(!std::sync::Arc::ptr_eq(&l1, &l3));
-        let a_entry = l3
+        let other_f = backend
+            .open_entry(&OpsPath::new(b"/Other/x.bin"), Disposition::Create, OpenTarget::FileOnly)
+            .unwrap();
+        backend.write(other_f.file_id, 0, b"unrelated").unwrap();
+        assert_eq!(
+            backend.cached_sorted_names_ptr(dir.file_id),
+            Some(ptr_sub_1),
+            "file content writes & sibling dir mutations must NOT invalidate /Sub sorted_names"
+        );
+        assert_eq!(
+            backend.cached_sorted_names_ptr(other_dir.file_id),
+            None,
+            "creating /Other/x.bin must invalidate /Other sorted_names"
+        );
+        let l2 = backend.read_dir_utf16_cached(dir.file_id).unwrap();
+        assert_eq!(backend.cached_sorted_names_ptr(dir.file_id), Some(ptr_sub_1));
+        let a_entry = l2
             .iter()
             .find(|(name, _)| String::from_utf16_lossy(name) == "a.txt")
             .unwrap();
         assert_eq!(a_entry.1.size, 11);
+
+        // Re-populating `/Other` then creating a file inside `/Sub` invalidates ONLY `/Sub`!
+        let _ = backend.read_dir_utf16_cached(other_dir.file_id).unwrap();
+        let ptr_other_2 = backend.cached_sorted_names_ptr(other_dir.file_id).unwrap();
+        assert_ne!(ptr_other_1, 0);
+        let _f2 = backend
+            .open_entry(&OpsPath::new(b"/Sub/b.txt"), Disposition::Create, OpenTarget::FileOnly)
+            .unwrap();
+        assert_eq!(backend.cached_sorted_names_ptr(dir.file_id), None);
+        assert_eq!(
+            backend.cached_sorted_names_ptr(other_dir.file_id),
+            Some(ptr_other_2),
+            "creating /Sub/b.txt must NOT invalidate /Other sorted_names"
+        );
+        let l3 = backend.read_dir_utf16_cached(dir.file_id).unwrap();
+        assert_eq!(l3.len(), 4);
 
         // N9: Large sparse `set_size` extensions work cleanly.
         backend.set_size(f.file_id, 128 * 1024).unwrap();
