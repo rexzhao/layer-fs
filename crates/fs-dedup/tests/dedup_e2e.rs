@@ -1852,3 +1852,82 @@ fn r6_q3_interrupted_import_marker_forces_reverify_and_heals_torn_pack_and_overl
     let fast_again = reopened.import_dir_update(&src, "ws", 2, None).unwrap();
     assert_eq!(fast_again.unchanged_files, 2);
 }
+
+#[test]
+fn r6_q5_verify_reads_config_fsck_verify_packs_and_gc_rejects_corrupt_pack() {
+    let tmp = TempDir::new("r6_q5_verify_packs");
+    let store_dir = tmp.0.join("store");
+    let src = tmp.0.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+
+    let payload_keep = b"Q5-KEEP-CHUNK-0123456789ABCDEF".repeat(1024);
+    let payload_drop = b"Q5-DROP-CHUNK-FEDCBA9876543210".repeat(1024);
+    std::fs::write(src.join("keep.bin"), &payload_keep).unwrap();
+    std::fs::write(src.join("drop.bin"), &payload_drop).unwrap();
+
+    let cfg = StoreConfig {
+        codec: Codec::None,
+        verify_reads: true,
+        ..StoreConfig::default()
+    };
+    let store = DedupStore::init(&store_dir, cfg).unwrap();
+    store.import_dir(&src, "ws", 2, None).unwrap();
+
+    // Clean store passes `fsck --verify-packs` with 0 corrupt chunks.
+    let clean = store.fsck_with_options(false, true).unwrap();
+    assert!(clean.verified_chunks >= 2);
+    assert_eq!(clean.corrupt_chunks, 0);
+
+    // Delete `drop.bin` so pack 1 has ~50% dead bytes (eligible for GC compaction).
+    {
+        let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+        let f = backend
+            .create_or_open(&OpsPath::new(b"/drop.bin"), Disposition::Open)
+            .unwrap();
+        backend.remove_at(0, b"drop.bin", f.file_id).unwrap();
+    }
+
+    // Corrupt 1 payload byte of `keep.bin`'s live chunk in pack 1.
+    let (pack_id, offset) = {
+        let conn = store.open_conn().unwrap();
+        let (pid, off): (i64, i64) = conn
+            .query_row("SELECT pack_id, offset FROM chunks LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        (pid as u64, off as usize)
+    };
+    let pack_file = fs_dedup::pack::pack_path(&store_dir.join("packs"), pack_id);
+    let mut bytes = std::fs::read(&pack_file).unwrap();
+    bytes[offset + 48 + 7] ^= 0xFF;
+    std::fs::write(&pack_file, &bytes).unwrap();
+
+    // 1. `fsck --verify-packs` MUST detect the corrupted chunk!
+    let scrubbed = store.fsck_with_options(false, true).unwrap();
+    assert_eq!(scrubbed.corrupt_chunks, 1);
+
+    // 2. `gc(0)` MUST refuse to silently copy the corrupted chunk into a fresh pack!
+    let gc_err = store.gc(0).unwrap_err();
+    assert!(
+        matches!(gc_err, fs_dedup::Error::Corrupt(_)),
+        "GC must reject corrupt chunk during compaction, got {gc_err:?}"
+    );
+
+    // 3. Reopening with `verify_reads = false` disables per-read BLAKE3 check (while `fsck --verify-packs` still checks).
+    drop(store);
+    DedupStore::update_config(&store_dir, |c| c.verify_reads = false).unwrap();
+    let fast_store = DedupStore::open(&store_dir).unwrap();
+    assert!(!fast_store.config().verify_reads);
+    let backend = DedupWorkspaceBackend::open(fast_store.clone(), "ws").unwrap();
+    let f = backend
+        .create_or_open(&OpsPath::new(b"/keep.bin"), Disposition::Open)
+        .unwrap();
+    let raw = backend.read(f.file_id, 0, payload_keep.len()).unwrap();
+    assert_eq!(raw.len(), payload_keep.len());
+    assert_ne!(raw, payload_keep); // unverified read returned the flipped byte without failing
+    drop(backend);
+    assert_eq!(
+        fast_store.fsck_with_options(false, true).unwrap().corrupt_chunks,
+        1
+    );
+}

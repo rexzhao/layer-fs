@@ -20,6 +20,10 @@ pub const KIND_DIR: u8 = 2;
 pub const STORAGE_CHUNKS: u8 = 0;
 pub const STORAGE_OVERLAY: u8 = 1;
 
+fn default_verify_reads() -> bool {
+    true
+}
+
 /// Persistent store configuration written to `<store>/store.json`.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StoreConfig {
@@ -36,6 +40,10 @@ pub struct StoreConfig {
     /// creating dead pack churn.
     #[serde(default)]
     pub no_dedup: Vec<String>,
+    /// Q5: Verify BLAKE3-256 content digest on uncached `.pack` chunk reads (default: `true`).
+    /// Can be disabled for maximum cold-read throughput while relying on `fsck --verify-packs`.
+    #[serde(default = "default_verify_reads")]
+    pub verify_reads: bool,
 }
 
 impl Default for StoreConfig {
@@ -47,6 +55,7 @@ impl Default for StoreConfig {
             volume_size_bytes: 2 * 1024 * 1024 * 1024 * 1024, // 2 TiB reported virtual volume
             import_exclude: Vec::new(),
             no_dedup: Vec::new(),
+            verify_reads: true,
         }
     }
 }

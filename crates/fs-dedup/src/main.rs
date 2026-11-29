@@ -162,6 +162,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         i += 1;
                     }
+                    "--verify-reads" => {
+                        let raw = args
+                            .get(i + 1)
+                            .ok_or("--verify-reads requires true|false")?;
+                        cfg.verify_reads = raw.parse()?;
+                        i += 2;
+                    }
                     other if other.starts_with('-') => {
                         return Err(format!("unknown option {other:?}").into());
                     }
@@ -198,6 +205,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut add_no_dedup: Vec<String> = Vec::new();
             let mut rm_no_dedup: Vec<String> = Vec::new();
             let mut unity_preset = false;
+            let mut set_verify_reads: Option<bool> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -240,9 +248,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         unity_preset = true;
                         i += 1;
                     }
+                    "--verify-reads" => {
+                        let raw = args
+                            .get(i + 1)
+                            .ok_or("--verify-reads requires true|false")?;
+                        set_verify_reads = Some(raw.parse()?);
+                        i += 2;
+                    }
                     other => {
                         return Err(format!(
-                            "unknown option {other:?}; usage: dedupfs [--store <dir>] config [--add-exclude <pat>] [--rm-exclude <pat>] [--add-no-dedup <pat>] [--rm-no-dedup <pat>] [--unity-preset]"
+                            "unknown option {other:?}; usage: dedupfs [--store <dir>] config [--add-exclude <pat>] [--rm-exclude <pat>] [--add-no-dedup <pat>] [--rm-no-dedup <pat>] [--unity-preset] [--verify-reads true|false]"
                         )
                         .into());
                     }
@@ -253,7 +268,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 || !rm_exclude.is_empty()
                 || !add_no_dedup.is_empty()
                 || !rm_no_dedup.is_empty()
-                || unity_preset;
+                || unity_preset
+                || set_verify_reads.is_some();
             let cfg = if modified {
                 DedupStore::update_config(&store_dir, |cfg| {
                     if unity_preset {
@@ -276,6 +292,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     for p in &rm_no_dedup {
                         cfg.no_dedup.retain(|x| !x.eq_ignore_ascii_case(p));
                     }
+                    if let Some(v) = set_verify_reads {
+                        cfg.verify_reads = v;
+                    }
                 })?
             } else {
                 DedupStore::open(&store_dir)?.config().clone()
@@ -283,6 +302,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("store          : {}", store_dir.display());
             println!("codec          : {}", cfg.codec.as_str());
             println!("pack_target    : {}", fmt_bytes(cfg.pack_target_bytes));
+            println!("verify_reads   : {}", cfg.verify_reads);
             println!("import_exclude : {:?}", cfg.import_exclude);
             println!("no_dedup       : {:?}", cfg.no_dedup);
         }
@@ -607,12 +627,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         "fsck" => {
             let mut fix = false;
+            let mut verify_packs = false;
             for arg in args.iter().skip(1) {
                 match arg.as_str() {
                     "--fix" => fix = true,
+                    "--verify-packs" => verify_packs = true,
                     other => {
                         return Err(format!(
-                            "unexpected argument {other:?}; usage: dedupfs [--store <dir>] fsck [--fix]"
+                            "unexpected argument {other:?}; usage: dedupfs [--store <dir>] fsck [--fix] [--verify-packs]"
                         )
                         .into());
                     }
@@ -620,7 +642,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let store_dir = discover_store(explicit_store.as_deref())?;
             let store = DedupStore::open(&store_dir)?;
-            let sum = store.fsck(fix)?;
+            let sum = store.fsck_with_options(fix, verify_packs)?;
             println!(
                 "fsck ({}): scanned {} files ({} chunk refs, {} stored chunks)",
                 if fix { "fix" } else { "check" },
@@ -635,8 +657,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 sum.orphan_chunks,
                 sum.pack_accounting_fixed,
             );
-            if sum.missing_chunks > 0 {
-                return Err(format!("fsck found {} missing chunk(s)", sum.missing_chunks).into());
+            if verify_packs {
+                println!(
+                    "  verified_chunks={} corrupt_chunks={}",
+                    sum.verified_chunks, sum.corrupt_chunks,
+                );
+            }
+            if sum.missing_chunks > 0 || sum.corrupt_chunks > 0 {
+                return Err(format!(
+                    "fsck found {} missing and {} corrupt chunk(s)",
+                    sum.missing_chunks, sum.corrupt_chunks
+                )
+                .into());
             }
         }
         "mount" => {

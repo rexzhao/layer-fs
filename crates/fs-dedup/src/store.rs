@@ -158,7 +158,7 @@ pub struct GcSummary {
     pub reclaimed_disk_bytes: u64,
 }
 
-/// Summary returned by `fsck`.
+/// Summary returned by `fsck` / `fsck_with_options`.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct FsckSummary {
     pub files_scanned: u64,
@@ -168,6 +168,8 @@ pub struct FsckSummary {
     pub mismatched_refcounts: u64,
     pub orphan_chunks: u64,
     pub pack_accounting_fixed: u64,
+    pub verified_chunks: u64,
+    pub corrupt_chunks: u64,
     pub fixed: bool,
 }
 
@@ -531,7 +533,8 @@ impl DedupStore {
             config.pack_target_bytes,
             next_id,
             cache_bytes,
-        );
+        )
+        .with_verify_reads(config.verify_reads);
         let overlay = OverlayStore::new(root.join("overlay"));
         let inode_locks = (0..INODE_LOCK_STRIPES).map(|_| RwLock::new(())).collect();
         let chunk_loc_cache = (0..META_CACHE_SHARDS)
@@ -3318,6 +3321,13 @@ impl DedupStore {
     /// repairs mismatched `chunks.refcount`, deletes orphan chunks (0 live refs), and recomputes
     /// exact `packs.live_bytes` / `packs.dead_bytes`.
     pub fn fsck(&self, fix: bool) -> Result<FsckSummary> {
+        self.fsck_with_options(fix, false)
+    }
+
+    /// Audits chunk reference counts, pack accounting, and (when `verify_packs == true`) verifies
+    /// every stored chunk in `.pack` files end-to-end (header + decompression + BLAKE3-256) in
+    /// parallel across CPU cores (Q5).
+    pub fn fsck_with_options(&self, fix: bool, verify_packs: bool) -> Result<FsckSummary> {
         let _pack_guard = if fix {
             if let Some(mp) = crate::mount::active_mount_for_store(&self.root) {
                 return Err(Error::Other(format!(
@@ -3456,6 +3466,81 @@ impl DedupStore {
             self.clear_chunk_loc_cache();
         } else {
             tx.finish()?;
+        }
+
+        // Q5: Optional full pack integrity scrub (`fsck --verify-packs`) run outside `self.meta`
+        // lock across worker threads so multi-GiB stores verify at full NVMe + AVX2 speed.
+        if verify_packs {
+            let chunks_to_verify: Vec<(Hash32, ChunkLoc)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT hash, pack_id, offset, raw_len, stored_len, codec FROM chunks ORDER BY pack_id ASC, offset ASC",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u64,
+                        r.get::<_, i64>(3)? as u32,
+                        r.get::<_, i64>(4)? as u32,
+                        r.get::<_, i64>(5)? as u8,
+                    ))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (hb, pack_id, offset, raw_len, stored_len, codec_u8) = row?;
+                    if hb.len() == 32 {
+                        let h: Hash32 = hb.try_into().unwrap();
+                        if let Ok(codec) = Codec::from_u8(codec_u8) {
+                            out.push((
+                                h,
+                                ChunkLoc {
+                                    pack_id,
+                                    offset,
+                                    raw_len,
+                                    stored_len,
+                                    codec,
+                                },
+                            ));
+                        } else {
+                            summary.corrupt_chunks += 1;
+                        }
+                    }
+                }
+                out
+            };
+            drop(conn);
+            if !chunks_to_verify.is_empty() {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(chunks_to_verify.len())
+                    .max(1);
+                let cursor = std::sync::atomic::AtomicUsize::new(0);
+                let verified = AtomicU64::new(0);
+                let corrupt = AtomicU64::new(0);
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let list = &chunks_to_verify;
+                        let cur = &cursor;
+                        let ver = &verified;
+                        let cor = &corrupt;
+                        let packs = &self.packs;
+                        scope.spawn(move || loop {
+                            let idx = cur.fetch_add(1, Ordering::Relaxed);
+                            let Some((hash, loc)) = list.get(idx) else {
+                                break;
+                            };
+                            if packs.verify_chunk(hash, *loc).is_ok() {
+                                ver.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                cor.fetch_add(1, Ordering::Relaxed);
+                            }
+                        });
+                    }
+                });
+                summary.verified_chunks += verified.load(Ordering::Relaxed);
+                summary.corrupt_chunks += corrupt.load(Ordering::Relaxed);
+            }
         }
 
         Ok(summary)

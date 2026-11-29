@@ -359,6 +359,7 @@ pub struct PackStore {
     writer: Mutex<PackWriter>,
     readers: RwLock<ReaderPool>,
     cache: Vec<Mutex<CacheShard>>,
+    verify_reads: bool,
 }
 
 impl PackStore {
@@ -378,7 +379,15 @@ impl PackStore {
             writer: Mutex::new(PackWriter::new(packs_dir, pack_target_bytes, next_pack_id)),
             readers: RwLock::new(ReaderPool::new()),
             cache,
+            verify_reads: true,
         }
+    }
+
+    /// Configures whether uncached `read_chunk()` calls verify BLAKE3-256 checksums (Q5).
+    #[must_use]
+    pub fn with_verify_reads(mut self, verify_reads: bool) -> Self {
+        self.verify_reads = verify_reads;
+        self
     }
 
     fn open_reader(&self, pack_id: u64) -> Result<Arc<ParallelFile>> {
@@ -492,19 +501,24 @@ impl PackStore {
             completed: false,
         };
 
-        let outcome = self.read_chunk_uncached(hash, loc);
+        let outcome = self.read_chunk_uncached(hash, loc, self.verify_reads);
         guard.complete(&outcome);
         outcome
     }
 
     /// Reads and verifies one chunk directly from its `.pack` file (header + decompress + BLAKE3-256),
-    /// bypassing the RAM chunk cache. Used by interrupted-import recovery (Q3) and `fsck --verify-packs`.
+    /// bypassing the RAM chunk cache. Used by interrupted-import recovery (Q3) and `fsck --verify-packs` (Q5).
     pub fn verify_chunk(&self, hash: &Hash32, loc: ChunkLoc) -> Result<()> {
-        let _ = self.read_chunk_uncached(hash, loc)?;
+        let _ = self.read_chunk_uncached(hash, loc, true)?;
         Ok(())
     }
 
-    fn read_chunk_uncached(&self, hash: &Hash32, loc: ChunkLoc) -> Result<Arc<[u8]>> {
+    fn read_chunk_uncached(
+        &self,
+        hash: &Hash32,
+        loc: ChunkLoc,
+        verify_checksum: bool,
+    ) -> Result<Arc<[u8]>> {
         let file = self.open_reader(loc.pack_id)?;
         let total_len = RECORD_HEADER_BYTES + loc.stored_len as usize;
         let mut record = vec![0u8; total_len];
@@ -528,9 +542,8 @@ impl PackStore {
         }
 
         let raw = decompress_chunk_arc(codec, &record[RECORD_HEADER_BYTES..], raw_len as usize)?;
-        // R2-8: Verify BLAKE3-256 content digest on uncached pack reads (4-8 GB/s with AVX2)
-        // so silent pack file bit-rot or truncated writes fail loudly instead of returning garbage.
-        if crate::chunker::blake3_hash(&raw) != *hash {
+        // R2-8 / Q5: Verify BLAKE3-256 content digest on uncached pack reads when enabled.
+        if verify_checksum && crate::chunker::blake3_hash(&raw) != *hash {
             return Err(Error::Corrupt(format!(
                 "chunk payload checksum mismatch in pack {} at offset {}",
                 loc.pack_id, loc.offset
@@ -539,20 +552,36 @@ impl PackStore {
         Ok(raw)
     }
 
-    /// Reads raw on-disk stored bytes (still compressed) for pack GC compaction without re-compressing.
+    /// Reads raw on-disk stored bytes (still compressed) for pack GC compaction without re-compressing,
+    /// verifying decompression + BLAKE3-256 digest first so GC never silently copies corrupt data (Q5).
     pub fn read_stored_payload(&self, hash: &Hash32, loc: ChunkLoc) -> Result<Vec<u8>> {
         let file = self.open_reader(loc.pack_id)?;
         let total_len = RECORD_HEADER_BYTES + loc.stored_len as usize;
         let mut record = vec![0u8; total_len];
         file.read_exact_at(loc.offset, &mut record)?;
         let magic = u32::from_le_bytes(record[0..4].try_into().unwrap());
-        if magic != RECORD_MAGIC || &record[16..48] != hash {
+        let codec = Codec::from_u8(record[4])?;
+        let raw_len = u32::from_le_bytes(record[8..12].try_into().unwrap());
+        let stored_len = u32::from_le_bytes(record[12..16].try_into().unwrap());
+        if magic != RECORD_MAGIC
+            || raw_len != loc.raw_len
+            || stored_len != loc.stored_len
+            || &record[16..48] != hash
+        {
             return Err(Error::Corrupt(format!(
                 "corrupt record during GC in pack {} at offset {}",
                 loc.pack_id, loc.offset
             )));
         }
-        Ok(record[RECORD_HEADER_BYTES..].to_vec())
+        let stored = &record[RECORD_HEADER_BYTES..];
+        let raw = decompress_chunk_arc(codec, stored, raw_len as usize)?;
+        if crate::chunker::blake3_hash(&raw) != *hash {
+            return Err(Error::Corrupt(format!(
+                "chunk payload checksum mismatch during GC in pack {} at offset {}",
+                loc.pack_id, loc.offset
+            )));
+        }
+        Ok(stored.to_vec())
     }
 
     /// Evicts any cached open reader handle and deletes pack `pack_id` from disk.
