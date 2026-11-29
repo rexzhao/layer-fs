@@ -199,22 +199,45 @@ pub struct DedupWorkspaceBackend {
     reserved_inode_end: AtomicU64,
 }
 
+/// Runs `PRAGMA wal_checkpoint(TRUNCATE)` and returns `true` ONLY when SQLite reports
+/// `busy == 0` AND every WAL frame was checkpointed (`log >= 0 && log == checkpointed`).
+/// Note: `execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")` returns `Ok` even when `busy == 1`!
+fn wal_checkpoint_truncate_complete(conn: &Connection) -> bool {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })
+    .is_ok_and(|(busy, log, checkpointed)| busy == 0 && log >= 0 && log == checkpointed)
+}
+
 impl Drop for DedupWorkspaceBackend {
     fn drop(&mut self) {
-        // N11: Flush dirty overlay sizes AND checkpoint/truncate WAL into `meta.sqlite` BEFORE
-        // writing and `sync_all()`-ing `.clean`, so a power loss can never leave `.clean` on disk
-        // while SQLite metadata is still un-synced in the WAL.
+        // M3 / N11: Flush dirty overlay sizes AND verify a complete `wal_checkpoint(TRUNCATE)`
+        // (`busy == 0 && log == checkpointed`) BEFORE writing and `sync_all()`-ing `"clean"`, so a
+        // blocked checkpoint or power loss can never leave a clean marker while WAL frames remain.
         if self.flush_all_dirty().is_err() {
             return;
         }
+        *self.checkpoint_conn.lock().unwrap() = None;
         let checkpoint_ok = {
             let conn = self.store.lock_meta();
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").is_ok()
+            // Cap checkpoint wait to 500ms so an external reader holding a WAL snapshot cannot
+            // stall unmount for the full 30s SQLite `busy_timeout`; on busy, leave marker `"dirty"`.
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+            let ok = wal_checkpoint_truncate_complete(&conn);
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(30));
+            ok
         };
         if !checkpoint_ok {
             return;
         }
         let marker = self.store.overlay().clean_marker_path(self.ws_id);
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         if let Ok(mut file) = std::fs::File::create(&marker) {
             use std::io::Write as _;
             if file.write_all(b"clean").is_ok() {
@@ -278,10 +301,20 @@ impl DedupWorkspaceBackend {
             let _ = conn.execute_batch("PRAGMA wal_autocheckpoint = 0;");
             let ws_id = find_workspace_id(&conn, ws_name)?;
 
-            // Check clean-shutdown marker: skip per-overlay stat sweep when previous session exited cleanly.
+            // M3: Check clean-shutdown marker content (`"clean"`), then durably overwrite it with
+            // `"dirty"` + `sync_all()` instead of `remove_file()` (whose directory entry update is
+            // not fsynced on Windows and could resurrect `"clean"` after a crash).
             let marker = store.overlay().clean_marker_path(ws_id);
-            let was_clean = marker.exists();
-            let _ = std::fs::remove_file(&marker);
+            let was_clean = std::fs::read(&marker).is_ok_and(|b| b == b"clean");
+            if let Some(parent) = marker.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(mut file) = std::fs::File::create(&marker) {
+                use std::io::Write as _;
+                if file.write_all(b"dirty").is_ok() {
+                    let _ = file.sync_all();
+                }
+            }
             if !was_clean {
                 reconcile_overlay_sizes(&mut conn, &store, ws_id)?;
             }

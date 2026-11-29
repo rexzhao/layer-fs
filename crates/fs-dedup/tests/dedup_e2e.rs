@@ -1211,8 +1211,11 @@ fn r3_clean_marker_cached_read_dir_noop_basic_info_and_wal_checkpoint() {
     let ws_id = {
         let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
         let ws_id = backend.ws_id();
-        // Clean marker must NOT exist while workspace is mounted/open.
-        assert!(!store.overlay().clean_marker_path(ws_id).exists());
+        // M3: Marker is durably overwritten with `"dirty"` while workspace is mounted/open.
+        assert_eq!(
+            std::fs::read(store.overlay().clean_marker_path(ws_id)).unwrap(),
+            b"dirty"
+        );
 
         let dir_id = backend.mkdir(&OpsPath::new(b"/dir")).unwrap();
         for i in 0..5 {
@@ -1257,12 +1260,18 @@ fn r3_clean_marker_cached_read_dir_noop_basic_info_and_wal_checkpoint() {
         ws_id
     };
 
-    // Dropping the backend cleanly must write the `.clean` marker.
-    assert!(store.overlay().clean_marker_path(ws_id).exists());
+    // Dropping the backend cleanly must write `"clean"` to the marker.
+    assert_eq!(
+        std::fs::read(store.overlay().clean_marker_path(ws_id)).unwrap(),
+        b"clean"
+    );
 
-    // Reopening consumes/removes the `.clean` marker and skips reconcile cleanly.
+    // Reopening overwrites the marker with `"dirty"` + sync_all and skips reconcile cleanly.
     let reopened = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
-    assert!(!store.overlay().clean_marker_path(ws_id).exists());
+    assert_eq!(
+        std::fs::read(store.overlay().clean_marker_path(ws_id)).unwrap(),
+        b"dirty"
+    );
     let dir_id = reopened.open_dir(&OpsPath::new(b"/dir")).unwrap();
     assert_eq!(reopened.read_dir_with_info(dir_id).unwrap().len(), 5);
     drop(reopened);
@@ -1593,8 +1602,11 @@ fn r4_n7_n9_n10_n11_cached_utf16_listing_sparse_once_dir_error_codes_and_clean_t
         ws_id
     };
 
-    // N11: After clean Drop, `.clean` marker exists AND WAL was truncated to 0 bytes.
-    assert!(store.overlay().clean_marker_path(ws_id).exists());
+    // N11 / M3: After clean Drop, `.clean` marker contains `"clean"` AND WAL was truncated to 0 bytes.
+    assert_eq!(
+        std::fs::read(store.overlay().clean_marker_path(ws_id)).unwrap(),
+        b"clean"
+    );
     let wal_path = store_dir.join("meta.sqlite-wal");
     if wal_path.exists() {
         assert_eq!(
@@ -1603,4 +1615,90 @@ fn r4_n7_n9_n10_n11_cached_utf16_listing_sparse_once_dir_error_codes_and_clean_t
             "WAL must be truncated before writing .clean marker"
         );
     }
+}
+
+#[test]
+fn r5_m1_m3_m6_dedup_duplicate_spill_accounting_and_blocked_checkpoint_clean_marker() {
+    let tmp = TempDir::new("r5_m1_m3_m6");
+    let store_dir = tmp.0.join("store");
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    store.create_workspace("ws").unwrap();
+
+    // 1. M6: Two identical ~5 MiB incompressible files (> DEDUP_MAX_BUFFER_BYTES = 4 MiB) in
+    //    the SAME dedup batch both speculatively spill identical chunks into `.pack`.
+    //    `packs.live_bytes + dead_bytes` must stay 100% exact (`pack_accounting_fixed == 0`).
+    let mut big = vec![0u8; 5 * 1024 * 1024];
+    let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+    for chunk in big.chunks_exact_mut(8) {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        chunk.copy_from_slice(&rng.to_le_bytes());
+    }
+    {
+        let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+        let f1 = backend
+            .create_or_open(&OpsPath::new(b"/big_a.bin"), Disposition::Create)
+            .unwrap();
+        backend.write(f1.file_id, 0, &big).unwrap();
+        let f2 = backend
+            .create_or_open(&OpsPath::new(b"/big_b.bin"), Disposition::Create)
+            .unwrap();
+        backend.write(f2.file_id, 0, &big).unwrap();
+        backend.flush().unwrap();
+    }
+
+    let dsum = store.dedup_workspace(Some("ws"), 0, |_, _| false).unwrap();
+    assert_eq!(dsum.deduped_files, 2);
+    let check = store.fsck(false).unwrap();
+    assert_eq!(check.missing_chunks, 0);
+    assert_eq!(check.mismatched_refcounts, 0);
+    assert_eq!(check.orphan_chunks, 0);
+    assert_eq!(
+        check.pack_accounting_fixed, 0,
+        "duplicate speculative spills in the same dedup batch must be accounted in dead_bytes"
+    );
+
+    // 2. M3: Hold an active SQLite read transaction on another connection so
+    //    `PRAGMA wal_checkpoint(TRUNCATE)` returns `busy == 1` during backend `Drop`.
+    //    The marker MUST remain `"dirty"` (never falsely marked `"clean"`).
+    let ws_id = {
+        let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+        let ws_id = backend.ws_id();
+        assert_eq!(
+            std::fs::read(store.overlay().clean_marker_path(ws_id)).unwrap(),
+            b"dirty"
+        );
+        // Pin an older WAL read snapshot on a separate RO connection BEFORE writing new frames.
+        let ro_blocker = store.open_readonly_conn().unwrap();
+        ro_blocker.execute_batch("BEGIN DEFERRED;").unwrap();
+        let _: i64 = ro_blocker
+            .query_row("SELECT COUNT(*) FROM inodes", [], |r| r.get(0))
+            .unwrap();
+
+        // Create a new file so WAL has uncheckpointed frames newer than `ro_blocker`'s snapshot.
+        let f3 = backend
+            .create_or_open(&OpsPath::new(b"/wal_pinned.txt"), Disposition::Create)
+            .unwrap();
+        backend.write(f3.file_id, 0, b"pinned-wal-frame").unwrap();
+        backend.flush().unwrap();
+
+        // Drop `backend` while `ro_blocker` still holds its read transaction!
+        drop(backend);
+        assert_eq!(
+            std::fs::read(store.overlay().clean_marker_path(ws_id)).unwrap(),
+            b"dirty",
+            "blocked wal_checkpoint(TRUNCATE) must NOT write clean marker"
+        );
+
+        ro_blocker.execute_batch("COMMIT;").unwrap();
+        ws_id
+    };
+
+    // Reopen + clean drop without any blocker must now truncate WAL and write `"clean"`.
+    {
+        let _backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+    }
+    assert_eq!(
+        std::fs::read(store.overlay().clean_marker_path(ws_id)).unwrap(),
+        b"clean"
+    );
 }

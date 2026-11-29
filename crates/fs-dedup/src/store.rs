@@ -2402,7 +2402,7 @@ impl DedupStore {
 
         // Persists any speculative pack spills from a skipped/aborted dedup candidate into
         // `packs` with their exact `dead_bytes` so `gc()` can always reclaim them cleanly.
-        let record_aborted_spills = |written_locs: &HashMap<Hash32, ChunkLoc>,
+        let record_aborted_spills = |written_locs: &[ChunkLoc],
                                      pack_updates: &mut Vec<(u64, u64, bool)>|
          -> Result<()> {
             if written_locs.is_empty() && pack_updates.is_empty() {
@@ -2414,7 +2414,7 @@ impl DedupStore {
                 pack_updates.extend(pw.take_pack_updates());
             }
             let mut dead_by_pack: HashMap<u64, u64> = HashMap::new();
-            for loc in written_locs.values() {
+            for loc in written_locs {
                 let rec = RECORD_HEADER_BYTES as u64 + u64::from(loc.stored_len);
                 *dead_by_pack.entry(loc.pack_id).or_insert(0) += rec;
             }
@@ -2434,10 +2434,11 @@ impl DedupStore {
             Ok(())
         };
 
-        // N2: Batch candidates so we call `pw.sync_data()` ONCE and commit ONE `synchronous = FULL`
-        // SQLite transaction per batch (up to 64 files / 16 MiB), keeping foreground `meta` stalls
-        // rare and doing ALL disk reads, compression, and pack writes outside `self.meta.lock()`.
-        const DEDUP_BATCH_MAX_FILES: usize = 64;
+        // M1 / N2: Batch up to 16 candidates / 16 MiB so `pw.sync_data()` and `synchronous = FULL`
+        // SQLite commits are amortized, while doing ALL pack writes, `sync_data()`, and manifest
+        // encoding OUTSIDE inode stripe write locks! Stripe locks are held ONLY for the final
+        // re-check + SQLite commit + overlay unlink window (~1.5% of stripes max).
+        const DEDUP_BATCH_MAX_FILES: usize = 16;
         const DEDUP_BATCH_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
         struct PreparedDedup {
@@ -2463,29 +2464,14 @@ impl DedupStore {
                 return Ok(());
             }
 
-            // Acquire all needed per-inode stripe locks in strictly ascending stripe index order
-            // so batch locking is deadlock-free against single-stripe foreground threads.
-            let mut stripe_indices: Vec<usize> = batch
-                .iter()
-                .map(|c| {
-                    ((c.ws_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ c.inode_id) as usize)
-                        & (INODE_LOCK_STRIPES - 1)
-                })
-                .collect();
-            stripe_indices.sort_unstable();
-            stripe_indices.dedup();
-            let _stripe_guards: Vec<std::sync::RwLockWriteGuard<'_, ()>> = stripe_indices
-                .iter()
-                .map(|&idx| self.inode_locks[idx].write().unwrap())
-                .collect();
-
-            // Filter busy or changed candidates BEFORE writing packs / touching `self.meta`.
+            // Phase A (OUTSIDE all inode stripe locks & `self.meta`):
+            // Pre-filter already-busy or changed candidates before writing pack payloads.
             let mut survivors: Vec<PreparedDedup> = Vec::with_capacity(batch.len());
-            let mut aborted_locs: HashMap<Hash32, ChunkLoc> = HashMap::new();
+            let mut aborted_locs: Vec<ChunkLoc> = Vec::new();
             let mut aborted_pack_updates: Vec<(u64, u64, bool)> = Vec::new();
             for item in batch.drain(..) {
                 if is_busy(item.ws_id, item.inode_id) {
-                    aborted_locs.extend(item.written_locs);
+                    aborted_locs.extend(item.written_locs.into_values());
                     aborted_pack_updates.extend(item.pack_updates);
                     summary.skipped_busy += 1;
                     continue;
@@ -2499,7 +2485,7 @@ impl DedupStore {
                         && cur.size == item.actual_len
                 });
                 if !valid {
-                    aborted_locs.extend(item.written_locs);
+                    aborted_locs.extend(item.written_locs.into_values());
                     aborted_pack_updates.extend(item.pack_updates);
                     summary.skipped_changed += 1;
                     continue;
@@ -2514,14 +2500,23 @@ impl DedupStore {
                 return Ok(());
             }
 
-            // Consolidate written chunk locations and pack updates across the whole batch,
-            // deduplicating newly compressed chunks shared by multiple files in the same batch.
+            // Consolidate written chunk locations and pack updates across the whole batch.
+            // M6: If two files in the same batch both speculatively spilled the same chunk (>4 MiB),
+            // preserve the discarded duplicate `ChunkLoc` in `duplicate_dead_locs` so `packs.dead_bytes`
+            // accounts for every byte written to `.pack`.
             let mut batch_written_locs: HashMap<Hash32, ChunkLoc> = HashMap::new();
+            let mut duplicate_dead_locs: Vec<ChunkLoc> = Vec::new();
             let mut batch_pack_updates: Vec<(u64, u64, bool)> = Vec::new();
             let mut any_new_blobs = false;
             for item in &mut survivors {
                 for (h, loc) in item.written_locs.drain() {
-                    batch_written_locs.entry(h).or_insert(loc);
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        batch_written_locs.entry(h)
+                    {
+                        e.insert(loc);
+                    } else {
+                        duplicate_dead_locs.push(loc);
+                    }
                 }
                 batch_pack_updates.append(&mut item.pack_updates);
                 if !item.new_blobs.is_empty() {
@@ -2529,8 +2524,9 @@ impl DedupStore {
                 }
             }
 
-            // Append all remaining buffered chunks for the batch & `sync_data()` ONCE outside `meta`.
-            if any_new_blobs || !batch_written_locs.is_empty() {
+            // Append all remaining buffered chunks for the batch & `sync_data()` ONCE — completely
+            // OUTSIDE inode stripe locks and `self.meta.lock()` so foreground I/O never stalls.
+            if any_new_blobs || !batch_written_locs.is_empty() || !duplicate_dead_locs.is_empty() {
                 let mut pw = self.packs.writer();
                 for item in &mut survivors {
                     for (hash, codec, raw_len, stored) in item.new_blobs.drain(..) {
@@ -2547,20 +2543,53 @@ impl DedupStore {
                 batch_pack_updates.extend(pw.take_pack_updates());
             }
 
-            // Pre-encode manifests & build per-hash recovery spans outside `self.meta.lock()`.
+            // Pre-encode manifests outside all locks.
             let manifests: Vec<Vec<u8>> = survivors
                 .iter()
                 .map(|item| encode_manifest(&item.entries))
                 .collect();
 
-            // Commit the entire batch in ONE `PRAGMA synchronous = FULL` SQLite transaction.
-            // If any reused chunk was concurrently deleted before `meta` was locked, drop `meta`
-            // FIRST, re-read/compress/append/sync outside `meta`, and retry!
-            let committed_indices: Vec<usize> = loop {
+            // Pre-compute ascending stripe lock indices for the survivor set (deadlock-free
+            // against single-stripe foreground threads).
+            let mut stripe_indices: Vec<usize> = survivors
+                .iter()
+                .map(|c| {
+                    ((c.ws_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ c.inode_id) as usize)
+                        & (INODE_LOCK_STRIPES - 1)
+                })
+                .collect();
+            stripe_indices.sort_unstable();
+            stripe_indices.dedup();
+
+            // Phase B (Minimal critical section):
+            // Acquire stripe locks ONLY for: busy/metadata re-check + ONE `synchronous = FULL`
+            // SQLite commit + committed overlay unlink. On the rare `missing_to_recover` retry
+            // path, drop BOTH `meta` and stripe locks before re-reading/compressing/appending/syncing.
+            let mut dropped_on_retry = vec![false; survivors.len()];
+            loop {
+                let stripe_guards: Vec<std::sync::RwLockWriteGuard<'_, ()>> = stripe_indices
+                    .iter()
+                    .map(|&idx| self.inode_locks[idx].write().unwrap())
+                    .collect();
+
+                let mut skipped_busy_pass = 0u64;
+                let mut skipped_changed_pass = 0u64;
                 let mut missing_to_recover: Vec<(Hash32, usize, u64, u32)> = Vec::new();
                 let mut committed_out: Vec<usize> = Vec::new();
-                let mut extra_aborted_locs: HashMap<Hash32, ChunkLoc> = HashMap::new();
                 let mut retry_needed = false;
+
+                // Re-check busy status under stripe locks (foreground may have opened/written
+                // during Phase A pack writes).
+                let mut non_busy_idx: Vec<usize> = Vec::with_capacity(survivors.len());
+                for (i, item) in survivors.iter().enumerate() {
+                    if dropped_on_retry[i] {
+                        skipped_changed_pass += 1;
+                    } else if is_busy(item.ws_id, item.inode_id) {
+                        skipped_busy_pass += 1;
+                    } else {
+                        non_busy_idx.push(i);
+                    }
+                }
 
                 {
                     let mut conn = self.meta.lock().unwrap();
@@ -2568,9 +2597,10 @@ impl DedupStore {
                     let tx_res: Result<()> = (|| {
                         let tx = conn.transaction()?;
 
-                        // Authoritative re-check of each survivor inside the write transaction.
-                        let mut valid_idx: Vec<usize> = Vec::with_capacity(survivors.len());
-                        for (i, item) in survivors.iter().enumerate() {
+                        // Authoritative re-check of each non-busy survivor inside the write tx.
+                        let mut valid_idx: Vec<usize> = Vec::with_capacity(non_busy_idx.len());
+                        for &i in &non_busy_idx {
+                            let item = &survivors[i];
                             let cur = load_inode(&tx, item.ws_id, item.inode_id)?;
                             let ok = cur.as_ref().is_some_and(|c| {
                                 c.storage_mode == STORAGE_OVERLAY
@@ -2582,7 +2612,7 @@ impl DedupStore {
                             if ok {
                                 valid_idx.push(i);
                             } else {
-                                summary.skipped_changed += 1;
+                                skipped_changed_pass += 1;
                             }
                         }
 
@@ -2619,13 +2649,16 @@ impl DedupStore {
                             let loc = batch_written_locs.remove(&hash);
                             upsert_chunk_ref(&tx, &hash, loc, add)?;
                         }
-                        // Any leftover `batch_written_locs` belonging to dropped survivors become dead_bytes.
-                        for (h, loc) in batch_written_locs.drain() {
-                            extra_aborted_locs.insert(h, loc);
-                        }
-                        if !extra_aborted_locs.is_empty() {
+
+                        // Account ALL unused pre-written pack bytes (both dropped survivors' chunks
+                        // and duplicate speculative spills) in `packs.dead_bytes`.
+                        if !batch_written_locs.is_empty() || !duplicate_dead_locs.is_empty() {
                             let mut dead_by_pack: HashMap<u64, u64> = HashMap::new();
-                            for loc in extra_aborted_locs.values() {
+                            for loc in batch_written_locs
+                                .drain()
+                                .map(|(_, loc)| loc)
+                                .chain(duplicate_dead_locs.iter().copied())
+                            {
                                 let rec = RECORD_HEADER_BYTES as u64 + u64::from(loc.stored_len);
                                 *dead_by_pack.entry(loc.pack_id).or_insert(0) += rec;
                             }
@@ -2662,39 +2695,60 @@ impl DedupStore {
                 }
 
                 if retry_needed {
-                    // Recover missing chunks completely OUTSIDE `self.meta.lock()`!
+                    // Drop stripe locks BEFORE disk I/O + compression + pack append + `sync_data()`.
+                    drop(stripe_guards);
                     let mut pw = self.packs.writer();
+                    let mut wrote_any = false;
                     for (hash, idx, off, rlen) in missing_to_recover {
                         if batch_written_locs.contains_key(&hash) {
                             continue;
                         }
-                        let ov_file = File::open(&survivors[idx].loose_path)?;
                         let mut raw = vec![0u8; rlen as usize];
-                        crate::pack::read_exact_at(&ov_file, off, &mut raw)?;
+                        let read_ok = File::open(&survivors[idx].loose_path)
+                            .ok()
+                            .and_then(|ov_file| {
+                                crate::pack::read_exact_at(&ov_file, off, &mut raw).ok()
+                            })
+                            .is_some()
+                            && blake3_hash(&raw) == hash;
+                        if !read_ok {
+                            // Overlay file was concurrently modified or removed while unlocked;
+                            // drop this survivor on the retry pass cleanly.
+                            dropped_on_retry[idx] = true;
+                            continue;
+                        }
                         let (codec, stored) = compress_chunk(self.config.codec, &raw)?;
                         let loc = pw.append(&hash, codec, rlen, &stored)?;
                         batch_written_locs.insert(hash, loc);
                         survivors[idx].added_unique += u64::from(rlen);
                         survivors[idx].added_stored += stored.len() as u64;
+                        wrote_any = true;
                     }
-                    pw.sync_data()?;
-                    batch_pack_updates.extend(pw.take_pack_updates());
+                    if wrote_any {
+                        pw.sync_data()?;
+                        batch_pack_updates.extend(pw.take_pack_updates());
+                    }
                     continue;
                 }
 
-                break committed_out;
-            };
+                // M6: Apply per-pass skip counts ONLY ONCE after `tx.commit()` succeeds!
+                summary.skipped_busy += skipped_busy_pass;
+                summary.skipped_changed += skipped_changed_pass;
 
-            // Delete loose overlay files & invalidate cached inodes ONLY AFTER durable FULL commit!
-            for idx in committed_indices {
-                let item = &survivors[idx];
-                let _ = self.overlay.remove_file(item.ws_id, item.inode_id);
-                self.invalidate_inode(item.ws_id, item.inode_id);
-                summary.deduped_files += 1;
-                summary.raw_bytes += item.actual_len;
-                summary.new_unique_bytes += item.added_unique;
-                summary.stored_bytes += item.added_stored;
-                summary.reclaimed_overlay_bytes += item.actual_len;
+                // Delete loose overlay files & invalidate cached inodes while STILL holding
+                // `stripe_guards` so a concurrent foreground CoW cannot race with our unlink.
+                for idx in committed_out {
+                    let item = &survivors[idx];
+                    let _ = self.overlay.remove_file(item.ws_id, item.inode_id);
+                    self.invalidate_inode(item.ws_id, item.inode_id);
+                    summary.deduped_files += 1;
+                    summary.raw_bytes += item.actual_len;
+                    summary.new_unique_bytes += item.added_unique;
+                    summary.stored_bytes += item.added_stored;
+                    summary.reclaimed_overlay_bytes += item.actual_len;
+                }
+                drop(stripe_guards);
+                break;
             }
             Ok(())
         };
@@ -2770,7 +2824,8 @@ impl DedupStore {
                 match read_res {
                     Ok(len) => actual_len = len,
                     Err(_) => {
-                        record_aborted_spills(&written_locs, &mut pack_updates)?;
+                        let locs: Vec<ChunkLoc> = written_locs.into_values().collect();
+                        record_aborted_spills(&locs, &mut pack_updates)?;
                         summary.skipped_changed += 1;
                         continue;
                     }
