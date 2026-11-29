@@ -1931,3 +1931,105 @@ fn r6_q5_verify_reads_config_fsck_verify_packs_and_gc_rejects_corrupt_pack() {
         1
     );
 }
+
+#[test]
+fn r7_r1_r3_store_wide_unsealed_scrub_and_epoch_scoped_update_recovery() {
+    let tmp = TempDir::new("r7_r1_r3");
+    let store_dir = tmp.0.join("store");
+    let src1 = tmp.0.join("src1");
+    let src2 = tmp.0.join("src2");
+    std::fs::create_dir_all(&src1).unwrap();
+    std::fs::create_dir_all(&src2).unwrap();
+
+    // 1. Epoch 1: clean import of `old_clean.bin` into `ws1`.
+    let old_payload = b"R3-EPOCH1-OLD-CLEAN-FILE-0123456789".repeat(512);
+    std::fs::write(src1.join("old_clean.bin"), &old_payload).unwrap();
+
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    let s1 = store.import_dir(&src1, "ws1", 2, None).unwrap();
+    let ws1_id = s1.ws_id;
+
+    // 2. Epoch 2: `--update` adds `new_torn.bin` into `ws1`.
+    let torn_payload = b"R1-R3-SHARED-TORN-CHUNK-9876543210".repeat(1024);
+    std::fs::write(src1.join("new_torn.bin"), &torn_payload).unwrap();
+    let s2 = store.import_dir_update(&src1, "ws1", 2, None).unwrap();
+    assert_eq!(s2.unchanged_files, 1);
+    assert_eq!(s2.files, 2);
+
+    // Simulate power loss of Epoch 2 in `ws1`:
+    // - Mark `import_state(ws1, 1, epoch_of_new_torn)`
+    // - Corrupt `new_torn.bin`'s chunk payload inside the unsealed pack!
+    let (pack_id, offset, epoch2) = {
+        let conn = store.open_conn().unwrap();
+        let (ep2, manifest): (i64, Vec<u8>) = conn
+            .query_row(
+                "SELECT i.import_epoch, i.manifest
+                 FROM dentries d JOIN inodes i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
+                 WHERE d.ws_id = ?1 AND d.display_name = X'6E65775F746F726E2E62696E'",
+                rusqlite::params![ws1_id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(ep2 > 0);
+        let first_hash = &manifest[..32];
+        let (pid, off): (i64, i64) = conn
+            .query_row(
+                "SELECT pack_id, offset FROM chunks WHERE hash = ?1",
+                rusqlite::params![first_hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO import_state (ws_id, in_progress, epoch) VALUES (?1, 1, ?2)",
+            rusqlite::params![ws1_id as i64, ep2],
+        )
+        .unwrap();
+        (pid as u64, off as usize, ep2)
+    };
+    let pack_file = fs_dedup::pack::pack_path(&store_dir.join("packs"), pack_id);
+    let mut pack_bytes = std::fs::read(&pack_file).unwrap();
+    pack_bytes[offset + 48 + 3] ^= 0xFF;
+    std::fs::write(&pack_file, &pack_bytes).unwrap();
+
+    // 3. R1: Import into a DIFFERENT workspace `ws2` containing the EXACT same `torn_payload`
+    //    (using the ALREADY-open store handle without even restarting!).
+    //    `import_dir` into `ws2` MUST scrub the unsealed pack first, evict the corrupt chunk,
+    //    and write a fresh valid copy instead of silently reusing the broken chunk!
+    std::fs::write(src2.join("copy_of_torn.bin"), &torn_payload).unwrap();
+    let ws2_sum = store.import_dir(&src2, "ws2", 2, None).unwrap();
+    assert_eq!(ws2_sum.files, 1);
+
+    // `ws2`'s file must read back 100% intact!
+    {
+        let b2 = DedupWorkspaceBackend::open(store.clone(), "ws2").unwrap();
+        let f = b2
+            .create_or_open(&OpsPath::new(b"/copy_of_torn.bin"), Disposition::Open)
+            .unwrap();
+        assert_eq!(
+            b2.read(f.file_id, 0, torn_payload.len()).unwrap(),
+            torn_payload
+        );
+    }
+
+    // 4. R3 + R1: Now run recovery `import --update` on `ws1`:
+    //    - `old_clean.bin` (epoch 1 < epoch2) MUST be fast-skipped (`unchanged_files == 1`)!
+    //    - `new_torn.bin` (epoch 2 >= epoch2) MUST be re-verified (`updated_files == 1`)!
+    //    - Cross-workspace refcount for `torn_payload` MUST be exact (2: ws1 + ws2)!
+    assert!(epoch2 > 0);
+    let healed = store.import_dir_update(&src1, "ws1", 2, None).unwrap();
+    assert_eq!(
+        healed.unchanged_files, 1,
+        "R3: unchanged file from earlier clean epoch must keep fast-skip"
+    );
+    assert_eq!(
+        healed.updated_files, 1,
+        "R3: file from interrupted epoch must be re-verified"
+    );
+
+    let check = store.fsck_with_options(false, true).unwrap();
+    assert_eq!(check.missing_chunks, 0);
+    assert_eq!(check.mismatched_refcounts, 0);
+    assert_eq!(check.orphan_chunks, 0);
+    assert_eq!(check.pack_accounting_fixed, 0);
+    assert_eq!(check.corrupt_chunks, 0);
+}

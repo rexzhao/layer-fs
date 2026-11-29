@@ -776,23 +776,165 @@ impl DedupStore {
         self.packs.writer().sync_from_db(db_next, unsealed)
     }
 
-    /// Replays any durably queued `pending_chunk_releases` when no active writer holds `pack.lock`.
+    /// Replays any durably queued `pending_chunk_releases` AND scrubs unsealed packs if ANY
+    /// workspace has an interrupted `import_state` row when no active writer holds `pack.lock` (R1).
     fn recover_pending_releases_if_idle(&self) -> Result<()> {
-        let has_pending: bool = {
+        let (has_pending, has_interrupted): (bool, bool) = {
             let conn = self.meta.lock().unwrap();
-            conn.query_row("SELECT 1 FROM pending_chunk_releases LIMIT 1", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .optional()?
-            .is_some()
+            let pending = conn
+                .query_row("SELECT 1 FROM pending_chunk_releases LIMIT 1", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .optional()?
+                .is_some();
+            let interrupted = conn
+                .query_row(
+                    "SELECT 1 FROM import_state WHERE in_progress != 0 LIMIT 1",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some();
+            (pending, interrupted)
         };
-        if !has_pending {
+        if !has_pending && !has_interrupted {
             return Ok(());
         }
         let Some(_guard) = self.try_acquire_pack_write_lock()? else {
             return Ok(());
         };
-        self.replay_pending_releases_locked()
+        if has_pending {
+            self.replay_pending_releases_locked()?;
+        }
+        if has_interrupted {
+            self.scrub_unsealed_packs_if_interrupted_locked()?;
+        }
+        Ok(())
+    }
+
+    /// R1: Store-wide interrupted-import scrub (caller MUST hold `pack.lock`).
+    ///
+    /// Whenever ANY workspace has `import_state.in_progress != 0`, verifies every chunk stored in
+    /// unsealed packs (`packs.sealed = 0` — sealed packs were already `sync_data()`'d in
+    /// `seal_active()`), evicts any corrupt/truncated chunks from `chunks`, accounts their bytes
+    /// into `packs.dead_bytes`, and records their hashes in `evicted_corrupt_chunks` so:
+    /// - Neither another workspace's `import` nor offline `dedup` can ever silently reuse a torn chunk,
+    /// - A subsequent recovery `import --update` skips stale old refs for evicted chunks cleanly!
+    fn scrub_unsealed_packs_if_interrupted_locked(&self) -> Result<()> {
+        let has_interrupted: bool = {
+            let conn = self.meta.lock().unwrap();
+            conn.query_row(
+                "SELECT 1 FROM import_state WHERE in_progress != 0 LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some()
+        };
+        if !has_interrupted {
+            return Ok(());
+        }
+
+        let unsealed_chunks: Vec<(Hash32, ChunkLoc)> = {
+            let conn = self.meta.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT c.hash, c.pack_id, c.offset, c.raw_len, c.stored_len, c.codec
+                 FROM chunks c
+                 JOIN packs p ON p.pack_id = c.pack_id
+                 WHERE p.sealed = 0",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                    r.get::<_, i64>(3)? as u32,
+                    r.get::<_, i64>(4)? as u32,
+                    r.get::<_, i64>(5)? as u8,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (hb, pack_id, offset, raw_len, stored_len, codec_u8) = row?;
+                if hb.len() == 32 {
+                    if let Ok(codec) = Codec::from_u8(codec_u8) {
+                        let h: Hash32 = hb.try_into().unwrap();
+                        out.push((
+                            h,
+                            ChunkLoc {
+                                pack_id,
+                                offset,
+                                raw_len,
+                                stored_len,
+                                codec,
+                            },
+                        ));
+                    }
+                }
+            }
+            out
+        };
+        if unsealed_chunks.is_empty() {
+            return Ok(());
+        }
+
+        let mut corrupt_chunks: Vec<(Hash32, ChunkLoc)> = Vec::new();
+        for (hash, loc) in unsealed_chunks {
+            if self.packs.verify_chunk(&hash, loc).is_err() {
+                corrupt_chunks.push((hash, loc));
+            }
+        }
+        if corrupt_chunks.is_empty() {
+            return Ok(());
+        }
+
+        let mut dead_by_pack: HashMap<u64, u64> = HashMap::new();
+        let mut hashes = Vec::with_capacity(corrupt_chunks.len());
+        {
+            let mut conn = self.meta.lock().unwrap();
+            let tx = conn.transaction()?;
+            {
+                let mut del = tx.prepare_cached("DELETE FROM chunks WHERE hash = ?1")?;
+                let mut ins_evicted = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO evicted_corrupt_chunks (hash) VALUES (?1)",
+                )?;
+                for &(hash, loc) in &corrupt_chunks {
+                    if del.execute(params![hash.as_slice()])? > 0 {
+                        ins_evicted.execute(params![hash.as_slice()])?;
+                        let rec = RECORD_HEADER_BYTES as u64 + u64::from(loc.stored_len);
+                        *dead_by_pack.entry(loc.pack_id).or_insert(0) += rec;
+                        hashes.push(hash);
+                    }
+                }
+                let mut upd_pack = tx.prepare_cached(
+                    "UPDATE packs
+                     SET live_bytes = MAX(0, live_bytes - ?1),
+                         dead_bytes = dead_bytes + ?1
+                     WHERE pack_id = ?2",
+                )?;
+                for (pid, dead) in dead_by_pack {
+                    upd_pack.execute(params![dead as i64, pid as i64])?;
+                }
+            }
+            tx.commit()?;
+        }
+        self.invalidate_chunk_locs(&hashes);
+        Ok(())
+    }
+
+    /// Loads all hashes currently recorded in `evicted_corrupt_chunks`.
+    fn load_evicted_corrupt_chunks(&self) -> Result<HashSet<Hash32>> {
+        let conn = self.meta.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT hash FROM evicted_corrupt_chunks")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut set = HashSet::new();
+        for r in rows {
+            let bytes = r?;
+            if bytes.len() == 32 {
+                set.insert(bytes.try_into().unwrap());
+            }
+        }
+        Ok(set)
     }
 
     /// Applies and clears all rows in `pending_chunk_releases` (caller MUST hold `pack.lock`).
@@ -1339,121 +1481,55 @@ impl DedupStore {
             )));
         }
         let _pack_guard = self.acquire_pack_write_lock()?;
-        // Complete any pending releases from a previously interrupted import before starting.
+        // Complete any pending releases and scrub any unsealed packs left over from ANY workspace's
+        // interrupted import BEFORE loading `KnownChunks` (R1).
         self.replay_pending_releases_locked()?;
+        self.scrub_unsealed_packs_if_interrupted_locked()?;
 
-        // Q3: Check whether a prior import into `ws_id` was interrupted (e.g. power loss before
-        // final pack/overlay `sync_data` + `PRAGMA synchronous = FULL`), then durably record
-        // `import_state.in_progress = 1` under `synchronous = FULL` BEFORE writing any files.
-        let was_interrupted: bool = {
+        // Q3 / R3: Check whether a prior import into THIS `ws_id` was interrupted, and determine
+        // its unverified `epoch` floor (`interrupted_epoch_floor`):
+        // - `None`: prior import finished cleanly -> normal `(size, mtime, attrs)` fast-skip.
+        // - `Some(0)`: legacy/unknown interrupted epoch -> conservatively re-verify all files.
+        // - `Some(floor > 0)`: re-verify ONLY files with `import_epoch >= floor` (R3)!
+        // If recovering from a crash, preserve `floor` in `import_state.epoch` until this import
+        // finishes cleanly so back-to-back crashes never lose track of earlier unverified epochs!
+        let (interrupted_epoch_floor, current_epoch): (Option<i64>, i64) = {
             let mut conn = self.meta.lock().unwrap();
-            let prev: bool = conn
+            let prev_floor: Option<i64> = conn
                 .query_row(
-                    "SELECT in_progress FROM import_state WHERE ws_id = ?1",
+                    "SELECT epoch FROM import_state WHERE ws_id = ?1 AND in_progress != 0",
                     params![ws_id as i64],
                     |r| r.get::<_, i64>(0),
                 )
-                .optional()?
-                .is_some_and(|v| v != 0);
+                .optional()?;
+            let max_existing_epoch: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(import_epoch), 0) FROM inodes WHERE ws_id = ?1",
+                    params![ws_id as i64],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0);
+            let cur_ep = now_ns()
+                .max(1)
+                .max(max_existing_epoch.saturating_add(1))
+                .max(prev_floor.unwrap_or(0).saturating_add(1));
+            let persisted_floor = prev_floor.unwrap_or(cur_ep);
             let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
             let mark_res: Result<()> = (|| {
                 let tx = conn.transaction()?;
                 tx.execute(
-                    "INSERT OR REPLACE INTO import_state (ws_id, in_progress) VALUES (?1, 1)",
-                    params![ws_id as i64],
+                    "INSERT OR REPLACE INTO import_state (ws_id, in_progress, epoch) VALUES (?1, 1, ?2)",
+                    params![ws_id as i64, persisted_floor],
                 )?;
                 tx.commit()?;
                 Ok(())
             })();
             let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
             mark_res?;
-            prev
+            (prev_floor, cur_ep)
         };
 
-        // Q3 recovery: If the previous import crashed mid-flight, any chunks written to an unsealed
-        // pack (`sealed = 0`) might have unsynced/torn bytes on disk (sealed packs were already
-        // `sync_data()`'d in `seal_active()`). Verify all chunks in unsealed packs and evict any
-        // corrupt/truncated ones from `chunks` BEFORE loading `KnownChunks`, so `--update`
-        // automatically re-writes them cleanly from the host source directory!
-        let mut evicted_corrupt_set: HashSet<Hash32> = HashSet::new();
-        if is_update && was_interrupted {
-            let unsealed_chunks: Vec<(Hash32, ChunkLoc)> = {
-                let conn = self.meta.lock().unwrap();
-                let mut stmt = conn.prepare(
-                    "SELECT c.hash, c.pack_id, c.offset, c.raw_len, c.stored_len, c.codec
-                     FROM chunks c
-                     JOIN packs p ON p.pack_id = c.pack_id
-                     WHERE p.sealed = 0",
-                )?;
-                let rows = stmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, Vec<u8>>(0)?,
-                        r.get::<_, i64>(1)? as u64,
-                        r.get::<_, i64>(2)? as u64,
-                        r.get::<_, i64>(3)? as u32,
-                        r.get::<_, i64>(4)? as u32,
-                        r.get::<_, i64>(5)? as u8,
-                    ))
-                })?;
-                let mut out = Vec::new();
-                for row in rows {
-                    let (hb, pack_id, offset, raw_len, stored_len, codec_u8) = row?;
-                    if hb.len() == 32 {
-                        if let Ok(codec) = Codec::from_u8(codec_u8) {
-                            let h: Hash32 = hb.try_into().unwrap();
-                            out.push((
-                                h,
-                                ChunkLoc {
-                                    pack_id,
-                                    offset,
-                                    raw_len,
-                                    stored_len,
-                                    codec,
-                                },
-                            ));
-                        }
-                    }
-                }
-                out
-            };
-            let mut corrupt_chunks: Vec<(Hash32, ChunkLoc)> = Vec::new();
-            for (hash, loc) in unsealed_chunks {
-                if self.packs.verify_chunk(&hash, loc).is_err() {
-                    corrupt_chunks.push((hash, loc));
-                }
-            }
-            if !corrupt_chunks.is_empty() {
-                let mut dead_by_pack: HashMap<u64, u64> = HashMap::new();
-                let mut hashes = Vec::with_capacity(corrupt_chunks.len());
-                {
-                    let mut conn = self.meta.lock().unwrap();
-                    let tx = conn.transaction()?;
-                    {
-                        let mut del = tx.prepare_cached("DELETE FROM chunks WHERE hash = ?1")?;
-                        for &(hash, loc) in &corrupt_chunks {
-                            if del.execute(params![hash.as_slice()])? > 0 {
-                                let rec = RECORD_HEADER_BYTES as u64 + u64::from(loc.stored_len);
-                                *dead_by_pack.entry(loc.pack_id).or_insert(0) += rec;
-                                hashes.push(hash);
-                                evicted_corrupt_set.insert(hash);
-                            }
-                        }
-                        let mut upd_pack = tx.prepare_cached(
-                            "UPDATE packs
-                             SET live_bytes = MAX(0, live_bytes - ?1),
-                                 dead_bytes = dead_bytes + ?1
-                             WHERE pack_id = ?2",
-                        )?;
-                        for (pid, dead) in dead_by_pack {
-                            upd_pack.execute(params![dead as i64, pid as i64])?;
-                        }
-                    }
-                    tx.commit()?;
-                }
-                self.invalidate_chunk_locs(&hashes);
-            }
-        }
-        let evicted_corrupt = Arc::new(evicted_corrupt_set);
+        let evicted_corrupt = Arc::new(self.load_evicted_corrupt_chunks()?);
 
         struct ExistingChild {
             display_name: Vec<u8>,
@@ -1463,6 +1539,7 @@ impl DedupStore {
             written_ns: i64,
             attributes: u32,
             storage_mode: u8,
+            import_epoch: i64,
         }
 
         struct ImportFileJob {
@@ -1978,8 +2055,8 @@ impl DedupStore {
 
                     {
                         let mut ins_inode = tx.prepare_cached(
-                            "INSERT OR REPLACE INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                            "INSERT OR REPLACE INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay, import_epoch)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                         )?;
                         let mut ins_dentry = tx.prepare_cached(
                             "INSERT OR REPLACE INTO dentries (ws_id, parent_id, folded_name, display_name, child_id, kind)
@@ -2010,6 +2087,7 @@ impl DedupStore {
                                 manifest_blob.as_slice(),
                                 dirty_since,
                                 i64::from(item.pinned_overlay),
+                                current_epoch,
                             ])?;
                             ins_dentry.execute(params![
                                 ws_id as i64,
@@ -2130,7 +2208,7 @@ impl DedupStore {
                     flush_dirs(&mut pending_dirs)?;
                     let ro = walker_ro_conn.as_ref().unwrap();
                     let mut stmt = ro.prepare_cached(
-                        "SELECT d.folded_name, d.display_name, d.child_id, d.kind, i.size, i.written_ns, i.attributes, i.storage_mode
+                        "SELECT d.folded_name, d.display_name, d.child_id, d.kind, i.size, i.written_ns, i.attributes, i.storage_mode, i.import_epoch
                          FROM dentries d
                          JOIN inodes i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
                          WHERE d.ws_id = ?1 AND d.parent_id = ?2",
@@ -2146,6 +2224,7 @@ impl DedupStore {
                                 written_ns: r.get(5)?,
                                 attributes: r.get::<_, i64>(6)? as u32,
                                 storage_mode: r.get::<_, i64>(7)? as u8,
+                                import_epoch: r.get(8)?,
                             },
                         ))
                     })?;
@@ -2318,7 +2397,16 @@ impl DedupStore {
                         let mut replacing_mode = None;
                         let inode_id = if let Some(p) = prev {
                             if p.kind == KIND_FILE {
-                                if !was_interrupted
+                                // R3: On recovery from an interrupted import, only re-verify files
+                                // written during or after the interrupted epoch (`import_epoch >= floor`,
+                                // or all files if legacy `floor == 0`). Unchanged files from earlier
+                                // already-synced epochs keep their O(1) size/mtime fast-skip!
+                                let file_suspect = match interrupted_epoch_floor {
+                                    None => false,
+                                    Some(0) => true,
+                                    Some(floor) => p.import_epoch >= floor,
+                                };
+                                if !file_suspect
                                     && p.size == meta.len()
                                     && p.written_ns == written_ns
                                     && p.attributes == attrs
@@ -2512,6 +2600,14 @@ impl DedupStore {
                     "DELETE FROM import_state WHERE ws_id = ?1",
                     params![ws_id as i64],
                 )?;
+                let remaining_interrupted: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM import_state WHERE in_progress != 0",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if remaining_interrupted == 0 {
+                    tx.execute("DELETE FROM evicted_corrupt_chunks", [])?;
+                }
                 tx.commit()?;
                 Ok(())
             })();
@@ -2620,6 +2716,9 @@ impl DedupStore {
         }
 
         let _pack_guard = self.acquire_pack_write_lock()?;
+        // R1: Before reusing any existing chunks during dedup, scrub unsealed packs if ANY
+        // workspace has an interrupted import so dedup never references torn/corrupt chunks!
+        self.scrub_unsealed_packs_if_interrupted_locked()?;
 
         // Open a dedicated read-only connection so path resolution and chunk existence checks
         // never contend with `self.meta` write locks during background dedup.
@@ -3125,6 +3224,9 @@ impl DedupStore {
             )));
         }
         let _pack_guard = self.acquire_pack_write_lock()?;
+        // R1: Before reusing any existing chunks during dedup, scrub unsealed packs if ANY
+        // workspace has an interrupted import so dedup never references torn/corrupt chunks!
+        self.scrub_unsealed_packs_if_interrupted_locked()?;
         // Apply any pending deferred releases before scanning live/dead pack accounting.
         self.replay_pending_releases_locked()?;
         // Seal any active writer pack first so pack boundaries stay clean.

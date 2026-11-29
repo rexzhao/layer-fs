@@ -223,6 +223,7 @@ CREATE TABLE IF NOT EXISTS inodes (
     manifest       BLOB NOT NULL,
     dirty_since_ns INTEGER NOT NULL,
     pinned_overlay INTEGER NOT NULL,
+    import_epoch   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (ws_id, inode_id)
 ) WITHOUT ROWID;
 
@@ -250,7 +251,12 @@ CREATE TABLE IF NOT EXISTS pending_chunk_releases (
 
 CREATE TABLE IF NOT EXISTS import_state (
     ws_id       INTEGER PRIMARY KEY,
-    in_progress INTEGER NOT NULL
+    in_progress INTEGER NOT NULL,
+    epoch       INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS evicted_corrupt_chunks (
+    hash        BLOB PRIMARY KEY
 ) WITHOUT ROWID;
 "#;
 
@@ -270,6 +276,15 @@ pub fn open_meta_connection(path: &Path) -> Result<Connection> {
          PRAGMA foreign_keys = OFF;",
     )?;
     conn.execute_batch(SCHEMA_SQL)?;
+    // Forward-compatible schema migrations for existing stores created before R3/R1.
+    let _ = conn.execute(
+        "ALTER TABLE inodes ADD COLUMN import_epoch INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE import_state ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     conn.set_prepared_statement_cache_capacity(64);
     Ok(conn)
 }
