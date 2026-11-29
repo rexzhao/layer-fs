@@ -520,7 +520,16 @@ impl PackStore {
             )));
         }
 
-        decompress_chunk_arc(codec, &record[RECORD_HEADER_BYTES..], raw_len as usize)
+        let raw = decompress_chunk_arc(codec, &record[RECORD_HEADER_BYTES..], raw_len as usize)?;
+        // R2-8: Verify BLAKE3-256 content digest on uncached pack reads (4-8 GB/s with AVX2)
+        // so silent pack file bit-rot or truncated writes fail loudly instead of returning garbage.
+        if crate::chunker::blake3_hash(&raw) != *hash {
+            return Err(Error::Corrupt(format!(
+                "chunk payload checksum mismatch in pack {} at offset {}",
+                loc.pack_id, loc.offset
+            )));
+        }
+        Ok(raw)
     }
 
     /// Reads raw on-disk stored bytes (still compressed) for pack GC compaction without re-compressing.
@@ -588,6 +597,46 @@ mod tests {
                 });
             }
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_8_read_chunk_detects_corrupted_payload_bytes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "dedupfs_r2_8_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = PackStore::open(dir.clone(), 16 * 1024 * 1024, 1, 1024 * 1024);
+
+        let payload = b"integrity-verified-pack-chunk-payload-0123456789ABCDEF".repeat(32);
+        let hash = crate::chunker::blake3_hash(&payload);
+        let loc = {
+            let mut pw = store.writer();
+            let loc = pw
+                .append(&hash, Codec::None, payload.len() as u32, &payload)
+                .unwrap();
+            pw.flush().unwrap();
+            loc
+        };
+
+        // Flip 1 byte in the stored payload inside pack 1 (leaving record header intact!).
+        let pack_file = pack_path(&dir, loc.pack_id);
+        let mut bytes = std::fs::read(&pack_file).unwrap();
+        let flip_idx = loc.offset as usize + RECORD_HEADER_BYTES + 17;
+        bytes[flip_idx] ^= 0xFF;
+        std::fs::write(&pack_file, &bytes).unwrap();
+
+        let err = store.read_chunk(&hash, loc).unwrap_err();
+        assert!(
+            matches!(err, Error::Corrupt(ref msg) if msg.contains("checksum mismatch")),
+            "expected Corrupt checksum mismatch, got {err:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -204,35 +204,62 @@ impl KnownChunks {
         self.shards[idx].read().unwrap().contains(hash)
     }
 
-    fn insert_batch(&self, hashes: impl IntoIterator<Item = Hash32>) {
-        let mut by_shard: [Vec<Hash32>; KNOWN_SHARDS] = std::array::from_fn(|_| Vec::new());
-        for h in hashes {
-            by_shard[(h[0] as usize) & (KNOWN_SHARDS - 1)].push(h);
-        }
-        for (idx, list) in by_shard.into_iter().enumerate() {
-            if !list.is_empty() {
-                let mut guard = self.shards[idx].write().unwrap();
-                for h in list {
-                    guard.insert(h);
-                }
-            }
+    #[inline]
+    fn insert_one(&self, hash: Hash32) {
+        let idx = (hash[0] as usize) & (KNOWN_SHARDS - 1);
+        self.shards[idx].write().unwrap().insert(hash);
+    }
+}
+
+struct ClockShard<K, V, S = std::collections::hash_map::RandomState> {
+    map: HashMap<K, (V, AtomicBool), S>,
+    cursor: usize,
+}
+
+impl<K, V, S> ClockShard<K, V, S> {
+    fn with_hasher(hasher: S) -> Self {
+        Self {
+            map: HashMap::with_hasher(hasher),
+            cursor: 0,
         }
     }
 }
 
-type InodeCacheShard = RwLock<HashMap<(u64, u64), (Arc<CachedInode>, AtomicBool)>>;
-type ChunkLocCacheShard = RwLock<HashMap<Hash32, (ChunkLoc, AtomicBool), Hash32BuildHasher>>;
+impl<K, V> ClockShard<K, V> {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            cursor: 0,
+        }
+    }
+}
 
-/// CLOCK-style partial eviction: removes ~25% of unreferenced entries (giving referenced
-/// entries a second chance) instead of wiping the entire shard with `clear()`.
+type InodeCacheShard = RwLock<ClockShard<(u64, u64), Arc<CachedInode>>>;
+type ChunkLocCacheShard = RwLock<ClockShard<Hash32, ChunkLoc, Hash32BuildHasher>>;
+
+/// CLOCK-style partial eviction with rotating cursor: removes ~25% of unreferenced entries
+/// (giving referenced entries a second chance) starting at `shard.cursor` instead of always
+/// scanning from bucket 0.
 fn clock_evict_quarter<K: Eq + std::hash::Hash + Copy, V, S: std::hash::BuildHasher>(
-    map: &mut HashMap<K, (V, AtomicBool), S>,
+    shard: &mut ClockShard<K, V, S>,
     limit: usize,
 ) {
+    let len = shard.map.len();
+    if len == 0 {
+        return;
+    }
     let target_remove = (limit / 4).max(1);
+    let start = shard.cursor % len;
     let mut to_remove: Vec<K> = Vec::with_capacity(target_remove);
-    // Pass 1: evict cold entries (`referenced == false`), clear ref bit on hot entries.
-    for (&k, (_, ref_bit)) in map.iter() {
+    let mut scanned = 0usize;
+    // Pass 1: evict cold entries (`referenced == false`) from rotating cursor, clear ref bit on hot.
+    for (&k, (_, ref_bit)) in shard
+        .map
+        .iter()
+        .skip(start)
+        .chain(shard.map.iter().take(start))
+    {
+        scanned += 1;
         if ref_bit.swap(false, Ordering::Relaxed) {
             continue;
         }
@@ -241,29 +268,56 @@ fn clock_evict_quarter<K: Eq + std::hash::Hash + Copy, V, S: std::hash::BuildHas
             break;
         }
     }
-    // Pass 2 (if almost everything was hot): evict remaining needed count.
-    if to_remove.len() < target_remove {
-        for &k in map.keys() {
-            to_remove.push(k);
-            if to_remove.len() >= target_remove {
-                break;
+    for k in to_remove.drain(..) {
+        shard.map.remove(&k);
+    }
+    // Pass 2 (if almost everything was hot): evict remaining needed count from surviving keys.
+    if scanned > 0 && shard.map.len() + target_remove > len && !shard.map.is_empty() {
+        let removed_so_far = len.saturating_sub(shard.map.len());
+        let remaining = target_remove.saturating_sub(removed_so_far);
+        if remaining > 0 {
+            let start2 = (start + scanned) % shard.map.len();
+            for &k in shard
+                .map
+                .keys()
+                .skip(start2)
+                .chain(shard.map.keys().take(start2))
+            {
+                scanned += 1;
+                to_remove.push(k);
+                if to_remove.len() >= remaining {
+                    break;
+                }
+            }
+            for k in to_remove {
+                shard.map.remove(&k);
             }
         }
     }
-    for k in to_remove {
-        map.remove(&k);
-    }
+    shard.cursor = (start + scanned) % shard.map.len().max(1);
 }
 
-/// CLOCK-style partial eviction for `inode_cache`: removes ~25% of clean entries,
-/// never evicting `dirty == true` entries that carry authoritative unflushed metadata.
+/// CLOCK-style partial eviction for `inode_cache` with rotating cursor: removes ~25% of clean
+/// entries, never evicting `dirty == true` entries that carry authoritative unflushed metadata.
 fn clock_evict_quarter_inodes(
-    map: &mut HashMap<(u64, u64), (Arc<CachedInode>, AtomicBool)>,
+    shard: &mut ClockShard<(u64, u64), Arc<CachedInode>>,
     limit: usize,
 ) {
+    let len = shard.map.len();
+    if len == 0 {
+        return;
+    }
     let target_remove = (limit / 4).max(1);
+    let start = shard.cursor % len;
     let mut to_remove: Vec<(u64, u64)> = Vec::with_capacity(target_remove);
-    for (&k, (inode, ref_bit)) in map.iter() {
+    let mut scanned = 0usize;
+    for (&k, (inode, ref_bit)) in shard
+        .map
+        .iter()
+        .skip(start)
+        .chain(shard.map.iter().take(start))
+    {
+        scanned += 1;
         if inode.dirty {
             continue;
         }
@@ -275,20 +329,33 @@ fn clock_evict_quarter_inodes(
             break;
         }
     }
-    if to_remove.len() < target_remove {
-        for (&k, (inode, _)) in map.iter() {
+    for k in to_remove.drain(..) {
+        shard.map.remove(&k);
+    }
+    let removed_so_far = len.saturating_sub(shard.map.len());
+    let remaining = target_remove.saturating_sub(removed_so_far);
+    if remaining > 0 && !shard.map.is_empty() {
+        let start2 = (start + scanned) % shard.map.len();
+        for (&k, (inode, _)) in shard
+            .map
+            .iter()
+            .skip(start2)
+            .chain(shard.map.iter().take(start2))
+        {
+            scanned += 1;
             if inode.dirty {
                 continue;
             }
             to_remove.push(k);
-            if to_remove.len() >= target_remove {
+            if to_remove.len() >= remaining {
                 break;
             }
         }
+        for k in to_remove {
+            shard.map.remove(&k);
+        }
     }
-    for k in to_remove {
-        map.remove(&k);
-    }
+    shard.cursor = (start + scanned) % shard.map.len().max(1);
 }
 
 struct ByteBudgetState {
@@ -474,10 +541,10 @@ impl DedupStore {
         let overlay = OverlayStore::new(root.join("overlay"));
         let inode_locks = (0..INODE_LOCK_STRIPES).map(|_| RwLock::new(())).collect();
         let chunk_loc_cache = (0..META_CACHE_SHARDS)
-            .map(|_| RwLock::new(HashMap::with_hasher(Hash32BuildHasher::default())))
+            .map(|_| RwLock::new(ClockShard::with_hasher(Hash32BuildHasher::default())))
             .collect();
         let inode_cache = (0..META_CACHE_SHARDS)
-            .map(|_| RwLock::new(HashMap::new()))
+            .map(|_| RwLock::new(ClockShard::new()))
             .collect();
         let no_dedup_filter = CompiledFilter::compile(&config.no_dedup);
         let store = Arc::new(Self {
@@ -578,17 +645,17 @@ impl DedupStore {
     /// Looks up a chunk's pack location using the sharded CLOCK RAM cache before falling back to SQLite.
     pub fn resolve_chunk_loc(&self, conn: &Connection, hash: &Hash32) -> Result<Option<ChunkLoc>> {
         let shard = (hash[0] as usize) & (META_CACHE_SHARDS - 1);
-        if let Some((loc, ref_bit)) = self.chunk_loc_cache[shard].read().unwrap().get(hash) {
+        if let Some((loc, ref_bit)) = self.chunk_loc_cache[shard].read().unwrap().map.get(hash) {
             ref_bit.store(true, Ordering::Relaxed);
             return Ok(Some(*loc));
         }
         let loc = get_chunk_loc(conn, hash)?;
         if let Some(found) = loc {
             let mut guard = self.chunk_loc_cache[shard].write().unwrap();
-            if guard.len() >= CHUNK_LOC_CACHE_PER_SHARD {
+            if guard.map.len() >= CHUNK_LOC_CACHE_PER_SHARD {
                 clock_evict_quarter(&mut guard, CHUNK_LOC_CACHE_PER_SHARD);
             }
-            guard.insert(*hash, (found, AtomicBool::new(true)));
+            guard.map.insert(*hash, (found, AtomicBool::new(true)));
         }
         Ok(loc)
     }
@@ -597,7 +664,7 @@ impl DedupStore {
     pub fn get_cached_inode(&self, ws_id: u64, inode_id: u64) -> Option<Arc<CachedInode>> {
         let shard = ((ws_id ^ inode_id) as usize) & (META_CACHE_SHARDS - 1);
         let guard = self.inode_cache[shard].read().unwrap();
-        let (inode, ref_bit) = guard.get(&(ws_id, inode_id))?;
+        let (inode, ref_bit) = guard.map.get(&(ws_id, inode_id))?;
         ref_bit.store(true, Ordering::Relaxed);
         Some(Arc::clone(inode))
     }
@@ -606,10 +673,12 @@ impl DedupStore {
     pub fn put_cached_inode(&self, ws_id: u64, inode: Arc<CachedInode>) {
         let shard = ((ws_id ^ inode.inode_id) as usize) & (META_CACHE_SHARDS - 1);
         let mut guard = self.inode_cache[shard].write().unwrap();
-        if guard.len() >= INODE_CACHE_PER_SHARD {
+        if guard.map.len() >= INODE_CACHE_PER_SHARD {
             clock_evict_quarter_inodes(&mut guard, INODE_CACHE_PER_SHARD);
         }
-        guard.insert((ws_id, inode.inode_id), (inode, AtomicBool::new(true)));
+        guard
+            .map
+            .insert((ws_id, inode.inode_id), (inode, AtomicBool::new(true)));
     }
 
     /// Marks a cached inode clean (`dirty = false`) once its `(size, written_ns)` has been
@@ -617,7 +686,7 @@ impl DedupStore {
     pub fn clear_inode_dirty(&self, ws_id: u64, inode_id: u64, flushed_size: u64, flushed_ts: i64) {
         let shard = ((ws_id ^ inode_id) as usize) & (META_CACHE_SHARDS - 1);
         let mut guard = self.inode_cache[shard].write().unwrap();
-        if let Some((prev, _)) = guard.get_mut(&(ws_id, inode_id)) {
+        if let Some((prev, _)) = guard.map.get_mut(&(ws_id, inode_id)) {
             if prev.dirty && prev.size == flushed_size && prev.written_ns == flushed_ts {
                 let mut clean = (**prev).clone();
                 clean.dirty = false;
@@ -643,11 +712,11 @@ impl DedupStore {
                 continue;
             }
             let mut guard = self.inode_cache[shard_idx].write().unwrap();
-            if guard.len().saturating_add(items.len()) >= INODE_CACHE_PER_SHARD {
+            if guard.map.len().saturating_add(items.len()) >= INODE_CACHE_PER_SHARD {
                 clock_evict_quarter_inodes(&mut guard, INODE_CACHE_PER_SHARD);
             }
             for mut item in items {
-                if let Some((prev, _)) = guard.get(&(ws_id, item.inode_id)) {
+                if let Some((prev, _)) = guard.map.get(&(ws_id, item.inode_id)) {
                     // Authoritative dirty write metadata must never be clobbered by a `read_dir` snapshot.
                     if prev.dirty {
                         continue;
@@ -661,7 +730,7 @@ impl DedupStore {
                         item.chunk_offsets = prev.chunk_offsets.clone();
                     }
                 }
-                guard.insert(
+                guard.map.insert(
                     (ws_id, item.inode_id),
                     (Arc::new(item), AtomicBool::new(true)),
                 );
@@ -675,6 +744,7 @@ impl DedupStore {
         self.inode_cache[shard]
             .write()
             .unwrap()
+            .map
             .remove(&(ws_id, inode_id));
     }
 
@@ -797,7 +867,7 @@ impl DedupStore {
             if !list.is_empty() {
                 let mut guard = self.chunk_loc_cache[shard_idx].write().unwrap();
                 for h in list {
-                    guard.remove(&h);
+                    guard.map.remove(&h);
                 }
             }
         }
@@ -805,7 +875,9 @@ impl DedupStore {
 
     fn clear_chunk_loc_cache(&self) {
         for shard in &self.chunk_loc_cache {
-            shard.write().unwrap().clear();
+            let mut guard = shard.write().unwrap();
+            guard.map.clear();
+            guard.cursor = 0;
         }
     }
 
@@ -1601,14 +1673,17 @@ impl DedupStore {
         }
 
         let (commit_tx, commit_rx) = mpsc::sync_channel::<CommitBatch>(4);
-        let inflight_commit_hashes: Arc<Mutex<HashSet<Hash32, Hash32BuildHasher>>> =
-            Arc::new(Mutex::new(HashSet::with_hasher(Hash32BuildHasher::default())));
 
         // Stage 2: sequential pack writer thread.
+        // R2-7: Publishes each newly appended `chunk.hash` into `KnownChunks` IMMEDIATELY after
+        // `pw.append()` succeeds! Because `prep_rx -> pack_writer -> commit_tx -> sql_committer`
+        // is strictly FIFO and `sql_committer` carries `unclaimed_locs` across batches, any
+        // subsequent worker that sees `known.contains(&hash)` skips redundant compression &
+        // transport while its `ImportMsg::File` is guaranteed to arrive AFTER `hash`'s `ChunkLoc`
+        // is already in `unclaimed_locs` or SQLite `chunks`.
         let store_pw = Arc::clone(self);
         let known_pw = Arc::clone(&lazy_known);
         let budget_pw = Arc::clone(&budget);
-        let inflight_pw = Arc::clone(&inflight_commit_hashes);
         let u_pw = Arc::clone(&unique_done);
         let uc_pw = Arc::clone(&unique_chunks_done);
         let s_pw = Arc::clone(&stored_done);
@@ -1617,12 +1692,13 @@ impl DedupStore {
             let mut batch: Vec<PreparedFile> = Vec::with_capacity(256);
             let mut pending_written_locs: HashMap<Hash32, ChunkLoc> = HashMap::new();
             let mut batch_pack_bytes: u64 = 0;
+            let mut cached_known: Option<Arc<KnownChunks>> = None;
 
             let send_batch = |batch: &mut Vec<PreparedFile>,
                               pending_written_locs: &mut HashMap<Hash32, ChunkLoc>,
                               batch_pack_bytes: &mut u64|
              -> Result<()> {
-                if batch.is_empty() {
+                if batch.is_empty() && pending_written_locs.is_empty() {
                     return Ok(());
                 }
                 let pack_updates = {
@@ -1631,12 +1707,6 @@ impl DedupStore {
                     pw.take_pack_updates()
                 };
                 let written_locs = std::mem::take(pending_written_locs);
-                if !written_locs.is_empty() {
-                    let mut inf = inflight_pw.lock().unwrap();
-                    for &h in written_locs.keys() {
-                        inf.insert(h);
-                    }
-                }
                 let files = std::mem::replace(batch, Vec::with_capacity(256));
                 *batch_pack_bytes = 0;
                 commit_tx
@@ -1654,10 +1724,13 @@ impl DedupStore {
                 }
                 match msg {
                     ImportMsg::Chunk(chunk) => {
-                        let known_opt = known_pw.lock().unwrap().clone();
+                        if cached_known.is_none() {
+                            cached_known = known_pw.lock().unwrap().clone();
+                        }
                         let already_present = pending_written_locs.contains_key(&chunk.hash)
-                            || known_opt.as_ref().is_some_and(|k| k.contains(&chunk.hash))
-                            || inflight_pw.lock().unwrap().contains(&chunk.hash);
+                            || cached_known
+                                .as_ref()
+                                .is_some_and(|k| k.contains(&chunk.hash));
                         if !already_present {
                             let loc = store_pw.packs.writer().append(
                                 &chunk.hash,
@@ -1666,6 +1739,9 @@ impl DedupStore {
                                 &chunk.stored,
                             )?;
                             pending_written_locs.insert(chunk.hash, loc);
+                            if let Some(ref k) = cached_known {
+                                k.insert_one(chunk.hash);
+                            }
                             uc_pw.fetch_add(1, Ordering::Relaxed);
                             u_pw.fetch_add(u64::from(chunk.raw_len), Ordering::Relaxed);
                             s_pw.fetch_add(chunk.stored.len() as u64, Ordering::Relaxed);
@@ -1700,9 +1776,7 @@ impl DedupStore {
 
         // Stage 3: sequential SQLite metadata committer thread.
         let store_c = Arc::clone(self);
-        let known_c = Arc::clone(&lazy_known);
         let budget_c = Arc::clone(&budget);
-        let inflight_c = Arc::clone(&inflight_commit_hashes);
         let f_c = Arc::clone(&files_done);
         let upd_c = Arc::clone(&updated_done);
         let l_c = Arc::clone(&logical_done);
@@ -1720,9 +1794,7 @@ impl DedupStore {
                     break;
                 }
                 unclaimed_locs.extend(cb.written_locs);
-                let known_opt = known_c.lock().unwrap().clone();
                 let mut overlays_to_remove: Vec<u64> = Vec::new();
-                let mut committed_hashes: Vec<Hash32> = Vec::new();
                 {
                     let mut conn = store_c.meta.lock().unwrap();
                     let tx = conn.transaction()?;
@@ -1773,9 +1845,6 @@ impl DedupStore {
                         }
                         if add > 0 {
                             let loc = unclaimed_locs.remove(&hash);
-                            if loc.is_some() {
-                                committed_hashes.push(hash);
-                            }
                             upsert_chunk_ref(&tx, &hash, loc, add)?;
                         }
                     }
@@ -1840,23 +1909,33 @@ impl DedupStore {
                     }
                     tx.commit()?;
                 }
-                // Publish committed chunk hashes to `KnownChunks` BEFORE clearing them from
-                // `inflight_commit_hashes` (unclaimed chunks from in-progress files stay protected!).
-                if !committed_hashes.is_empty() {
-                    if let Some(known) = known_opt {
-                        known.insert_batch(committed_hashes.iter().copied());
-                    }
-                    let mut inf = inflight_c.lock().unwrap();
-                    for h in committed_hashes {
-                        inf.remove(&h);
-                    }
-                }
                 for old_id in overlays_to_remove {
                     let _ = store_c.overlay.remove_file(ws_id, old_id);
                 }
             }
             if budget_c.is_cancelled() {
                 return Ok(());
+            }
+
+            // Account any orphaned chunks left in `unclaimed_locs` (e.g. a worker hit a read error
+            // mid-file after sending an earlier chunk) as `packs.dead_bytes` so `gc()` reclaims them.
+            if !unclaimed_locs.is_empty() {
+                let mut dead_by_pack: HashMap<u64, u64> = HashMap::new();
+                for loc in unclaimed_locs.values() {
+                    let rec = RECORD_HEADER_BYTES as u64 + u64::from(loc.stored_len);
+                    *dead_by_pack.entry(loc.pack_id).or_insert(0) += rec;
+                }
+                let mut conn = store_c.meta.lock().unwrap();
+                let tx = conn.transaction()?;
+                {
+                    let mut add_dead = tx.prepare_cached(
+                        "UPDATE packs SET dead_bytes = dead_bytes + ?1 WHERE pack_id = ?2",
+                    )?;
+                    for (pid, dead) in dead_by_pack {
+                        add_dead.execute(params![dead as i64, pid as i64])?;
+                    }
+                }
+                tx.commit()?;
             }
 
             // All workers & pack_writer have exited: apply and clear all durably queued `pending_chunk_releases`.
@@ -3252,5 +3331,31 @@ impl DedupStore {
         }
 
         Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_evict_quarter_rotates_cursor_and_preserves_hot_entries() {
+        let mut shard: ClockShard<u64, u64> = ClockShard::new();
+        for i in 0..100u64 {
+            // Mark first 50 entries as hot (`referenced == true`), rest cold.
+            shard.map.insert(i, (i, AtomicBool::new(i < 50)));
+        }
+        assert_eq!(shard.cursor, 0);
+        clock_evict_quarter(&mut shard, 100);
+        assert_eq!(shard.map.len(), 75);
+        assert!(shard.cursor > 0, "CLOCK eviction hand must advance past 0");
+        // All 50 hot entries should survive the first eviction pass.
+        for i in 0..50u64 {
+            assert!(shard.map.contains_key(&i), "hot entry {i} must survive pass 1");
+        }
+        let prev_cursor = shard.cursor;
+        clock_evict_quarter(&mut shard, 100);
+        assert_eq!(shard.map.len(), 50);
+        assert_ne!(shard.cursor, prev_cursor);
     }
 }

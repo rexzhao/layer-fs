@@ -40,6 +40,7 @@ use layerfs_workspace::{
 const DEFAULT_FILE_MODE: u32 = 0o644;
 const DEFAULT_DIR_MODE: u32 = 0o755;
 const SERIAL_POOL_BATCH: u64 = 256;
+const MAX_STAT_CACHE_ENTRIES: usize = 65_536;
 
 /// Folded child name -> `(exact_stored_name, child_serial)`.
 type DirTable = HashMap<Vec<u8>, (Vec<u8>, u64)>;
@@ -50,6 +51,15 @@ type DirTable = HashMap<Vec<u8>, (Vec<u8>, u64)>;
 #[derive(Default)]
 struct DirCache {
     dirs: HashMap<u64, Arc<DirTable>>,
+    mut_gen: u64,
+}
+
+/// Concurrent-reader inode `NodeInfo` cache eliminating N+1 `view.stat()` calls on repeated
+/// `read_dir_with_info`, `get_info`, and `lookup_child_info` callbacks.
+/// `mut_gen` prevents a concurrent read miss from publishing a stale `ViewStat` after a write.
+#[derive(Default)]
+struct StatCache {
+    entries: HashMap<u64, NodeInfo>,
     mut_gen: u64,
 }
 
@@ -86,6 +96,8 @@ pub struct WinFspBackend {
     serial_pool: Arc<Mutex<(u64, u64)>>,
     /// Concurrent-read case-folded directory lookup cache.
     dir_cache: Arc<RwLock<DirCache>>,
+    /// Concurrent-read `NodeInfo` cache eliminating N+1 `view.stat()` on warm `read_dir_with_info`.
+    stat_cache: Arc<RwLock<StatCache>>,
     /// Serializes mutating operations so namespace & overlay updates stay consistent.
     write_lock: Arc<Mutex<()>>,
     /// M5: Set to `true` by `apply_op` once a mutation reaches `Outcome::Applied` inside
@@ -110,6 +122,7 @@ impl Clone for WinFspBackend {
             cached_view: Arc::clone(&self.cached_view),
             serial_pool: Arc::clone(&self.serial_pool),
             dir_cache: Arc::clone(&self.dir_cache),
+            stat_cache: Arc::clone(&self.stat_cache),
             write_lock: Arc::clone(&self.write_lock),
             write_applied: Arc::clone(&self.write_applied),
         }
@@ -126,6 +139,7 @@ impl WinFspBackend {
             cached_view: Arc::new(RwLock::new(None)),
             serial_pool: Arc::new(Mutex::new((0, 0))),
             dir_cache: Arc::new(RwLock::new(DirCache::default())),
+            stat_cache: Arc::new(RwLock::new(StatCache::default())),
             write_lock: Arc::new(Mutex::new(())),
             write_applied: Arc::new(AtomicBool::new(false)),
         }
@@ -141,15 +155,81 @@ impl WinFspBackend {
         let _ = slot.take();
     }
 
-    /// Drops cached directory tables (called after `commit` or base-root switch).
+    /// Drops cached directory and stat tables (called after `commit` or base-root switch).
     pub fn invalidate_cache(&self) {
         self.release_cached_view();
+        {
+            let mut cache = self
+                .dir_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.mut_gen = cache.mut_gen.wrapping_add(1);
+            cache.dirs.clear();
+        }
+        self.stat_cache_clear();
+    }
+
+    fn stat_cache_put(&self, serial: u64, info: NodeInfo) {
         let mut cache = self
-            .dir_cache
+            .stat_cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.mut_gen = cache.mut_gen.wrapping_add(1);
-        cache.dirs.clear();
+        if cache.entries.len() >= MAX_STAT_CACHE_ENTRIES {
+            cache.entries.clear();
+        }
+        cache.entries.insert(serial, info);
+    }
+
+    fn stat_cache_remove(&self, serial: u64) {
+        let mut cache = self
+            .stat_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.mut_gen = cache.mut_gen.wrapping_add(1);
+        cache.entries.remove(&serial);
+    }
+
+    fn stat_cache_clear(&self) {
+        let mut cache = self
+            .stat_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.mut_gen = cache.mut_gen.wrapping_add(1);
+        cache.entries.clear();
+    }
+
+    fn get_node_info_cached(
+        &self,
+        op: &StoreOperation,
+        view: &SourceView,
+        serial: u64,
+    ) -> OpsResult<NodeInfo> {
+        let start_gen = {
+            let cache = self
+                .stat_cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.entries.get(&serial) {
+                return Ok(hit.clone());
+            }
+            cache.mut_gen
+        };
+        let stat = view.stat(op.overlay(), serial).map_err(map_workspace_err)?;
+        let info = node_info_of(view, &stat);
+        {
+            let mut cache = self
+                .stat_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.mut_gen == start_gen {
+                if cache.entries.len() >= MAX_STAT_CACHE_ENTRIES {
+                    cache.entries.clear();
+                }
+                cache.entries.insert(serial, info.clone());
+            }
+        }
+        Ok(info)
     }
 
     fn acquire_cached_view(&self) -> OpsResult<CachedView> {
@@ -226,12 +306,15 @@ impl WinFspBackend {
                             *slot = None;
                         }
                     }
-                    let mut cache = self
-                        .dir_cache
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    cache.mut_gen = cache.mut_gen.wrapping_add(1);
-                    cache.dirs.clear();
+                    {
+                        let mut cache = self
+                            .dir_cache
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        cache.mut_gen = cache.mut_gen.wrapping_add(1);
+                        cache.dirs.clear();
+                    }
+                    self.stat_cache_clear();
                     // M5: Never re-run a write closure after `apply_op` has already committed a
                     // mutation — return the error after clearing the stale cache for next calls.
                     let can_retry =
@@ -321,6 +404,9 @@ impl WinFspBackend {
                     // M5: Record immediately that this write closure has committed a mutation so
                     // `run_with_cached_view` never replays it on a subsequent `Stale` error.
                     self.write_applied.store(true, Ordering::Release);
+                    if let Some(ref s) = stat {
+                        self.stat_cache_put(s.serial, node_info_of(view, s));
+                    }
                     op.overlay()
                         .reply_attempted(publication)
                         .map_err(|e| OpsError::Other(e.to_string()))?;
@@ -891,14 +977,15 @@ impl WorkspaceOps for WinFspBackend {
         }
         self.with_read_view(|op, view| {
             let serial = to_serial(view, file_id);
-            let mut scratch = Vec::with_capacity(dst.len().min(READ_WINDOW));
             let mut pos = offset;
             let mut written = 0usize;
             while written < dst.len() {
-                let remaining = dst.len() - written;
-                let want = remaining.min(READ_WINDOW) as u32;
-                scratch.clear();
-                match view.read(op.overlay(), serial, pos, want, &mut scratch) {
+                let want_usize = (dst.len() - written).min(READ_WINDOW);
+                let want = want_usize as u32;
+                // Stream directly into `dst` (`&mut [u8]` implements `std::io::Write`), avoiding
+                // any intermediate scratch allocation or extra memcpy per WinFsp `Read`.
+                let mut cursor: &mut [u8] = &mut dst[written..written + want_usize];
+                match view.read(op.overlay(), serial, pos, want, &mut cursor) {
                     Ok(_) => {}
                     Err(WorkspaceError::Refused(Refusal::Invalid))
                         if written == 0
@@ -919,14 +1006,13 @@ impl WorkspaceOps for WinFspBackend {
                     }
                     Err(err) => return Err(map_workspace_err(err)),
                 }
-                let got = scratch.len().min(remaining);
+                let got = want_usize - cursor.len();
                 if got == 0 {
                     break;
                 }
-                dst[written..written + got].copy_from_slice(&scratch[..got]);
                 written += got;
                 pos = pos.saturating_add(got as u64);
-                if got < want as usize {
+                if got < want_usize {
                     break;
                 }
             }
@@ -996,9 +1082,45 @@ impl WorkspaceOps for WinFspBackend {
             let dir_serial = to_serial(view, dir_id);
             let table = self.get_dir_table(op, view, dir_serial)?;
             let mut out = Vec::with_capacity(table.len());
-            for (name, serial) in table.values() {
-                if let Ok(stat) = view.stat(op.overlay(), *serial) {
-                    out.push((name.clone(), node_info_of(view, &stat)));
+            let mut misses: Vec<(&[u8], u64)> = Vec::new();
+            let start_gen = {
+                let cache = self
+                    .stat_cache
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (name, serial) in table.values() {
+                    if let Some(info) = cache.entries.get(serial) {
+                        out.push((name.clone(), info.clone()));
+                    } else {
+                        misses.push((name.as_slice(), *serial));
+                    }
+                }
+                cache.mut_gen
+            };
+            if !misses.is_empty() {
+                let mut fetched: Vec<(u64, NodeInfo)> = Vec::with_capacity(misses.len());
+                for (name, serial) in misses {
+                    if let Ok(stat) = view.stat(op.overlay(), serial) {
+                        let info = node_info_of(view, &stat);
+                        fetched.push((serial, info.clone()));
+                        out.push((name.to_vec(), info));
+                    }
+                }
+                if !fetched.is_empty() {
+                    let mut cache = self
+                        .stat_cache
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cache.mut_gen == start_gen {
+                        if cache.entries.len().saturating_add(fetched.len())
+                            >= MAX_STAT_CACHE_ENTRIES
+                        {
+                            cache.entries.clear();
+                        }
+                        for (serial, info) in fetched {
+                            cache.entries.insert(serial, info);
+                        }
+                    }
                 }
             }
             out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1016,8 +1138,7 @@ impl WorkspaceOps for WinFspBackend {
     fn get_info(&self, file_id: u64) -> OpsResult<NodeInfo> {
         self.with_read_view(|op, view| {
             let serial = to_serial(view, file_id);
-            let stat = view.stat(op.overlay(), serial).map_err(map_workspace_err)?;
-            Ok(node_info_of(view, &stat))
+            self.get_node_info_cached(op, view, serial)
         })
     }
 
@@ -1194,6 +1315,7 @@ impl WorkspaceOps for WinFspBackend {
             self.dir_cache_insert(dst_parent, to_folded, to_leaf.clone(), source_serial);
             if let Some(old_id) = replaced_serial {
                 self.dir_cache_remove_dir(old_id);
+                self.stat_cache_remove(old_id);
             }
 
             Ok(RenameOutcome {
@@ -1247,6 +1369,7 @@ impl WorkspaceOps for WinFspBackend {
             if stat.kind == InodeKind::Directory {
                 self.dir_cache_remove_dir(serial);
             }
+            self.stat_cache_remove(serial);
             Ok(())
         })
     }
@@ -1273,8 +1396,8 @@ impl WorkspaceOps for WinFspBackend {
             else {
                 return Err(OpsError::NotFound);
             };
-            let stat = view.stat(op.overlay(), serial).map_err(map_workspace_err)?;
-            Ok((stored, node_info_of(view, &stat)))
+            let info = self.get_node_info_cached(op, view, serial)?;
+            Ok((stored, info))
         })
     }
 
@@ -1580,6 +1703,48 @@ mod tests {
         // Stale CachedView must still have been cleared so subsequent calls heal cleanly!
         assert!(ops.cached_view.read().unwrap().is_none());
         assert_eq!(ops.read(created.file_id, 0, 14).unwrap(), b"committed-once");
+        ws.close().unwrap();
+    }
+
+    #[test]
+    fn stat_cache_and_read_scratch_stay_consistent_across_mutations() {
+        let tmp = TempDir::new("stat_cache_consistency");
+        let repo = Repo::init(
+            tmp.0.join("repo"),
+            PersistenceProfile::Disposable,
+            DEFAULT_VOLUME_SIZE_BYTES,
+        )
+        .unwrap();
+        let ws = repo.open_workspace("work").unwrap();
+        let ops = ws.backend();
+
+        let dir_id = ops.mkdir(&Path::new(b"/dir")).unwrap();
+        let f1 = ops
+            .create_or_open(&Path::new(b"/dir/a.bin"), Disposition::Create)
+            .unwrap();
+        let payload = vec![0xABu8; 64 * 1024];
+        ops.write(f1.file_id, 0, &payload).unwrap();
+
+        // Warm `read_dir_with_info` populates `stat_cache` and reflects live file size.
+        let list1 = ops.read_dir_with_info(dir_id).unwrap();
+        assert_eq!(list1.len(), 1);
+        assert_eq!(list1[0].1.size, payload.len() as u64);
+
+        // Second `read_dir_with_info` hits `stat_cache` directly; `read_into` reuses thread-local scratch.
+        let list2 = ops.read_dir_with_info(dir_id).unwrap();
+        assert_eq!(list2[0].1.size, payload.len() as u64);
+        let mut buf = vec![0u8; payload.len()];
+        assert_eq!(ops.read_into(f1.file_id, 0, &mut buf).unwrap(), payload.len());
+        assert_eq!(buf, payload);
+
+        // `set_size` updates `stat_cache` immediately.
+        ops.set_size(f1.file_id, 1024).unwrap();
+        assert_eq!(ops.get_info(f1.file_id).unwrap().size, 1024);
+        assert_eq!(ops.read_dir_with_info(dir_id).unwrap()[0].1.size, 1024);
+
+        // `remove_at` evicts `stat_cache` cleanly.
+        ops.remove_at(dir_id, b"a.bin", f1.file_id).unwrap();
+        assert!(ops.read_dir_with_info(dir_id).unwrap().is_empty());
         ws.close().unwrap();
     }
 }

@@ -116,18 +116,33 @@ struct DentryShardMap {
     /// Shard-wide mutation counter bumped on every create/mkdir/remove/rename in this shard so
     /// `read_dir` detects concurrent mutations even for directories not yet in `dirs`.
     mut_gen: u64,
+    /// Rotating CLOCK hand offset so consecutive evictions sweep across the entire `HashMap`
+    /// instead of repeatedly scanning bucket 0.
+    evict_cursor: usize,
 }
 
 impl DentryShardMap {
-    /// Two-pass CLOCK eviction: removes ~25% of cold cached entries by whole directory
-    /// (giving recently accessed directories a second chance and preserving `complete` invariants).
-    /// Runs in linear O(D) time (removes Pass-1 victims before scanning Pass-2).
+    /// Two-pass CLOCK eviction with rotating cursor: removes ~25% of cold cached entries by whole
+    /// directory (giving recently accessed directories a second chance and preserving `complete`
+    /// invariants). Runs in linear O(D) time (removes Pass-1 victims before scanning Pass-2).
     fn evict_quarter(&mut self, protect_dir: u64) {
+        let len = self.dirs.len();
+        if len == 0 {
+            return;
+        }
         let target = (self.total / 4).max(1);
+        let start = self.evict_cursor % len;
         let mut freed = 0usize;
+        let mut scanned = 0usize;
         let mut to_remove = Vec::new();
-        // Pass 1: collect cold directories, clearing ref bit on hot ones.
-        for (&dir_id, dir) in &self.dirs {
+        // Pass 1: collect cold directories starting at `start` (wrapping around), clearing ref bit.
+        for (&dir_id, dir) in self
+            .dirs
+            .iter()
+            .skip(start)
+            .chain(self.dirs.iter().take(start))
+        {
+            scanned += 1;
             if dir_id == protect_dir {
                 continue;
             }
@@ -145,9 +160,16 @@ impl DentryShardMap {
                 self.total = self.total.saturating_sub(removed.entries.len());
             }
         }
-        // Pass 2: if everything was hot, evict remaining needed directories from surviving keys (O(D)).
-        if freed < target {
-            for (&dir_id, dir) in &self.dirs {
+        // Pass 2: if everything was hot, evict remaining needed directories from surviving keys.
+        if freed < target && !self.dirs.is_empty() {
+            let start2 = (start + scanned) % self.dirs.len();
+            for (&dir_id, dir) in self
+                .dirs
+                .iter()
+                .skip(start2)
+                .chain(self.dirs.iter().take(start2))
+            {
+                scanned += 1;
                 if dir_id == protect_dir {
                     continue;
                 }
@@ -163,6 +185,7 @@ impl DentryShardMap {
                 }
             }
         }
+        self.evict_cursor = (start + scanned) % self.dirs.len().max(1);
     }
 }
 
