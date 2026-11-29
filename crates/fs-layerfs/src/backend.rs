@@ -14,6 +14,7 @@
 //!   exclusive with in-flight data mutations so no write is lost across capture/install.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -87,6 +88,10 @@ pub struct WinFspBackend {
     dir_cache: Arc<RwLock<DirCache>>,
     /// Serializes mutating operations so namespace & overlay updates stay consistent.
     write_lock: Arc<Mutex<()>>,
+    /// M5: Set to `true` by `apply_op` once a mutation reaches `Outcome::Applied` inside
+    /// `with_write_view` (serialized by `write_lock`), preventing stale-view retry from
+    /// re-executing an already-applied non-idempotent mutation (`Create`, `Mkdir`, `Rename`).
+    write_applied: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for WinFspBackend {
@@ -106,6 +111,7 @@ impl Clone for WinFspBackend {
             serial_pool: Arc::clone(&self.serial_pool),
             dir_cache: Arc::clone(&self.dir_cache),
             write_lock: Arc::clone(&self.write_lock),
+            write_applied: Arc::clone(&self.write_applied),
         }
     }
 }
@@ -121,6 +127,7 @@ impl WinFspBackend {
             serial_pool: Arc::new(Mutex::new((0, 0))),
             dir_cache: Arc::new(RwLock::new(DirCache::default())),
             write_lock: Arc::new(Mutex::new(())),
+            write_applied: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -164,11 +171,15 @@ impl WinFspBackend {
     /// Runs `body` against the persistent cached `(StoreOperation, SourceView)`, lazily
     /// acquiring it once under `cached_view.write()` on cold start or after `commit()`.
     ///
-    /// Self-healing (N4): if the retained `BaseSource` ever becomes `Stale` or `BaseChanged`
-    /// (e.g. external base install), drops the stale `CachedView` + `dir_cache`, re-acquires a
-    /// fresh view, and retries `body` once so the backend never gets permanently wedged.
+    /// Self-healing (N4 / M5): if the retained `BaseSource` ever becomes `Stale` or `BaseChanged`
+    /// (e.g. external base install), ALWAYS drops the stale `CachedView` + `dir_cache` so future
+    /// calls heal immediately. Retries `body` once ONLY when safe:
+    /// - Always for read-only calls (`is_write == false`),
+    /// - For write calls (`is_write == true`), ONLY if no mutation has been applied yet
+    ///   (`!self.write_applied`), avoiding duplicate execution of `Create`/`Mkdir`/`Rename`.
     fn run_with_cached_view<T>(
         &self,
+        is_write: bool,
         mut body: impl FnMut(&StoreOperation, &SourceView) -> OpsResult<T>,
     ) -> OpsResult<T> {
         for attempt in 0..2 {
@@ -205,7 +216,7 @@ impl WinFspBackend {
             };
             match res {
                 Ok(val) => return Ok(val),
-                Err(err) if attempt == 0 && is_stale_view_err(&err) => {
+                Err(err) if is_stale_view_err(&err) => {
                     {
                         let mut slot = self
                             .cached_view
@@ -221,6 +232,13 @@ impl WinFspBackend {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     cache.mut_gen = cache.mut_gen.wrapping_add(1);
                     cache.dirs.clear();
+                    // M5: Never re-run a write closure after `apply_op` has already committed a
+                    // mutation — return the error after clearing the stale cache for next calls.
+                    let can_retry =
+                        attempt == 0 && (!is_write || !self.write_applied.load(Ordering::Acquire));
+                    if !can_retry {
+                        return Err(err);
+                    }
                 }
                 Err(err) => return Err(err),
             }
@@ -239,7 +257,7 @@ impl WinFspBackend {
             .gate
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.run_with_cached_view(body)
+        self.run_with_cached_view(false, body)
     }
 
     /// Runs a **mutating** closure serialized by `write_lock` under `gate.read()`, reusing the
@@ -256,7 +274,8 @@ impl WinFspBackend {
             .write_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.run_with_cached_view(body)
+        self.write_applied.store(false, Ordering::Relaxed);
+        self.run_with_cached_view(true, body)
     }
 
     fn next_serial(&self, op: &StoreOperation) -> OpsResult<u64> {
@@ -299,6 +318,9 @@ impl WinFspBackend {
             let result = OverlayJobs::namespace(op.overlay(), job);
             match plan.accept(result).map_err(map_workspace_err)? {
                 Some(Outcome::Applied { publication, stat }) => {
+                    // M5: Record immediately that this write closure has committed a mutation so
+                    // `run_with_cached_view` never replays it on a subsequent `Stale` error.
+                    self.write_applied.store(true, Ordering::Release);
                     op.overlay()
                         .reply_attempted(publication)
                         .map_err(|e| OpsError::Other(e.to_string()))?;
@@ -1513,6 +1535,51 @@ mod tests {
         let c = ws.commit(Some("after stale recovery"), false).unwrap();
         assert_eq!(c.kind, "Committed");
         assert_eq!(ops.read(created.file_id, 0, 8).unwrap(), b"hello-v2");
+        ws.close().unwrap();
+    }
+
+    #[test]
+    fn m5_post_apply_stale_error_clears_cache_without_replaying_mutation() {
+        let tmp = TempDir::new("m5_no_replay_after_apply");
+        let repo = Repo::init(
+            tmp.0.join("repo"),
+            PersistenceProfile::Disposable,
+            DEFAULT_VOLUME_SIZE_BYTES,
+        )
+        .unwrap();
+        let ws = repo.open_workspace("work").unwrap();
+        let ops = ws.backend();
+
+        let created = ops
+            .create_or_open(&Path::new(b"/once.txt"), Disposition::Create)
+            .unwrap();
+        let mut attempts = 0usize;
+        let err = ops
+            .with_write_view(|op, view| {
+                attempts += 1;
+                let serial = to_serial(view, created.file_id);
+                ops.apply_op(
+                    op,
+                    view,
+                    Operation::Write {
+                        serial,
+                        position: Position::At(0),
+                        data: b"committed-once".as_slice().into(),
+                    },
+                    now_time(),
+                )?;
+                // Simulate a Stale error occurring AFTER `apply_op` already applied!
+                Err::<(), _>(OpsError::Other(format!("{STALE_VIEW_PREFIX}post-apply")))
+            })
+            .unwrap_err();
+        assert!(is_stale_view_err(&err));
+        assert_eq!(
+            attempts, 1,
+            "with_write_view must NOT replay closure once apply_op has committed a mutation"
+        );
+        // Stale CachedView must still have been cleared so subsequent calls heal cleanly!
+        assert!(ops.cached_view.read().unwrap().is_none());
+        assert_eq!(ops.read(created.file_id, 0, 14).unwrap(), b"committed-once");
         ws.close().unwrap();
     }
 }

@@ -1394,6 +1394,10 @@ impl DedupStore {
 
         // Spawn chunking + compression workers.
         let codec = self.config.codec;
+        // M8: Collect copied pinned overlay file paths during worker phase and `sync_data()` them
+        // in parallel at the end of `import_dir_inner` right before the final `synchronous = FULL`
+        // commit instead of paying a blocking `FlushFileBuffers` syscall per file mid-import.
+        let pinned_sync_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
         let mut workers = Vec::with_capacity(threads);
         for _ in 0..threads {
             let rx = Arc::clone(&job_rx);
@@ -1402,6 +1406,7 @@ impl DedupStore {
             let store = Arc::clone(self);
             let errs = Arc::clone(&errors_done);
             let budget_w = Arc::clone(&budget);
+            let pinned_sync_w = Arc::clone(&pinned_sync_paths);
             workers.push(std::thread::spawn(move || {
                 let mut file_buf = Vec::new();
                 let mut cached_known: Option<Arc<KnownChunks>> = None;
@@ -1426,8 +1431,8 @@ impl DedupStore {
                             let copied = fs::copy(&job.path, &dst)?;
                             if let Ok(f) = fs::OpenOptions::new().write(true).open(&dst) {
                                 let _ = layerfs_win32_host::set_sparse_file(&f);
-                                f.sync_data()?;
                             }
+                            pinned_sync_w.lock().unwrap().push(dst);
                             Ok(copied)
                         })();
                         match copy_res {
@@ -2243,10 +2248,47 @@ impl DedupStore {
         commit_res?;
         pack_res?;
 
-        // Power-loss durability (N12): durably sync the active pack file (all previously rolled
-        // packs were already synced in `seal_active()`) BEFORE committing the final workspace
-        // metadata under `PRAGMA synchronous = FULL` (which fsyncs the entire WAL to disk).
+        // Power-loss durability (N12 / M8): durably sync the active pack file (all previously
+        // rolled packs were already synced in `seal_active()`) AND sync all copied pinned-overlay
+        // files in parallel across worker threads BEFORE the final `PRAGMA synchronous = FULL`
+        // SQLite commit!
         self.packs.writer().sync_data()?;
+        let to_sync = std::mem::take(&mut *pinned_sync_paths.lock().unwrap());
+        if !to_sync.is_empty() {
+            let sync_workers = threads.min(to_sync.len()).max(1);
+            let cursor = std::sync::atomic::AtomicUsize::new(0);
+            let first_err: Mutex<Option<Error>> = Mutex::new(None);
+            std::thread::scope(|scope| {
+                for _ in 0..sync_workers {
+                    let paths = &to_sync;
+                    let cur = &cursor;
+                    let ferr = &first_err;
+                    scope.spawn(move || loop {
+                        if ferr.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let idx = cur.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = paths.get(idx) else {
+                            break;
+                        };
+                        let res = fs::OpenOptions::new()
+                            .write(true)
+                            .open(path)
+                            .and_then(|f| f.sync_data());
+                        if let Err(e) = res {
+                            let mut slot = ferr.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(Error::from(e));
+                            }
+                            break;
+                        }
+                    });
+                }
+            });
+            if let Some(err) = first_err.into_inner().unwrap() {
+                return Err(err);
+            }
+        }
 
         // Update workspace's `next_inode` counter under `synchronous = FULL` so both pack bytes
         // and all imported SQLite WAL frames survive power loss before `import` returns.

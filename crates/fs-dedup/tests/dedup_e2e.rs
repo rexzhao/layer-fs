@@ -1417,16 +1417,23 @@ fn r4_n3_n12_cow_overlay_sync_and_durable_import() {
     let src = tmp.0.join("src");
     std::fs::create_dir_all(&src).unwrap();
 
-    // Include both pack-backed files AND a pinned overlay hot DB file (`ArtifactDB`).
+    // Include both pack-backed files AND multiple pinned overlay hot DB files (`ArtifactDB`, `*.db`).
     let pack_payload = b"DURABLE-IMPORT-CHUNK-0123456789ABCDEF".repeat(2000);
     std::fs::write(src.join("asset.bin"), &pack_payload).unwrap();
     std::fs::write(src.join("trunc.bin"), &pack_payload).unwrap();
     std::fs::write(src.join("ArtifactDB"), b"sqlite-hot-db-payload").unwrap();
+    for i in 0..8usize {
+        std::fs::write(
+            src.join(format!("hot_{i}.db")),
+            format!("pinned-db-payload-{i}"),
+        )
+        .unwrap();
+    }
 
     let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
     let sum = store.import_dir(&src, "ws", 4, None).unwrap();
-    assert_eq!(sum.files, 3);
-    assert_eq!(sum.overlay_pinned_files, 1);
+    assert_eq!(sum.files, 11);
+    assert_eq!(sum.overlay_pinned_files, 9);
 
     // N12: `PRAGMA synchronous` must be restored to NORMAL (1) after the final FULL commit.
     {

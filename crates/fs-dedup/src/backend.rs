@@ -187,6 +187,10 @@ pub struct DedupWorkspaceBackend {
     checkpoint_conn: Mutex<Option<Connection>>,
     /// Counter of periodic `checkpoint_wal()` calls for scheduling occasional idle `TRUNCATE`.
     checkpoint_ticks: AtomicU64,
+    /// Coarse Unix epoch second of the most recent foreground write/mutation (updated at most once
+    /// per second so concurrent writers never bounce cache lines), used by M4 to avoid running
+    /// `wal_checkpoint(TRUNCATE)` while writes are active.
+    last_write_secs: AtomicU64,
     /// Sharded positive & negative `(parent_id -> {folded_name -> DentryVal, complete, generation})` cache.
     dentry_cache: Vec<DentryShard>,
     /// Authoritative buffered overlay `(size, written_ns)` updates not yet persisted to SQLite.
@@ -341,6 +345,7 @@ impl DedupWorkspaceBackend {
             ro_pool,
             checkpoint_conn: Mutex::new(None),
             checkpoint_ticks: AtomicU64::new(0),
+            last_write_secs: AtomicU64::new(0),
             dentry_cache,
             dirty_inodes: Mutex::new(HashMap::new()),
             dirty_count: AtomicUsize::new(0),
@@ -399,6 +404,7 @@ impl DedupWorkspaceBackend {
     /// and bumps both the shard and directory generation counters so any in-flight `read_dir`
     /// cannot clobber this mutation or mark a stale snapshot `complete = true`.
     fn cache_dentry_mutation(&self, parent_id: u64, folded: Vec<u8>, val: DentryVal) {
+        self.note_write_activity(now_ns());
         let mut guard = self.dentry_shard(parent_id).write().unwrap();
         if guard.total >= MAX_DENTRY_PER_SHARD {
             guard.evict_quarter(parent_id);
@@ -456,6 +462,7 @@ impl DedupWorkspaceBackend {
     }
 
     fn invalidate_dentry(&self, parent_id: u64, folded: &[u8]) {
+        self.note_write_activity(now_ns());
         let mut guard = self.dentry_shard(parent_id).write().unwrap();
         guard.mut_gen = guard.mut_gen.wrapping_add(1);
         let new_gen = guard.mut_gen;
@@ -529,8 +536,19 @@ impl DedupWorkspaceBackend {
         .map_err(map_sql)
     }
 
+    /// Records the coarse Unix second of the latest foreground write/mutation, avoiding atomic
+    /// stores when the second has not advanced so multi-threaded writers never bounce cache lines.
+    #[inline]
+    fn note_write_activity(&self, ts_ns: i64) {
+        let secs = (ts_ns.max(0) as u64) / 1_000_000_000;
+        if self.last_write_secs.load(Ordering::Relaxed) != secs {
+            self.last_write_secs.store(secs, Ordering::Relaxed);
+        }
+    }
+
     #[inline]
     fn set_dirty(&self, inode_id: u64, size: u64, ts: i64) -> usize {
+        self.note_write_activity(ts);
         let mut guard = self.dirty_inodes.lock().unwrap();
         guard.insert(inode_id, (size, ts));
         let len = guard.len();
@@ -2078,12 +2096,14 @@ impl WorkspaceOps for DedupWorkspaceBackend {
     }
 
     fn checkpoint_wal(&self) -> OpsResult<()> {
-        // N1: Run WAL checkpoint on a dedicated connection OUTSIDE `store.lock_meta()` so
-        // foreground metadata mutations never stall behind checkpoint fsyncs.
+        // M4 / N1: Run WAL checkpoint on a dedicated connection OUTSIDE `store.lock_meta()`.
+        // Use non-blocking `PASSIVE` during active workloads (`PRAGMA journal_size_limit = 64 MiB`
+        // bounds WAL growth); only attempt `TRUNCATE` (with a 20ms timeout and verified result row)
+        // when the workspace has been truly write-idle for >= 60s AND `dirty_count == 0`.
         let mut slot = self.checkpoint_conn.lock().unwrap();
         if slot.is_none() {
             let conn = self.store.open_conn().map_err(map_err)?;
-            let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(20));
             let _ = conn.execute_batch(
                 "PRAGMA wal_autocheckpoint = 0;\
                  PRAGMA cache_size = -4096;\
@@ -2093,13 +2113,16 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         }
         let conn = slot.as_ref().unwrap();
         let tick = self.checkpoint_ticks.fetch_add(1, Ordering::Relaxed) + 1;
-        // Periodically reclaim WAL file size with `TRUNCATE` when idle; fall back to `PASSIVE` if busy.
-        if tick % 10 == 0 && self.dirty_count.load(Ordering::Relaxed) == 0 {
-            if conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").is_err() {
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        let now_secs = (now_ns().max(0) as u64) / 1_000_000_000;
+        let idle_secs = now_secs.saturating_sub(self.last_write_secs.load(Ordering::Relaxed));
+        let try_truncate =
+            tick % 10 == 0 && self.dirty_count.load(Ordering::Relaxed) == 0 && idle_secs >= 60;
+        if try_truncate {
+            if !wal_checkpoint_truncate_complete(conn) {
+                let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get::<_, i64>(0));
             }
         } else {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get::<_, i64>(0));
         }
         Ok(())
     }

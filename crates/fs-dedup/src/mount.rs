@@ -212,6 +212,23 @@ pub fn run_mount(
                 opts.dedup_idle_secs,
             );
 
+            // M7: Shared atomic guard preventing pipe-triggered `dedup` and periodic background
+            // maintenance `dedup_workspace` from colliding on `pack.lock` (5s stall -> error).
+            struct DedupBusyGuard(Arc<AtomicBool>);
+            impl DedupBusyGuard {
+                fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+                    flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .ok()
+                        .map(|_| Self(Arc::clone(flag)))
+                }
+            }
+            impl Drop for DedupBusyGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let dedup_in_progress = Arc::new(AtomicBool::new(false));
+
             // Spawn background maintenance thread:
             // - Periodically flushes buffered dirty overlay metadata every 2s (caps crash-loss window).
             // - Periodically runs cold-file deduplication when `dedup_interval_secs > 0`.
@@ -220,6 +237,7 @@ pub fn run_mount(
                 let d_adapter = Arc::clone(&adapter);
                 let d_stop = Arc::clone(&stop_pair);
                 let d_ws = ws_name_owned.clone();
+                let d_busy = Arc::clone(&dedup_in_progress);
                 let dedup_interval = if opts.dedup_interval_secs > 0 {
                     Some(Duration::from_secs(opts.dedup_interval_secs))
                 } else {
@@ -254,6 +272,9 @@ pub fn run_mount(
                         if let Some(interval) = dedup_interval {
                             if last_dedup.elapsed() >= interval {
                                 last_dedup = std::time::Instant::now();
+                                let Some(_dedup_guard) = DedupBusyGuard::try_acquire(&d_busy) else {
+                                    continue;
+                                };
                                 if let Ok(sum) =
                                     d_store.dedup_workspace(Some(&d_ws), idle, |w, inode| {
                                         w == ws_id
@@ -286,6 +307,7 @@ pub fn run_mount(
                 let p_ws = ws_name_owned.clone();
                 let p_stop = Arc::clone(&stop_pair);
                 let p_flag = Arc::clone(&stop_flag);
+                let p_busy = Arc::clone(&dedup_in_progress);
                 std::thread::spawn(move || {
                     win_pipe::serve_pipe(
                         &p_name,
@@ -295,6 +317,7 @@ pub fn run_mount(
                         &p_adapter,
                         &p_stop,
                         &p_flag,
+                        &p_busy,
                     );
                 })
             };
@@ -393,6 +416,7 @@ mod win_pipe {
         fn GetLastError() -> u32;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn serve_pipe(
         pipe_name: &str,
         ws_id: u64,
@@ -401,11 +425,13 @@ mod win_pipe {
         adapter: &Arc<fs_winfsp::DynAdapter>,
         stop_pair: &Arc<(Mutex<bool>, Condvar)>,
         stop_flag: &Arc<AtomicBool>,
+        dedup_in_progress: &Arc<AtomicBool>,
     ) {
         let wide: Vec<u16> = std::ffi::OsStr::new(pipe_name)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        let mut active_dedup_handle: Option<std::thread::JoinHandle<()>> = None;
 
         while !stop_flag.load(Ordering::Relaxed) {
             let raw = unsafe {
@@ -439,9 +465,32 @@ mod win_pipe {
             }
             let cmd = line.trim();
 
-            // N8: Run `dedup [idle_secs]` on a dedicated thread so the control pipe stays
-            // immediately responsive to `umount`, `ping`, and `status` while dedup is running!
+            // N8 / M7: Run `dedup [idle_secs]` asynchronously while enforcing single-flight via
+            // `dedup_in_progress` (returning `ERR busy` immediately on conflict instead of waiting
+            // 5s on `pack.lock`) and tracking the `JoinHandle` so unmount joins it cleanly.
             if cmd == "dedup" || cmd.starts_with("dedup ") {
+                if dedup_in_progress
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    let _ = pipe_file.write_all(b"ERR busy: dedup already in progress\n");
+                    let _ = pipe_file.flush();
+                    unsafe {
+                        FlushFileBuffers(raw);
+                        DisconnectNamedPipe(raw);
+                    }
+                    continue;
+                }
+                if let Some(prev) = active_dedup_handle.take() {
+                    let _ = prev.join();
+                }
+                struct PipeDedupReset(Arc<AtomicBool>);
+                impl Drop for PipeDedupReset {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let busy_reset = PipeDedupReset(Arc::clone(dedup_in_progress));
                 let idle_secs: u64 = cmd
                     .strip_prefix("dedup")
                     .unwrap_or("")
@@ -452,7 +501,8 @@ mod win_pipe {
                 let d_adapter = Arc::clone(adapter);
                 let d_ws = ws_name.to_owned();
                 let raw_usize = raw as usize;
-                std::thread::spawn(move || {
+                active_dedup_handle = Some(std::thread::spawn(move || {
+                    let _busy_guard = busy_reset;
                     let _ = d_adapter.backend().flush();
                     let response = match d_store.dedup_workspace(
                         Some(&d_ws),
@@ -476,7 +526,7 @@ mod win_pipe {
                         FlushFileBuffers(h);
                         DisconnectNamedPipe(h);
                     }
-                });
+                }));
                 continue;
             }
 
@@ -510,6 +560,12 @@ mod win_pipe {
                 FlushFileBuffers(raw);
                 DisconnectNamedPipe(raw);
             }
+        }
+
+        // M7: Wait for any in-flight pipe-triggered `dedup` thread to finish cleanly before
+        // `run_mount` completes unmount and drops `DedupWorkspaceBackend`.
+        if let Some(handle) = active_dedup_handle.take() {
+            let _ = handle.join();
         }
     }
 
