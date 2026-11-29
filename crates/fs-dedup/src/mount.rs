@@ -151,10 +151,42 @@ pub fn run_mount(
     opts: MountOptions,
 ) -> Result<()> {
     let store = DedupStore::open_with_cache(store_dir, opts.cache_bytes)?;
-    let backend = DedupWorkspaceBackend::open(Arc::clone(&store), ws_name)?;
-    let ws_id = backend.ws_id();
     let ws_name_owned = ws_name.to_owned();
     let total_size = store.config().volume_size_bytes;
+    let pipe_name = format!(
+        r"\\.\pipe\dedupfs-{}-{}",
+        mount_key(mount_point),
+        std::process::id()
+    );
+    let mp_clone = mount_point.to_path_buf();
+    let rec_path = record_path(mount_point);
+    let store_path_str = store.root().display().to_string();
+
+    // R2: Write active mount record atomically while holding `pack.lock` (non-blocking) BEFORE
+    // opening the workspace backend or starting WinFsp. If an `import` / `gc` holds `pack.lock`,
+    // mount refuses cleanly; otherwise `import` / `gc` acquiring `pack.lock` afterward sees this
+    // live mount record with zero race window!
+    let record = MountRecord {
+        pid: std::process::id(),
+        store: store_path_str.clone(),
+        workspace: ws_name_owned.clone(),
+        mount_point: mp_clone.display().to_string(),
+        pipe_name: pipe_name.clone(),
+    };
+    let record_json = serde_json::to_string_pretty(&record)
+        .map_err(|e| Error::Other(format!("serialize mount record: {e}")))?;
+    store.write_mount_record_under_pack_lock(&rec_path, &record_json)?;
+
+    struct MountRecordCleanup(PathBuf);
+    impl Drop for MountRecordCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _rec_cleanup = MountRecordCleanup(rec_path.clone());
+
+    let backend = DedupWorkspaceBackend::open(Arc::clone(&store), ws_name)?;
+    let ws_id = backend.ws_id();
 
     let library = default_library();
     let cap_store_path = store.root().to_path_buf();
@@ -165,19 +197,10 @@ pub fn run_mount(
         )
     });
 
-    let pipe_name = format!(
-        r"\\.\pipe\dedupfs-{}-{}",
-        mount_key(mount_point),
-        std::process::id()
-    );
-
     let stop_pair = Arc::new((Mutex::new(false), Condvar::new()));
     let stop_flag = Arc::new(AtomicBool::new(false));
 
     let dyn_backend: DynOps = Box::new(backend);
-    let mp_clone = mount_point.to_path_buf();
-    let rec_path = record_path(mount_point);
-    let store_path_str = store.root().display().to_string();
 
     let report = mount_serving_with_timeout(
         &library,
@@ -188,19 +211,6 @@ pub fn run_mount(
         opts.info_timeout_ms,
         move |mounted| {
             let adapter = mounted.adapter();
-
-            // Write mount record for `umount` discovery.
-            let _ = fs::create_dir_all(mounts_dir());
-            let record = MountRecord {
-                pid: std::process::id(),
-                store: store_path_str.clone(),
-                workspace: ws_name_owned.clone(),
-                mount_point: mp_clone.display().to_string(),
-                pipe_name: pipe_name.clone(),
-            };
-            if let Ok(json) = serde_json::to_string_pretty(&record) {
-                let _ = fs::write(&rec_path, json);
-            }
 
             eprintln!(
                 "mounted workspace `{}` at {} (store={}, cache={} MiB, dedup={}s/{}s)",

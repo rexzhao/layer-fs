@@ -1860,40 +1860,68 @@ fn r6_q5_verify_reads_config_fsck_verify_packs_and_gc_rejects_corrupt_pack() {
     let src = tmp.0.join("src");
     std::fs::create_dir_all(&src).unwrap();
 
-    let payload_keep = b"Q5-KEEP-CHUNK-0123456789ABCDEF".repeat(1024);
-    let payload_drop = b"Q5-DROP-CHUNK-FEDCBA9876543210".repeat(1024);
+    // Each payload is ~35 KiB with `pack_target_bytes = 60 KiB`:
+    // - `keep.bin` + `drop.bin` (~70 KiB) fill and seal pack 1,
+    // - `p2_keep.bin` + `p2_drop.bin` (~70 KiB) fill and seal pack 2.
+    let payload_keep = b"Q5-KEEP-CHUNK-0123456789ABCDEF01234".repeat(1024); // 35 KiB
+    let payload_drop = b"Q5-DROP-CHUNK-FEDCBA987654321098765".repeat(1024); // 35 KiB
     std::fs::write(src.join("keep.bin"), &payload_keep).unwrap();
     std::fs::write(src.join("drop.bin"), &payload_drop).unwrap();
 
     let cfg = StoreConfig {
         codec: Codec::None,
+        pack_target_bytes: 60 * 1024,
         verify_reads: true,
         ..StoreConfig::default()
     };
     let store = DedupStore::init(&store_dir, cfg).unwrap();
     store.import_dir(&src, "ws", 2, None).unwrap();
+    // Seal pack 1 cleanly so the next batch is guaranteed to land in a separate pack 2.
+    let seal_only = store.gc(99).unwrap();
+    assert_eq!(seal_only.compacted_packs, 0);
+
+    // Add a second batch of files into pack 2 (both a live chunk and a dead chunk).
+    let payload_p2_keep = b"Q5-R4-PACK2-KEEP-0123456789ABCDEF01".repeat(1024); // 35 KiB
+    let payload_p2_drop = b"Q5-R4-PACK2-DROP-FEDCBA987654321098".repeat(1024); // 35 KiB
+    std::fs::write(src.join("p2_keep.bin"), &payload_p2_keep).unwrap();
+    std::fs::write(src.join("p2_drop.bin"), &payload_p2_drop).unwrap();
+    store.import_dir_update(&src, "ws", 2, None).unwrap();
 
     // Clean store passes `fsck --verify-packs` with 0 corrupt chunks.
     let clean = store.fsck_with_options(false, true).unwrap();
-    assert!(clean.verified_chunks >= 2);
+    assert!(clean.verified_chunks >= 4);
     assert_eq!(clean.corrupt_chunks, 0);
 
-    // Delete `drop.bin` so pack 1 has ~50% dead bytes (eligible for GC compaction).
+    // Delete `drop.bin` and `p2_drop.bin` so BOTH pack 1 and the later healthy pack are eligible for GC compaction.
     {
         let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
-        let f = backend
+        let f1 = backend
             .create_or_open(&OpsPath::new(b"/drop.bin"), Disposition::Open)
             .unwrap();
-        backend.remove_at(0, b"drop.bin", f.file_id).unwrap();
+        backend.remove_at(0, b"drop.bin", f1.file_id).unwrap();
+        let f2 = backend
+            .create_or_open(&OpsPath::new(b"/p2_drop.bin"), Disposition::Open)
+            .unwrap();
+        backend.remove_at(0, b"p2_drop.bin", f2.file_id).unwrap();
     }
 
-    // Corrupt 1 payload byte of `keep.bin`'s live chunk in pack 1.
+    // Corrupt 1 payload byte of `keep.bin`'s live chunk in its pack.
     let (pack_id, offset) = {
         let conn = store.open_conn().unwrap();
+        let manifest: Vec<u8> = conn
+            .query_row(
+                "SELECT i.manifest FROM dentries d JOIN inodes i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
+                 WHERE d.display_name = X'6B6565702E62696E'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         let (pid, off): (i64, i64) = conn
-            .query_row("SELECT pack_id, offset FROM chunks LIMIT 1", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT pack_id, offset FROM chunks WHERE hash = ?1",
+                rusqlite::params![&manifest[..32]],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         (pid as u64, off as usize)
     };
@@ -1906,12 +1934,25 @@ fn r6_q5_verify_reads_config_fsck_verify_packs_and_gc_rejects_corrupt_pack() {
     let scrubbed = store.fsck_with_options(false, true).unwrap();
     assert_eq!(scrubbed.corrupt_chunks, 1);
 
-    // 2. `gc(0)` MUST refuse to silently copy the corrupted chunk into a fresh pack!
-    let gc_err = store.gc(0).unwrap_err();
+    // 2. R4: `gc(0)` MUST skip the corrupt pack (NOT migrate corrupt bytes AND NOT abort!)
+    //    while STILL compacting the healthy pack(s) after it!
+    let gc_sum = store.gc(0).unwrap();
+    assert_eq!(gc_sum.skipped_corrupt_packs, 1);
     assert!(
-        matches!(gc_err, fs_dedup::Error::Corrupt(_)),
-        "GC must reject corrupt chunk during compaction, got {gc_err:?}"
+        gc_sum.compacted_packs >= 1,
+        "GC must still compact healthy packs after skipping a corrupt pack"
     );
+    // Healthy `p2_keep.bin` remains intact after compaction.
+    {
+        let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+        let f = backend
+            .create_or_open(&OpsPath::new(b"/p2_keep.bin"), Disposition::Open)
+            .unwrap();
+        assert_eq!(
+            backend.read(f.file_id, 0, payload_p2_keep.len()).unwrap(),
+            payload_p2_keep
+        );
+    }
 
     // 3. Reopening with `verify_reads = false` disables per-read BLAKE3 check (while `fsck --verify-packs` still checks).
     drop(store);

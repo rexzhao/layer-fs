@@ -624,6 +624,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 sum.moved_chunks,
                 fmt_bytes(sum.reclaimed_disk_bytes),
             );
+            if sum.skipped_corrupt_packs > 0 {
+                eprintln!(
+                    "warning: skipped {} corrupt pack(s); run `dedupfs fsck --verify-packs` to inspect",
+                    sum.skipped_corrupt_packs
+                );
+            }
         }
         "fsck" => {
             let mut fix = false;

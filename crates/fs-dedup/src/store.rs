@@ -156,6 +156,7 @@ pub struct GcSummary {
     pub compacted_packs: u64,
     pub moved_chunks: u64,
     pub reclaimed_disk_bytes: u64,
+    pub skipped_corrupt_packs: u64,
 }
 
 /// Summary returned by `fsck` / `fsck_with_options`.
@@ -774,6 +775,27 @@ impl DedupStore {
             (next_id, unsealed)
         };
         self.packs.writer().sync_from_db(db_next, unsealed)
+    }
+
+    /// R2: Atomically checks that no store writer (`import`/`gc`/`dedup`) currently holds
+    /// `pack.lock`, writes the live mount record `rec_path` WHILE holding `pack.lock`, and
+    /// releases `pack.lock`. Paired with `import_dir_inner` / `gc` acquiring `pack.lock` BEFORE
+    /// checking `active_mount_for_store`, this eliminates the mount-vs-import startup race window.
+    pub(crate) fn write_mount_record_under_pack_lock(
+        &self,
+        rec_path: &Path,
+        record_json: &str,
+    ) -> Result<()> {
+        let Some(_pack_guard) = self.try_acquire_pack_write_lock()? else {
+            return Err(Error::Other(
+                "refusing `mount` while another store writer holds pack.lock (e.g. active import/gc); wait for it to finish".into(),
+            ));
+        };
+        if let Some(parent) = rec_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(rec_path, record_json)?;
+        Ok(())
     }
 
     /// Replays any durably queued `pending_chunk_releases` AND scrubs unsealed packs if ANY
@@ -1473,14 +1495,15 @@ impl DedupStore {
         threads: usize,
         progress_cb: Option<Box<dyn Fn(ImportProgress) + Send + Sync>>,
     ) -> Result<ImportSummary> {
-        // Refuse `import` while ANY workspace in the same store is actively mounted so a live
-        // mount's `remove_at` cannot delete 0-refcount chunks out from under `KnownChunks`.
+        // R2: Acquire `pack.lock` FIRST, then check `active_mount_for_store`. Because `run_mount`
+        // writes its active mount record while holding `pack.lock`, there is zero race window
+        // between a starting mount and an `import`.
+        let _pack_guard = self.acquire_pack_write_lock()?;
         if let Some(mp) = crate::mount::active_mount_for_store(&self.root) {
             return Err(Error::Other(format!(
                 "refusing `import` while store is actively mounted at {mp}; unmount first"
             )));
         }
-        let _pack_guard = self.acquire_pack_write_lock()?;
         // Complete any pending releases and scrub any unsealed packs left over from ANY workspace's
         // interrupted import BEFORE loading `KnownChunks` (R1).
         self.replay_pending_releases_locked()?;
@@ -3218,12 +3241,12 @@ impl DedupStore {
     /// - Sealed packs whose `dead_bytes / size_bytes >= dead_threshold_pct%` are compacted into
     ///   new pack(s) without re-compressing, then the old pack file is deleted.
     pub fn gc(&self, dead_threshold_pct: u8) -> Result<GcSummary> {
+        let _pack_guard = self.acquire_pack_write_lock()?;
         if let Some(mp) = crate::mount::active_mount_for_store(&self.root) {
             return Err(Error::Other(format!(
                 "refusing `gc` while store is actively mounted at {mp}; unmount first"
             )));
         }
-        let _pack_guard = self.acquire_pack_write_lock()?;
         // R1: Before reusing any existing chunks during dedup, scrub unsealed packs if ANY
         // workspace has an interrupted import so dedup never references torn/corrupt chunks!
         self.scrub_unsealed_packs_if_interrupted_locked()?;
@@ -3317,6 +3340,24 @@ impl DedupStore {
                 }
                 out
             };
+
+            // R4: Pre-verify all live chunks in `pack_id` (O(1) RAM) BEFORE appending anything to
+            // a new pack. If any chunk in this pack is corrupt, skip ONLY this pack, record it in
+            // `summary.skipped_corrupt_packs`, and continue compacting remaining healthy packs!
+            let mut corrupt_msg: Option<String> = None;
+            for (hash, old_loc) in &live_chunks {
+                if let Err(Error::Corrupt(msg)) = self.packs.verify_chunk(hash, *old_loc) {
+                    corrupt_msg = Some(msg);
+                    break;
+                }
+            }
+            if let Some(msg) = corrupt_msg {
+                eprintln!(
+                    "[gc] skipping corrupt pack {pack_id}: {msg}; run `dedupfs fsck --verify-packs` to inspect"
+                );
+                summary.skipped_corrupt_packs += 1;
+                continue;
+            }
 
             let mut moved = Vec::with_capacity(live_chunks.len());
             let mut pack_updates = Vec::new();
@@ -3430,14 +3471,19 @@ impl DedupStore {
     /// every stored chunk in `.pack` files end-to-end (header + decompression + BLAKE3-256) in
     /// parallel across CPU cores (Q5).
     pub fn fsck_with_options(&self, fix: bool, verify_packs: bool) -> Result<FsckSummary> {
-        let _pack_guard = if fix {
-            if let Some(mp) = crate::mount::active_mount_for_store(&self.root) {
-                return Err(Error::Other(format!(
-                    "refusing `fsck --fix` while store is actively mounted at {mp}; unmount first"
-                )));
-            }
+        // R5: Hold `pack.lock` whenever `verify_packs == true` (as well as `fix == true`) so a
+        // concurrent offline `gc` cannot move or delete packs out from under pack verification
+        // and cause false-positive corruption reports!
+        let _pack_guard = if fix || verify_packs {
             let guard = self.acquire_pack_write_lock()?;
-            self.replay_pending_releases_locked()?;
+            if fix {
+                if let Some(mp) = crate::mount::active_mount_for_store(&self.root) {
+                    return Err(Error::Other(format!(
+                        "refusing `fsck --fix` while store is actively mounted at {mp}; unmount first"
+                    )));
+                }
+                self.replay_pending_releases_locked()?;
+            }
             Some(guard)
         } else {
             None
