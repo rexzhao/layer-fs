@@ -40,7 +40,8 @@ use layerfs_workspace::{
 const DEFAULT_FILE_MODE: u32 = 0o644;
 const DEFAULT_DIR_MODE: u32 = 0o755;
 const SERIAL_POOL_BATCH: u64 = 256;
-const MAX_STAT_CACHE_ENTRIES: usize = 65_536;
+const STAT_CACHE_SHARDS: usize = 16;
+const MAX_STAT_CACHE_PER_SHARD: usize = 4_096; // 16 * 4096 = 65,536 total
 
 /// Folded child name -> `(exact_stored_name, child_serial)`.
 type DirTable = HashMap<Vec<u8>, (Vec<u8>, u64)>;
@@ -54,14 +55,89 @@ struct DirCache {
     mut_gen: u64,
 }
 
-/// Concurrent-reader inode `NodeInfo` cache eliminating N+1 `view.stat()` calls on repeated
-/// `read_dir_with_info`, `get_info`, and `lookup_child_info` callbacks.
-/// `mut_gen` prevents a concurrent read miss from publishing a stale `ViewStat` after a write.
+/// One shard of the concurrent-reader inode `NodeInfo` cache (Q2):
+/// - Sharded by `serial` so concurrent writers on one shard never contend with or invalidate
+///   reads on other shards,
+/// - Uses a dense `entries` Vec + `index` HashMap + rotating `cursor` for O(evicted) CLOCK
+///   partial eviction instead of clearing the entire table at capacity.
 #[derive(Default)]
-struct StatCache {
-    entries: HashMap<u64, NodeInfo>,
+struct StatCacheShard {
+    entries: Vec<(u64, NodeInfo, AtomicBool)>,
+    index: HashMap<u64, usize>,
+    cursor: usize,
     mut_gen: u64,
 }
+
+impl StatCacheShard {
+    #[inline]
+    fn get(&self, serial: u64) -> Option<NodeInfo> {
+        let &slot = self.index.get(&serial)?;
+        let (_, info, ref_bit) = &self.entries[slot];
+        ref_bit.store(true, Ordering::Relaxed);
+        Some(info.clone())
+    }
+
+    fn insert(&mut self, serial: u64, info: NodeInfo, limit: usize) {
+        if let Some(&slot) = self.index.get(&serial) {
+            self.entries[slot].1 = info;
+            self.entries[slot].2.store(true, Ordering::Relaxed);
+            return;
+        }
+        if self.entries.len() >= limit {
+            self.evict_quarter(limit);
+        }
+        let slot = self.entries.len();
+        self.entries.push((serial, info, AtomicBool::new(true)));
+        self.index.insert(serial, slot);
+    }
+
+    fn remove(&mut self, serial: u64) {
+        if let Some(slot) = self.index.remove(&serial) {
+            self.entries.swap_remove(slot);
+            if slot < self.entries.len() {
+                let moved_serial = self.entries[slot].0;
+                self.index.insert(moved_serial, slot);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.cursor = 0;
+    }
+
+    /// O(evicted) CLOCK partial eviction: scans directly from `self.cursor` in the dense `entries`
+    /// array, clearing ref bits on hot entries and swap-removing ~25% cold entries in O(1) each.
+    fn evict_quarter(&mut self, limit: usize) {
+        let target = (limit / 4).max(1);
+        let mut removed = 0usize;
+        let max_steps = self.entries.len().saturating_mul(2).max(1);
+        let mut steps = 0usize;
+        while removed < target && !self.entries.is_empty() && steps < max_steps {
+            steps += 1;
+            let len = self.entries.len();
+            let idx = self.cursor % len;
+            if self.entries[idx].2.swap(false, Ordering::Relaxed) {
+                self.cursor = (idx + 1) % len;
+            } else {
+                let evicted_serial = self.entries[idx].0;
+                self.index.remove(&evicted_serial);
+                self.entries.swap_remove(idx);
+                if idx < self.entries.len() {
+                    let moved_serial = self.entries[idx].0;
+                    self.index.insert(moved_serial, idx);
+                    self.cursor = idx;
+                } else {
+                    self.cursor = 0;
+                }
+                removed += 1;
+            }
+        }
+    }
+}
+
+type StatCacheShards = Arc<Vec<RwLock<StatCacheShard>>>;
 
 /// Persistent retained `StoreOperation` + `SourceView` shared across all concurrent WinFsp
 /// callbacks until `commit()` or `close()` explicitly releases it (eliminating 2 overlay SQLite
@@ -96,8 +172,9 @@ pub struct WinFspBackend {
     serial_pool: Arc<Mutex<(u64, u64)>>,
     /// Concurrent-read case-folded directory lookup cache.
     dir_cache: Arc<RwLock<DirCache>>,
-    /// Concurrent-read `NodeInfo` cache eliminating N+1 `view.stat()` on warm `read_dir_with_info`.
-    stat_cache: Arc<RwLock<StatCache>>,
+    /// Sharded concurrent-read `NodeInfo` CLOCK cache eliminating N+1 `view.stat()` on warm
+    /// `read_dir_with_info`, `get_info`, and `lookup_child_info` without global lock contention (Q2).
+    stat_cache: StatCacheShards,
     /// Serializes mutating operations so namespace & overlay updates stay consistent.
     write_lock: Arc<Mutex<()>>,
     /// M5: Set to `true` by `apply_op` once a mutation reaches `Outcome::Applied` inside
@@ -133,16 +210,26 @@ impl WinFspBackend {
     /// Creates a WinFsp backend over `workspace`, sharing `gate` with `commit`.
     #[must_use]
     pub fn new(workspace: Arc<BoundWorkspace>, gate: Arc<RwLock<()>>) -> Self {
+        let stat_cache = Arc::new(
+            (0..STAT_CACHE_SHARDS)
+                .map(|_| RwLock::new(StatCacheShard::default()))
+                .collect(),
+        );
         Self {
             workspace,
             gate,
             cached_view: Arc::new(RwLock::new(None)),
             serial_pool: Arc::new(Mutex::new((0, 0))),
             dir_cache: Arc::new(RwLock::new(DirCache::default())),
-            stat_cache: Arc::new(RwLock::new(StatCache::default())),
+            stat_cache,
             write_lock: Arc::new(Mutex::new(())),
             write_applied: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[inline]
+    fn stat_shard_idx(serial: u64) -> usize {
+        (serial as usize) & (STAT_CACHE_SHARDS - 1)
     }
 
     /// Releases the cached `BaseSource` / `SourceView` (must be called under `gate.write()` before
@@ -170,33 +257,29 @@ impl WinFspBackend {
     }
 
     fn stat_cache_put(&self, serial: u64, info: NodeInfo) {
-        let mut cache = self
-            .stat_cache
+        let mut shard = self.stat_cache[Self::stat_shard_idx(serial)]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.mut_gen = cache.mut_gen.wrapping_add(1);
-        if cache.entries.len() >= MAX_STAT_CACHE_ENTRIES {
-            cache.entries.clear();
-        }
-        cache.entries.insert(serial, info);
+        shard.mut_gen = shard.mut_gen.wrapping_add(1);
+        shard.insert(serial, info, MAX_STAT_CACHE_PER_SHARD);
     }
 
     fn stat_cache_remove(&self, serial: u64) {
-        let mut cache = self
-            .stat_cache
+        let mut shard = self.stat_cache[Self::stat_shard_idx(serial)]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.mut_gen = cache.mut_gen.wrapping_add(1);
-        cache.entries.remove(&serial);
+        shard.mut_gen = shard.mut_gen.wrapping_add(1);
+        shard.remove(serial);
     }
 
     fn stat_cache_clear(&self) {
-        let mut cache = self
-            .stat_cache
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.mut_gen = cache.mut_gen.wrapping_add(1);
-        cache.entries.clear();
+        for shard_lock in self.stat_cache.iter() {
+            let mut shard = shard_lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shard.mut_gen = shard.mut_gen.wrapping_add(1);
+            shard.clear();
+        }
     }
 
     fn get_node_info_cached(
@@ -205,28 +288,24 @@ impl WinFspBackend {
         view: &SourceView,
         serial: u64,
     ) -> OpsResult<NodeInfo> {
+        let shard_idx = Self::stat_shard_idx(serial);
         let start_gen = {
-            let cache = self
-                .stat_cache
+            let shard = self.stat_cache[shard_idx]
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(hit) = cache.entries.get(&serial) {
-                return Ok(hit.clone());
+            if let Some(hit) = shard.get(serial) {
+                return Ok(hit);
             }
-            cache.mut_gen
+            shard.mut_gen
         };
         let stat = view.stat(op.overlay(), serial).map_err(map_workspace_err)?;
         let info = node_info_of(view, &stat);
         {
-            let mut cache = self
-                .stat_cache
+            let mut shard = self.stat_cache[shard_idx]
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cache.mut_gen == start_gen {
-                if cache.entries.len() >= MAX_STAT_CACHE_ENTRIES {
-                    cache.entries.clear();
-                }
-                cache.entries.insert(serial, info.clone());
+            if shard.mut_gen == start_gen {
+                shard.insert(serial, info.clone(), MAX_STAT_CACHE_PER_SHARD);
             }
         }
         Ok(info)
@@ -468,6 +547,10 @@ impl WinFspBackend {
     }
 
     fn dir_cache_insert(&self, dir_serial: u64, folded: Vec<u8>, stored: Vec<u8>, child: u64) {
+        // Q1: Creating/renaming a child updates the parent directory's mtime/subdirs in upstream;
+        // evict the parent directory's cached stat so `get_info` / Explorer / Git untracked cache
+        // always observe the updated directory mtime immediately.
+        self.stat_cache_remove(dir_serial);
         let mut cache = self
             .dir_cache
             .write()
@@ -479,6 +562,8 @@ impl WinFspBackend {
     }
 
     fn dir_cache_remove_entry(&self, dir_serial: u64, folded: &[u8]) {
+        // Q1: Removing/moving a child out updates the parent directory's mtime/subdirs in upstream.
+        self.stat_cache_remove(dir_serial);
         let mut cache = self
             .dir_cache
             .write()
@@ -499,6 +584,7 @@ impl WinFspBackend {
     }
 
     fn dir_cache_remove_dir(&self, dir_serial: u64) {
+        self.stat_cache_remove(dir_serial);
         let mut cache = self
             .dir_cache
             .write()
@@ -1082,43 +1168,51 @@ impl WorkspaceOps for WinFspBackend {
             let dir_serial = to_serial(view, dir_id);
             let table = self.get_dir_table(op, view, dir_serial)?;
             let mut out = Vec::with_capacity(table.len());
+            // Group entries by stat shard so each shard lock is acquired at most ONCE per listing
+            // and concurrent mutations in unrelated shards never block cache population (Q2).
+            let mut by_shard: [Vec<(&[u8], u64)>; STAT_CACHE_SHARDS] =
+                std::array::from_fn(|_| Vec::new());
+            for (name, serial) in table.values() {
+                by_shard[Self::stat_shard_idx(*serial)].push((name.as_slice(), *serial));
+            }
+            let mut start_gens = [0u64; STAT_CACHE_SHARDS];
             let mut misses: Vec<(&[u8], u64)> = Vec::new();
-            let start_gen = {
-                let cache = self
-                    .stat_cache
+            for (shard_idx, entries) in by_shard.iter().enumerate() {
+                if entries.is_empty() {
+                    continue;
+                }
+                let shard = self.stat_cache[shard_idx]
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (name, serial) in table.values() {
-                    if let Some(info) = cache.entries.get(serial) {
-                        out.push((name.clone(), info.clone()));
+                start_gens[shard_idx] = shard.mut_gen;
+                for &(name, serial) in entries {
+                    if let Some(info) = shard.get(serial) {
+                        out.push((name.to_vec(), info));
                     } else {
-                        misses.push((name.as_slice(), *serial));
+                        misses.push((name, serial));
                     }
                 }
-                cache.mut_gen
-            };
+            }
             if !misses.is_empty() {
-                let mut fetched: Vec<(u64, NodeInfo)> = Vec::with_capacity(misses.len());
+                let mut fetched_by_shard: [Vec<(u64, NodeInfo)>; STAT_CACHE_SHARDS] =
+                    std::array::from_fn(|_| Vec::new());
                 for (name, serial) in misses {
                     if let Ok(stat) = view.stat(op.overlay(), serial) {
                         let info = node_info_of(view, &stat);
-                        fetched.push((serial, info.clone()));
+                        fetched_by_shard[Self::stat_shard_idx(serial)].push((serial, info.clone()));
                         out.push((name.to_vec(), info));
                     }
                 }
-                if !fetched.is_empty() {
-                    let mut cache = self
-                        .stat_cache
+                for (shard_idx, items) in fetched_by_shard.into_iter().enumerate() {
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let mut shard = self.stat_cache[shard_idx]
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if cache.mut_gen == start_gen {
-                        if cache.entries.len().saturating_add(fetched.len())
-                            >= MAX_STAT_CACHE_ENTRIES
-                        {
-                            cache.entries.clear();
-                        }
-                        for (serial, info) in fetched {
-                            cache.entries.insert(serial, info);
+                    if shard.mut_gen == start_gens[shard_idx] {
+                        for (serial, info) in items {
+                            shard.insert(serial, info, MAX_STAT_CACHE_PER_SHARD);
                         }
                     }
                 }
@@ -1285,6 +1379,8 @@ impl WorkspaceOps for WinFspBackend {
                         }
                     };
                     self.apply_op(op, view, remove_op, now_time())?;
+                    self.stat_cache_remove(dst_parent);
+                    self.stat_cache_remove(dst_serial);
                     if dst_stat.kind == InodeKind::Directory {
                         self.dir_cache_remove_dir(dst_serial);
                     }
@@ -1745,6 +1841,87 @@ mod tests {
         // `remove_at` evicts `stat_cache` cleanly.
         ops.remove_at(dir_id, b"a.bin", f1.file_id).unwrap();
         assert!(ops.read_dir_with_info(dir_id).unwrap().is_empty());
+        ws.close().unwrap();
+    }
+
+    #[test]
+    fn q1_q2_parent_dir_mtime_updates_on_mutations_and_sharded_clock_evicts_fairly() {
+        let tmp = TempDir::new("q1_q2_parent_mtime_and_clock");
+        let repo = Repo::init(
+            tmp.0.join("repo"),
+            PersistenceProfile::Disposable,
+            DEFAULT_VOLUME_SIZE_BYTES,
+        )
+        .unwrap();
+        let ws = repo.open_workspace("work").unwrap();
+        let ops = ws.backend();
+
+        let dir_a = ops.mkdir(&Path::new(b"/dir_a")).unwrap();
+        let dir_b = ops.mkdir(&Path::new(b"/dir_b")).unwrap();
+
+        // Warm `stat_cache` for both parent directories.
+        let mtime_a0 = ops.get_info(dir_a).unwrap().times.written;
+        let mtime_b0 = ops.get_info(dir_b).unwrap().times.written;
+
+        // Sleep briefly so wall-clock mtime advances past `mtime_a0` / `mtime_b0`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // 1. Create file in `/dir_a` MUST invalidate `/dir_a`'s cached stat & expose newer mtime!
+        let f = ops
+            .create_or_open(&Path::new(b"/dir_a/new.txt"), Disposition::Create)
+            .unwrap();
+        let mtime_a1 = ops.get_info(dir_a).unwrap().times.written;
+        assert!(
+            mtime_a1 > mtime_a0,
+            "parent dir mtime must advance after Create (before={mtime_a0}, after={mtime_a1})"
+        );
+
+        // 2. Rename `/dir_a/new.txt` -> `/dir_b/moved.txt` MUST invalidate BOTH `/dir_a` and `/dir_b`!
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        ops.rename(
+            &Path::new(b"/dir_a/new.txt"),
+            &Path::new(b"/dir_b/moved.txt"),
+            false,
+        )
+        .unwrap();
+        let mtime_a2 = ops.get_info(dir_a).unwrap().times.written;
+        let mtime_b1 = ops.get_info(dir_b).unwrap().times.written;
+        assert!(
+            mtime_a2 > mtime_a1,
+            "source parent dir mtime must advance after Rename (before={mtime_a1}, after={mtime_a2})"
+        );
+        assert!(
+            mtime_b1 > mtime_b0,
+            "dest parent dir mtime must advance after Rename (before={mtime_b0}, after={mtime_b1})"
+        );
+
+        // 3. Remove `/dir_b/moved.txt` MUST invalidate `/dir_b`!
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        ops.remove_at(dir_b, b"moved.txt", f.file_id).unwrap();
+        let mtime_b2 = ops.get_info(dir_b).unwrap().times.written;
+        assert!(
+            mtime_b2 > mtime_b1,
+            "parent dir mtime must advance after Remove (before={mtime_b1}, after={mtime_b2})"
+        );
+
+        // 4. Q2: Direct unit test of `StatCacheShard` O(evicted) CLOCK eviction preserving hot items.
+        let mut shard = StatCacheShard::default();
+        let dummy = ops.get_info(dir_a).unwrap();
+        for serial in 0..100u64 {
+            shard.insert(serial, dummy.clone(), 100);
+        }
+        // Clear ref bits on cold entries (>= 50), keep < 50 hot.
+        for slot in &shard.entries {
+            if slot.0 >= 50 {
+                slot.2.store(false, Ordering::Relaxed);
+            }
+        }
+        shard.insert(100, dummy, 100);
+        assert_eq!(shard.entries.len(), 76); // 100 - 25 evicted + 1 inserted
+        for hot in 0..50u64 {
+            assert!(shard.index.contains_key(&hot), "hot serial {hot} must survive CLOCK pass");
+        }
+        assert!(shard.cursor > 0);
         ws.close().unwrap();
     }
 }
