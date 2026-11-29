@@ -238,6 +238,11 @@ CREATE TABLE IF NOT EXISTS pending_chunk_releases (
     hash        BLOB PRIMARY KEY,
     count       INTEGER NOT NULL
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS import_state (
+    ws_id       INTEGER PRIMARY KEY,
+    in_progress INTEGER NOT NULL
+) WITHOUT ROWID;
 "#;
 
 /// Opens and configures `meta.sqlite` with fast WAL settings tuned for metadata-only workloads.

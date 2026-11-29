@@ -1015,6 +1015,10 @@ impl DedupStore {
         tx.execute("DELETE FROM dentries WHERE ws_id = ?1", params![ws_id as i64])?;
         tx.execute("DELETE FROM inodes WHERE ws_id = ?1", params![ws_id as i64])?;
         tx.execute(
+            "DELETE FROM import_state WHERE ws_id = ?1",
+            params![ws_id as i64],
+        )?;
+        tx.execute(
             "DELETE FROM workspaces WHERE ws_id = ?1",
             params![ws_id as i64],
         )?;
@@ -1264,6 +1268,7 @@ impl DedupStore {
         Ok(canon_src)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn delete_subtree(
         tx: &rusqlite::Transaction<'_>,
         ws_id: u64,
@@ -1272,6 +1277,7 @@ impl DedupStore {
         root_child_id: u64,
         root_kind: u8,
         overlay_to_delete: &mut Vec<u64>,
+        skip_release_hashes: &HashSet<Hash32>,
     ) -> Result<u64> {
         let mut removed = 0u64;
         // Remove the entry binding in parent first.
@@ -1308,7 +1314,9 @@ impl DedupStore {
                         // Persist deferred chunk releases atomically inside the same transaction
                         // as the inode delete so a crash/failure never drifts refcounts.
                         for e in decode_manifest(&row.manifest)? {
-                            enqueue_pending_chunk_release(tx, &e.hash, 1)?;
+                            if !skip_release_hashes.contains(&e.hash) {
+                                enqueue_pending_chunk_release(tx, &e.hash, 1)?;
+                            }
                         }
                     } else if row.storage_mode == STORAGE_OVERLAY {
                         overlay_to_delete.push(node_id);
@@ -1334,9 +1342,129 @@ impl DedupStore {
         threads: usize,
         progress_cb: Option<Box<dyn Fn(ImportProgress) + Send + Sync>>,
     ) -> Result<ImportSummary> {
+        // Refuse `import` while ANY workspace in the same store is actively mounted so a live
+        // mount's `remove_at` cannot delete 0-refcount chunks out from under `KnownChunks`.
+        if let Some(mp) = crate::mount::active_mount_for_store(&self.root) {
+            return Err(Error::Other(format!(
+                "refusing `import` while store is actively mounted at {mp}; unmount first"
+            )));
+        }
         let _pack_guard = self.acquire_pack_write_lock()?;
         // Complete any pending releases from a previously interrupted import before starting.
         self.replay_pending_releases_locked()?;
+
+        // Q3: Check whether a prior import into `ws_id` was interrupted (e.g. power loss before
+        // final pack/overlay `sync_data` + `PRAGMA synchronous = FULL`), then durably record
+        // `import_state.in_progress = 1` under `synchronous = FULL` BEFORE writing any files.
+        let was_interrupted: bool = {
+            let mut conn = self.meta.lock().unwrap();
+            let prev: bool = conn
+                .query_row(
+                    "SELECT in_progress FROM import_state WHERE ws_id = ?1",
+                    params![ws_id as i64],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some_and(|v| v != 0);
+            let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
+            let mark_res: Result<()> = (|| {
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO import_state (ws_id, in_progress) VALUES (?1, 1)",
+                    params![ws_id as i64],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })();
+            let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
+            mark_res?;
+            prev
+        };
+
+        // Q3 recovery: If the previous import crashed mid-flight, any chunks written to an unsealed
+        // pack (`sealed = 0`) might have unsynced/torn bytes on disk (sealed packs were already
+        // `sync_data()`'d in `seal_active()`). Verify all chunks in unsealed packs and evict any
+        // corrupt/truncated ones from `chunks` BEFORE loading `KnownChunks`, so `--update`
+        // automatically re-writes them cleanly from the host source directory!
+        let mut evicted_corrupt_set: HashSet<Hash32> = HashSet::new();
+        if is_update && was_interrupted {
+            let unsealed_chunks: Vec<(Hash32, ChunkLoc)> = {
+                let conn = self.meta.lock().unwrap();
+                let mut stmt = conn.prepare(
+                    "SELECT c.hash, c.pack_id, c.offset, c.raw_len, c.stored_len, c.codec
+                     FROM chunks c
+                     JOIN packs p ON p.pack_id = c.pack_id
+                     WHERE p.sealed = 0",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u64,
+                        r.get::<_, i64>(3)? as u32,
+                        r.get::<_, i64>(4)? as u32,
+                        r.get::<_, i64>(5)? as u8,
+                    ))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (hb, pack_id, offset, raw_len, stored_len, codec_u8) = row?;
+                    if hb.len() == 32 {
+                        if let Ok(codec) = Codec::from_u8(codec_u8) {
+                            let h: Hash32 = hb.try_into().unwrap();
+                            out.push((
+                                h,
+                                ChunkLoc {
+                                    pack_id,
+                                    offset,
+                                    raw_len,
+                                    stored_len,
+                                    codec,
+                                },
+                            ));
+                        }
+                    }
+                }
+                out
+            };
+            let mut corrupt_chunks: Vec<(Hash32, ChunkLoc)> = Vec::new();
+            for (hash, loc) in unsealed_chunks {
+                if self.packs.verify_chunk(&hash, loc).is_err() {
+                    corrupt_chunks.push((hash, loc));
+                }
+            }
+            if !corrupt_chunks.is_empty() {
+                let mut dead_by_pack: HashMap<u64, u64> = HashMap::new();
+                let mut hashes = Vec::with_capacity(corrupt_chunks.len());
+                {
+                    let mut conn = self.meta.lock().unwrap();
+                    let tx = conn.transaction()?;
+                    {
+                        let mut del = tx.prepare_cached("DELETE FROM chunks WHERE hash = ?1")?;
+                        for &(hash, loc) in &corrupt_chunks {
+                            if del.execute(params![hash.as_slice()])? > 0 {
+                                let rec = RECORD_HEADER_BYTES as u64 + u64::from(loc.stored_len);
+                                *dead_by_pack.entry(loc.pack_id).or_insert(0) += rec;
+                                hashes.push(hash);
+                                evicted_corrupt_set.insert(hash);
+                            }
+                        }
+                        let mut upd_pack = tx.prepare_cached(
+                            "UPDATE packs
+                             SET live_bytes = MAX(0, live_bytes - ?1),
+                                 dead_bytes = dead_bytes + ?1
+                             WHERE pack_id = ?2",
+                        )?;
+                        for (pid, dead) in dead_by_pack {
+                            upd_pack.execute(params![dead as i64, pid as i64])?;
+                        }
+                    }
+                    tx.commit()?;
+                }
+                self.invalidate_chunk_locs(&hashes);
+            }
+        }
+        let evicted_corrupt = Arc::new(evicted_corrupt_set);
 
         struct ExistingChild {
             display_name: Vec<u8>,
@@ -1777,6 +1905,7 @@ impl DedupStore {
         // Stage 3: sequential SQLite metadata committer thread.
         let store_c = Arc::clone(self);
         let budget_c = Arc::clone(&budget);
+        let evicted_c = Arc::clone(&evicted_corrupt);
         let f_c = Arc::clone(&files_done);
         let upd_c = Arc::clone(&updated_done);
         let l_c = Arc::clone(&logical_done);
@@ -1801,6 +1930,8 @@ impl DedupStore {
                     upsert_pack_updates(&tx, &cb.pack_updates)?;
 
                     // Collect old chunk refs from modified files being replaced in place.
+                    // Skip any hashes already evicted as corrupt during Q3 recovery (their `chunks`
+                    // row no longer exists, so they must not cancel out freshly re-written refs).
                     let mut old_refs: HashMap<Hash32, u64> = HashMap::new();
                     for item in &cb.files {
                         if let Some(old_mode) = item.replacing_mode {
@@ -1808,7 +1939,9 @@ impl DedupStore {
                                 if let Some(old_row) = load_inode(&tx, ws_id, item.inode_id)? {
                                     if !old_row.manifest.is_empty() {
                                         for e in decode_manifest(&old_row.manifest)? {
-                                            *old_refs.entry(e.hash).or_insert(0) += 1;
+                                            if !evicted_c.contains(&e.hash) {
+                                                *old_refs.entry(e.hash).or_insert(0) += 1;
+                                            }
                                         }
                                     }
                                 }
@@ -2162,6 +2295,7 @@ impl DedupStore {
                                     p.inode_id,
                                     p.kind,
                                     &mut ov,
+                                    &evicted_corrupt,
                                 )?;
                                 removed_done.fetch_add(n, Ordering::Relaxed);
                                 tx.commit()?;
@@ -2195,7 +2329,8 @@ impl DedupStore {
                         let mut replacing_mode = None;
                         let inode_id = if let Some(p) = prev {
                             if p.kind == KIND_FILE {
-                                if p.size == meta.len()
+                                if !was_interrupted
+                                    && p.size == meta.len()
                                     && p.written_ns == written_ns
                                     && p.attributes == attrs
                                 {
@@ -2228,6 +2363,7 @@ impl DedupStore {
                                         p.inode_id,
                                         p.kind,
                                         &mut ov,
+                                        &evicted_corrupt,
                                     )?;
                                     removed_done.fetch_add(n, Ordering::Relaxed);
                                     tx.commit()?;
@@ -2280,6 +2416,7 @@ impl DedupStore {
                                 child.inode_id,
                                 child.kind,
                                 &mut ov,
+                                &evicted_corrupt,
                             )?;
                             removed_done.fetch_add(n, Ordering::Relaxed);
                         }
@@ -2369,8 +2506,9 @@ impl DedupStore {
             }
         }
 
-        // Update workspace's `next_inode` counter under `synchronous = FULL` so both pack bytes
-        // and all imported SQLite WAL frames survive power loss before `import` returns.
+        // Update workspace's `next_inode` counter AND clear `import_state.in_progress` under
+        // `synchronous = FULL` AFTER all pack & pinned-overlay `sync_data()` calls complete, so
+        // both payload bytes and SQLite metadata are durable before marking the import clean (Q3).
         let final_next = next_inode.load(Ordering::Relaxed);
         {
             let mut conn = self.meta.lock().unwrap();
@@ -2380,6 +2518,10 @@ impl DedupStore {
                 tx.execute(
                     "UPDATE workspaces SET next_inode = MAX(next_inode, ?1) WHERE ws_id = ?2",
                     params![final_next as i64, ws_id as i64],
+                )?;
+                tx.execute(
+                    "DELETE FROM import_state WHERE ws_id = ?1",
+                    params![ws_id as i64],
                 )?;
                 tx.commit()?;
                 Ok(())

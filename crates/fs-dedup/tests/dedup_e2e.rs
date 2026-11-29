@@ -1746,3 +1746,100 @@ fn r5_m1_m3_m6_dedup_duplicate_spill_accounting_and_blocked_checkpoint_clean_mar
         b"clean"
     );
 }
+
+#[test]
+fn r6_q3_interrupted_import_marker_forces_reverify_and_heals_torn_pack_and_overlay() {
+    let tmp = TempDir::new("r6_q3_import_recovery");
+    let store_dir = tmp.0.join("store");
+    let src = tmp.0.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+
+    let chunk_payload = b"Q3-RECOVERY-PACK-DATA-0123456789ABCDEF".repeat(1024);
+    let hot_payload = b"Q3-HOT-PINNED-DB-CONTENT-0123456789";
+    std::fs::write(src.join("data.bin"), &chunk_payload).unwrap();
+    std::fs::write(src.join("ArtifactDB"), hot_payload).unwrap();
+
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    let s1 = store.import_dir(&src, "ws", 2, None).unwrap();
+    assert_eq!(s1.files, 2);
+    let ws_id = s1.ws_id;
+
+    // After a clean import, `import_state` must be empty and a no-op `--update` skips both files.
+    let noop = store.import_dir_update(&src, "ws", 2, None).unwrap();
+    assert_eq!(noop.unchanged_files, 2);
+    assert_eq!(noop.updated_files, 0);
+
+    // Simulate a mid-import power loss:
+    // 1. Leave `import_state.in_progress = 1` in SQLite.
+    // 2. Corrupt BOTH the unsealed pack file payload AND the pinned overlay file on disk,
+    //    while keeping the source files' size and mtime completely unchanged!
+    let (pack_id, offset, hot_inode_id) = {
+        let conn = store.open_conn().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO import_state (ws_id, in_progress) VALUES (?1, 1)",
+            rusqlite::params![ws_id as i64],
+        )
+        .unwrap();
+        let (pid, off): (i64, i64) = conn
+            .query_row("SELECT pack_id, offset FROM chunks LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let hot_id: i64 = conn
+            .query_row(
+                "SELECT inode_id FROM inodes WHERE ws_id = ?1 AND pinned_overlay = 1",
+                rusqlite::params![ws_id as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (pid as u64, off as usize, hot_id as u64)
+    };
+
+    let pack_file = fs_dedup::pack::pack_path(&store_dir.join("packs"), pack_id);
+    let mut pack_bytes = std::fs::read(&pack_file).unwrap();
+    pack_bytes[offset + 48 + 5] ^= 0xFF; // corrupt compressed/raw chunk payload
+    std::fs::write(&pack_file, &pack_bytes).unwrap();
+
+    let hot_ov = store.overlay().file_path(ws_id, hot_inode_id);
+    std::fs::write(&hot_ov, vec![0u8; hot_payload.len()]).unwrap(); // zeroed torn overlay
+
+    // Reopen store (fresh cache) and run `import --update`:
+    // MUST ignore size/mtime fast-skip, evict the corrupt unsealed chunk, re-write it from source,
+    // re-copy + sync the pinned overlay, and clear `import_state`!
+    drop(store);
+    let reopened = DedupStore::open(&store_dir).unwrap();
+    let healed = reopened.import_dir_update(&src, "ws", 2, None).unwrap();
+    assert_eq!(
+        healed.unchanged_files, 0,
+        "interrupted import marker must disable size/mtime fast-skip"
+    );
+    assert_eq!(healed.updated_files, 2);
+
+    // Verify both files now read back 100% intact and fsck reports zero issues.
+    let backend = DedupWorkspaceBackend::open(reopened.clone(), "ws").unwrap();
+    let f_data = backend
+        .create_or_open(&OpsPath::new(b"/data.bin"), Disposition::Open)
+        .unwrap();
+    assert_eq!(
+        backend.read(f_data.file_id, 0, chunk_payload.len()).unwrap(),
+        chunk_payload
+    );
+    let f_hot = backend
+        .create_or_open(&OpsPath::new(b"/ArtifactDB"), Disposition::Open)
+        .unwrap();
+    assert_eq!(
+        backend.read(f_hot.file_id, 0, hot_payload.len()).unwrap(),
+        hot_payload
+    );
+    drop(backend);
+
+    let check = reopened.fsck(false).unwrap();
+    assert_eq!(check.missing_chunks, 0);
+    assert_eq!(check.mismatched_refcounts, 0);
+    assert_eq!(check.orphan_chunks, 0);
+    assert_eq!(check.pack_accounting_fixed, 0);
+
+    // Subsequent `--update` sees the cleared marker and takes the fast path again!
+    let fast_again = reopened.import_dir_update(&src, "ws", 2, None).unwrap();
+    assert_eq!(fast_again.unchanged_files, 2);
+}

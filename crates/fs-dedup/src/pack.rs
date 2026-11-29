@@ -497,6 +497,13 @@ impl PackStore {
         outcome
     }
 
+    /// Reads and verifies one chunk directly from its `.pack` file (header + decompress + BLAKE3-256),
+    /// bypassing the RAM chunk cache. Used by interrupted-import recovery (Q3) and `fsck --verify-packs`.
+    pub fn verify_chunk(&self, hash: &Hash32, loc: ChunkLoc) -> Result<()> {
+        let _ = self.read_chunk_uncached(hash, loc)?;
+        Ok(())
+    }
+
     fn read_chunk_uncached(&self, hash: &Hash32, loc: ChunkLoc) -> Result<Arc<[u8]>> {
         let file = self.open_reader(loc.pack_id)?;
         let total_len = RECORD_HEADER_BYTES + loc.stored_len as usize;
