@@ -256,10 +256,6 @@ CREATE TABLE IF NOT EXISTS import_state (
     epoch       INTEGER NOT NULL DEFAULT 0,
     scrubbed    INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS evicted_corrupt_chunks (
-    hash        BLOB PRIMARY KEY
-) WITHOUT ROWID;
 "#;
 
 /// Opens and configures `meta.sqlite` with fast WAL settings tuned for metadata-only workloads.

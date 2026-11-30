@@ -74,7 +74,9 @@ fn norm_path_key(p: &Path) -> String {
 /// OS liveness lock file under `<store_root>/mounts/*.lock`.
 ///
 /// Stale lock files left behind by crashed processes are deleted automatically during this check.
+#[cfg(windows)]
 pub fn has_active_mount_lock(store_root: &Path) -> Option<String> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
     let entries = fs::read_dir(store_root.join("mounts")).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -89,9 +91,9 @@ pub fn has_active_mount_lock(store_root: &Path) -> Option<String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 continue;
             }
-            Err(_) => {
-                // On Windows, `FILE_SHARE_READ`-only handles block `remove_file` with
-                // `ERROR_SHARING_VIOLATION`, proving the mount process is alive right now.
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                // `FILE_SHARE_READ`-only handle held by a live mount blocks `remove_file` with
+                // `ERROR_SHARING_VIOLATION` (32), proving the mount process is alive right now.
                 let label = fs::read_to_string(&path)
                     .ok()
                     .and_then(|raw| serde_json::from_str::<MountRecord>(&raw).ok())
@@ -99,8 +101,24 @@ pub fn has_active_mount_lock(store_root: &Path) -> Option<String> {
                     .unwrap_or_else(|| path.display().to_string());
                 return Some(label);
             }
+            Err(e) => {
+                // Non-sharing error (e.g. ACL permission error on a stale lock): log and ignore
+                // rather than permanently blocking `import` / `gc`.
+                eprintln!(
+                    "[dedupfs] warning: ignoring unexpected error removing mount lock {}: {e}",
+                    path.display()
+                );
+                continue;
+            }
         }
     }
+    None
+}
+
+/// Non-Windows stub: WinFsp mounts are Windows-only, so never delete lock files without
+/// `FILE_SHARE_READ` sharing semantics.
+#[cfg(not(windows))]
+pub fn has_active_mount_lock(_store_root: &Path) -> Option<String> {
     None
 }
 

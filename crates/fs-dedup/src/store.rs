@@ -992,46 +992,72 @@ impl DedupStore {
             }
         }
 
+        // T1: Durably sync every checked unsealed pack BEFORE marking it `sealed = 1` and
+        // setting `import_state.scrubbed = 1`. Otherwise, bytes verified only from the OS page
+        // cache after a process crash could be lost on a subsequent power failure and skipped
+        // forever because `sealed = 1`. Any I/O error aborts before touching SQLite.
+        if !unsealed_pack_ids.is_empty() {
+            self.packs.writer().close_active()?;
+            let packs_dir = self.root.join("packs");
+            for &pid in &unsealed_pack_ids {
+                let path = crate::pack::pack_path(&packs_dir, pid);
+                match OpenOptions::new().write(true).open(&path) {
+                    Ok(f) => f.sync_data()?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // Missing pack file: any chunks referencing it were already marked
+                        // `corrupt = 1` above, so sealing the pack row is safe.
+                    }
+                    Err(e) => return Err(Error::from(e)),
+                }
+            }
+        }
+
         let mut dead_by_pack: HashMap<u64, u64> = HashMap::new();
         let mut hashes = Vec::with_capacity(corrupt_chunks.len());
         {
             let mut conn = self.meta.lock().unwrap();
-            let tx = conn.transaction()?;
-            {
-                if !corrupt_chunks.is_empty() {
-                    let mut mark_corrupt = tx.prepare_cached(
-                        "UPDATE chunks SET corrupt = 1 WHERE hash = ?1 AND corrupt = 0",
-                    )?;
-                    for &(hash, loc) in &corrupt_chunks {
-                        if mark_corrupt.execute(params![hash.as_slice()])? > 0 {
-                            let rec = RECORD_HEADER_BYTES as u64 + u64::from(loc.stored_len);
-                            *dead_by_pack.entry(loc.pack_id).or_insert(0) += rec;
-                            hashes.push(hash);
+            let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
+            let commit_res: Result<()> = (|| {
+                let tx = conn.transaction()?;
+                {
+                    if !corrupt_chunks.is_empty() {
+                        let mut mark_corrupt = tx.prepare_cached(
+                            "UPDATE chunks SET corrupt = 1 WHERE hash = ?1 AND corrupt = 0",
+                        )?;
+                        for &(hash, loc) in &corrupt_chunks {
+                            if mark_corrupt.execute(params![hash.as_slice()])? > 0 {
+                                let rec = RECORD_HEADER_BYTES as u64 + u64::from(loc.stored_len);
+                                *dead_by_pack.entry(loc.pack_id).or_insert(0) += rec;
+                                hashes.push(hash);
+                            }
+                        }
+                        let mut upd_pack = tx.prepare_cached(
+                            "UPDATE packs
+                             SET live_bytes = MAX(0, live_bytes - ?1),
+                                 dead_bytes = dead_bytes + ?1
+                             WHERE pack_id = ?2",
+                        )?;
+                        for (pid, dead) in dead_by_pack {
+                            upd_pack.execute(params![dead as i64, pid as i64])?;
                         }
                     }
-                    let mut upd_pack = tx.prepare_cached(
-                        "UPDATE packs
-                         SET live_bytes = MAX(0, live_bytes - ?1),
-                             dead_bytes = dead_bytes + ?1
-                         WHERE pack_id = ?2",
+                    if !unsealed_pack_ids.is_empty() {
+                        let mut seal_pack =
+                            tx.prepare_cached("UPDATE packs SET sealed = 1 WHERE pack_id = ?1")?;
+                        for pid in &unsealed_pack_ids {
+                            seal_pack.execute(params![*pid as i64])?;
+                        }
+                    }
+                    tx.execute(
+                        "UPDATE import_state SET scrubbed = 1 WHERE in_progress != 0",
+                        [],
                     )?;
-                    for (pid, dead) in dead_by_pack {
-                        upd_pack.execute(params![dead as i64, pid as i64])?;
-                    }
                 }
-                if !unsealed_pack_ids.is_empty() {
-                    let mut seal_pack =
-                        tx.prepare_cached("UPDATE packs SET sealed = 1 WHERE pack_id = ?1")?;
-                    for pid in &unsealed_pack_ids {
-                        seal_pack.execute(params![*pid as i64])?;
-                    }
-                }
-                tx.execute(
-                    "UPDATE import_state SET scrubbed = 1 WHERE in_progress != 0",
-                    [],
-                )?;
-            }
-            tx.commit()?;
+                tx.commit()?;
+                Ok(())
+            })();
+            let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
+            commit_res?;
         }
         self.invalidate_chunk_locs(&hashes);
         if !unsealed_pack_ids.is_empty() {
@@ -3405,11 +3431,12 @@ impl DedupStore {
                 out
             };
 
-            // Problem 4a / R4: Single-pass read + BLAKE3 verify per live chunk in `pack_id`,
-            // reusing the verified stored payloads directly for compaction so each live chunk is
-            // read, decompressed, and hashed ONCE. If any chunk in this pack is corrupt, drop the
-            // staged payloads without writing to any target pack, skip ONLY this pack, and keep
-            // compacting remaining healthy packs!
+            // Problem 4a / R4 / T2: Single-pass read + BLAKE3 verify per live chunk in `pack_id`,
+            // staging verified stored payloads in RAM (bounded by one pack's live bytes, at most
+            // `pack_target_bytes`, default 128 MiB) so each chunk is read, decompressed, and hashed
+            // ONCE without leaving partial writes if a later chunk fails. If any chunk in this pack
+            // is corrupt or the pack file is missing (`NotFound`), drop the staged payloads, skip
+            // ONLY this pack, and keep compacting remaining healthy packs!
             let mut verified_chunks: Vec<(Hash32, ChunkLoc, Vec<u8>)> =
                 Vec::with_capacity(live_chunks.len());
             let mut corrupt_msg: Option<String> = None;
@@ -3418,6 +3445,10 @@ impl DedupStore {
                     Ok(payload) => verified_chunks.push((hash, old_loc, payload)),
                     Err(Error::Corrupt(msg)) => {
                         corrupt_msg = Some(msg);
+                        break;
+                    }
+                    Err(Error::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
+                        corrupt_msg = Some(format!("pack file missing: {io_err}"));
                         break;
                     }
                     Err(other) => return Err(other),

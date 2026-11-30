@@ -606,3 +606,178 @@ fn p5_import_state_persists_completed_epoch_for_o1_lookup() {
         assert_eq!(b_epoch, ep2);
     }
 }
+
+/// T1: Before marking checked unsealed packs `sealed = 1` and setting `import_state.scrubbed = 1`,
+/// scrub MUST durably `sync_data()` each unsealed pack file. If opening/syncing a pack fails
+/// (simulated via read-only pack file, where read-only chunk verification passes but write-open for
+/// `sync_data` fails), scrub must abort without sealing the pack or setting `scrubbed = 1`, then
+/// succeed and seal cleanly once writable again.
+#[test]
+fn t1_scrub_syncs_unsealed_packs_before_sealing_and_aborts_on_sync_error() {
+    let tmp = TempDir::new("t1_scrub_sync");
+    let store_dir = tmp.0.join("store");
+    let src = tmp.0.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let payload = b"T1-SCRUB-SYNC-BEFORE-SEAL-0123456789".repeat(1024);
+    std::fs::write(src.join("file.bin"), &payload).unwrap();
+
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    let s1 = store.import_dir(&src, "ws1", 2, None).unwrap();
+    let ws1_id = s1.ws_id;
+
+    let pack_id: u64 = {
+        let conn = store.open_conn().unwrap();
+        let pid: i64 = conn
+            .query_row("SELECT pack_id FROM chunks LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO import_state (ws_id, in_progress, epoch, scrubbed) VALUES (?1, 1, 1, 0)",
+            rusqlite::params![ws1_id as i64],
+        )
+        .unwrap();
+        pid as u64
+    };
+    drop(store);
+
+    // Make pack 1 read-only so chunk reads/BLAKE3 verification succeed, while write-open for
+    // `sync_data()` fails with PermissionDenied.
+    let pack_file = fs_dedup::pack::pack_path(&store_dir.join("packs"), pack_id);
+    let mut ro_perms = std::fs::metadata(&pack_file).unwrap().permissions();
+    ro_perms.set_readonly(true);
+    std::fs::set_permissions(&pack_file, ro_perms).unwrap();
+
+    // Ensure cleanup resets read-only even on panic.
+    struct RestoreWritable(PathBuf);
+    impl Drop for RestoreWritable {
+        #[allow(clippy::permissions_set_readonly_false)]
+        fn drop(&mut self) {
+            if let Ok(m) = std::fs::metadata(&self.0) {
+                let mut p = m.permissions();
+                p.set_readonly(false);
+                let _ = std::fs::set_permissions(&self.0, p);
+            }
+        }
+    }
+    let _restore = RestoreWritable(pack_file.clone());
+
+    let opened_ro = DedupStore::open(&store_dir).expect("open must defer scrub on sync error");
+    {
+        let conn = opened_ro.open_conn().unwrap();
+        let sealed: i64 = conn
+            .query_row(
+                "SELECT sealed FROM packs WHERE pack_id = ?1",
+                rusqlite::params![pack_id as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let scrubbed: i64 = conn
+            .query_row(
+                "SELECT scrubbed FROM import_state WHERE ws_id = ?1",
+                rusqlite::params![ws1_id as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sealed, 0, "pack must NOT be sealed if sync_data failed");
+        assert_eq!(scrubbed, 0, "scrubbed must remain 0 if sync_data failed");
+    }
+    drop(opened_ro);
+
+    // Restore writable permissions -> reopen syncs pack 1, seals it, and sets scrubbed = 1!
+    drop(_restore);
+    let opened_rw = DedupStore::open(&store_dir).unwrap();
+    {
+        let conn = opened_rw.open_conn().unwrap();
+        let sealed: i64 = conn
+            .query_row(
+                "SELECT sealed FROM packs WHERE pack_id = ?1",
+                rusqlite::params![pack_id as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let scrubbed: i64 = conn
+            .query_row(
+                "SELECT scrubbed FROM import_state WHERE ws_id = ?1",
+                rusqlite::params![ws1_id as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sealed, 1, "pack must be sealed after sync_data succeeds");
+        assert_eq!(scrubbed, 1, "scrubbed must be 1 after sync_data succeeds");
+    }
+}
+
+/// T2: `gc()` must skip a pack whose `.pack` file is missing (`NotFound`) just like a corrupt
+/// pack, and continue compacting remaining healthy packs instead of aborting the whole GC run.
+#[test]
+fn t2_gc_skips_missing_pack_file_and_compacts_remaining_healthy_packs() {
+    let tmp = TempDir::new("t2_gc_missing_pack");
+    let store_dir = tmp.0.join("store");
+    let src = tmp.0.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+
+    let p1_keep = b"T2-PACK1-KEEP-0123456789ABCDEF01234".repeat(1024);
+    let p1_drop = b"T2-PACK1-DROP-FEDCBA987654321098765".repeat(1024);
+    std::fs::write(src.join("p1_keep.bin"), &p1_keep).unwrap();
+    std::fs::write(src.join("p1_drop.bin"), &p1_drop).unwrap();
+
+    let cfg = StoreConfig {
+        codec: Codec::None,
+        pack_target_bytes: 60 * 1024,
+        ..StoreConfig::default()
+    };
+    let store = DedupStore::init(&store_dir, cfg).unwrap();
+    store.import_dir(&src, "ws1", 2, None).unwrap();
+    store.gc(99).unwrap(); // seal pack 1 cleanly
+
+    let p2_keep = b"T2-PACK2-KEEP-0123456789ABCDEF01234".repeat(1024);
+    let p2_drop = b"T2-PACK2-DROP-FEDCBA987654321098765".repeat(1024);
+    std::fs::write(src.join("p2_keep.bin"), &p2_keep).unwrap();
+    std::fs::write(src.join("p2_drop.bin"), &p2_drop).unwrap();
+    store.import_dir_update(&src, "ws1", 2, None).unwrap();
+
+    // Remove one file from each pack so both packs become GC compaction candidates.
+    {
+        let b = DedupWorkspaceBackend::open(store.clone(), "ws1").unwrap();
+        let f1 = b
+            .create_or_open(&OpsPath::new(b"/p1_drop.bin"), Disposition::Open)
+            .unwrap();
+        b.remove_at(0, b"p1_drop.bin", f1.file_id).unwrap();
+        let f2 = b
+            .create_or_open(&OpsPath::new(b"/p2_drop.bin"), Disposition::Open)
+            .unwrap();
+        b.remove_at(0, b"p2_drop.bin", f2.file_id).unwrap();
+    }
+
+    // Delete pack 1's `.pack` file on disk (`NotFound`).
+    let missing_pid: u64 = {
+        let conn = store.open_conn().unwrap();
+        let manifest: Vec<u8> = conn
+            .query_row(
+                "SELECT i.manifest FROM dentries d JOIN inodes i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
+                 WHERE d.display_name = X'70315F6B6565702E62696E'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.query_row(
+            "SELECT pack_id FROM chunks WHERE hash = ?1",
+            rusqlite::params![&manifest[..32]],
+            |r| Ok(r.get::<_, i64>(0)? as u64),
+        )
+        .unwrap()
+    };
+    std::fs::remove_file(fs_dedup::pack::pack_path(&store_dir.join("packs"), missing_pid)).unwrap();
+
+    let gc_sum = store.gc(0).unwrap();
+    assert_eq!(gc_sum.skipped_corrupt_packs, 1);
+    assert!(
+        gc_sum.compacted_packs >= 1,
+        "gc must continue compacting remaining healthy packs after skipping a missing pack"
+    );
+
+    let b = DedupWorkspaceBackend::open(store.clone(), "ws1").unwrap();
+    let f2 = b
+        .create_or_open(&OpsPath::new(b"/p2_keep.bin"), Disposition::Open)
+        .unwrap();
+    assert_eq!(b.read(f2.file_id, 0, p2_keep.len()).unwrap(), p2_keep);
+}
