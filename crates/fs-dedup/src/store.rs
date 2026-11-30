@@ -470,6 +470,26 @@ impl Drop for PackWriteGuard<'_> {
     }
 }
 
+/// Holds the per-mount OS liveness lock file `<store>/mounts/mount-<pid>-<key>.lock` open for
+/// the entire lifetime of a live `dedupfs mount` process.
+///
+/// On Windows, the lock file is opened with `FILE_SHARE_READ` only (no write/delete sharing), so
+/// `fs::remove_file` from any other process fails immediately with `ERROR_SHARING_VIOLATION` while
+/// the mount process is alive — even during the startup window before the named pipe is listening —
+/// and automatically succeeds (cleaning up the stale file) as soon as the process exits or crashes.
+pub(crate) struct MountLivenessGuard {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl Drop for MountLivenessGuard {
+    fn drop(&mut self) {
+        // Close the OS handle FIRST so removing the lock file succeeds on Windows.
+        self.file.take();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 /// Shared deduplicating store handle (metadata SQLite + external pack pool + local sparse overlay).
 pub struct DedupStore {
     root: PathBuf,
@@ -764,13 +784,23 @@ impl DedupStore {
         })
     }
 
-    /// Non-blocking attempt to acquire `pack.lock` (returns `Ok(None)` if another writer holds it).
-    fn try_acquire_pack_write_lock(&self) -> Result<Option<PackWriteGuard<'_>>> {
-        let Some(guard) = self.try_acquire_pack_lock_only() else {
-            return Ok(None);
-        };
-        self.sync_pack_writer_from_db()?;
-        Ok(Some(guard))
+    /// Acquires `pack.lock` with a bounded retry timeout WITHOUT opening any pack file for writing.
+    fn acquire_pack_lock_only_with_timeout(&self, timeout: Duration) -> Result<PackWriteGuard<'_>> {
+        let lock_path = self.root.join("pack.lock");
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(guard) = self.try_acquire_pack_lock_only() {
+                return Ok(guard);
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Other(format!(
+                    "another writer holds store pack lock ({}) after {}s",
+                    lock_path.display(),
+                    timeout.as_secs()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn sync_pack_writer_from_db(&self) -> Result<()> {
@@ -789,25 +819,48 @@ impl DedupStore {
         self.packs.writer().sync_from_db(db_next, unsealed)
     }
 
-    /// R2: Atomically checks that no store writer (`import`/`gc`/`dedup`) currently holds
-    /// `pack.lock`, writes the live mount record `rec_path` WHILE holding `pack.lock`, and
-    /// releases `pack.lock`. Paired with `import_dir_inner` / `gc` acquiring `pack.lock` BEFORE
-    /// checking `active_mount_for_store`, this eliminates the mount-vs-import startup race window.
-    pub(crate) fn write_mount_record_under_pack_lock(
+    /// Problem 2 / R2: Waits (bounded 10s) to acquire `pack.lock` so a brief startup scrub or
+    /// short concurrent operation never spuriously fails `mount`, then WHILE holding `pack.lock`
+    /// opens and holds the OS liveness lock `<store>/mounts/mount-<pid>-<key>.lock` (with
+    /// `FILE_SHARE_READ` only on Windows) and writes the global mount JSON record `rec_path`.
+    ///
+    /// Paired with `import` / `gc` / `fsck --fix` acquiring `pack.lock` BEFORE checking
+    /// `active_mount_for_store`, this eliminates the mount-vs-import startup race window completely.
+    pub(crate) fn register_mount_under_pack_lock(
         &self,
+        mount_key: &str,
         rec_path: &Path,
         record_json: &str,
-    ) -> Result<()> {
-        let Some(_pack_guard) = self.try_acquire_pack_write_lock()? else {
-            return Err(Error::Other(
-                "refusing `mount` while another store writer holds pack.lock (e.g. active import/gc); wait for it to finish".into(),
-            ));
+    ) -> Result<MountLivenessGuard> {
+        let _pack_guard = self.acquire_pack_lock_only_with_timeout(Duration::from_secs(10))?;
+        let mounts_dir = self.root.join("mounts");
+        fs::create_dir_all(&mounts_dir)?;
+        let lock_path = mounts_dir.join(format!("mount-{}-{mount_key}.lock", std::process::id()));
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            // Allow readers (to inspect mount metadata) while forbidding write and delete so
+            // `fs::remove_file` from other processes reliably detects process liveness.
+            opts.share_mode(FILE_SHARE_READ);
+        }
+        let mut lock_file = opts.open(&lock_path)?;
+        {
+            use std::io::Write;
+            lock_file.write_all(record_json.as_bytes())?;
+            lock_file.flush()?;
+        }
+        let guard = MountLivenessGuard {
+            file: Some(lock_file),
+            path: lock_path,
         };
         if let Some(parent) = rec_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         fs::write(rec_path, record_json)?;
-        Ok(())
+        Ok(guard)
     }
 
     /// Replays any durably queued `pending_chunk_releases` AND scrubs unsealed packs if ANY

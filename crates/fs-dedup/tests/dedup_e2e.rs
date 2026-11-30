@@ -387,6 +387,123 @@ fn live_winfsp_mount_io_background_dedup_and_umount() {
 }
 
 #[test]
+fn live_winfsp_mount_startup_window_blocks_import_and_cleans_lock() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new("live_mount_startup_lock");
+    let store_dir = tmp.0.join("store");
+    let src1 = tmp.0.join("src1");
+    let src2 = tmp.0.join("src2");
+    let mount_point = tmp.0.join("mnt");
+    std::fs::create_dir_all(&src1).unwrap();
+    std::fs::create_dir_all(&src2).unwrap();
+    std::fs::write(src1.join("hello.txt"), b"startup-lock-ws1").unwrap();
+    std::fs::write(src2.join("other.txt"), b"startup-lock-ws2").unwrap();
+
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    store.import_dir(&src1, "ws1", 2, None).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_dedupfs");
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    let mut child_guard = ChildGuard(Some(
+        Command::new(bin)
+            .args([
+                "--store",
+                store_dir.to_str().unwrap(),
+                "mount",
+                "ws1",
+                mount_point.to_str().unwrap(),
+                "--cache",
+                "16M",
+                "--dedup-interval",
+                "0",
+            ])
+            .spawn()
+            .expect("spawn dedupfs mount"),
+    ));
+
+    // Poll tightly (every 2ms) right from process launch so we catch the earliest moment the
+    // liveness lock is created (even before the named pipe / WinFsp dispatcher is ready!).
+    let lock_deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_lock = false;
+    while Instant::now() < lock_deadline {
+        if fs_dedup::mount::has_active_mount_lock(&store_dir).is_some() {
+            saw_lock = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(saw_lock, "mount must create active liveness lock promptly");
+
+    // Immediately attempt `import_dir` and `gc` while mount is starting/running: BOTH must fail!
+    assert!(
+        store.import_dir(&src2, "ws2", 2, None).is_err(),
+        "import must be refused as soon as mount liveness lock is held"
+    );
+    assert!(
+        store.gc(0).is_err(),
+        "gc must be refused as soon as mount liveness lock is held"
+    );
+
+    // Wait for WinFsp mount point & control pipe to come up, then cleanly unmount.
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let hello_path = mount_point.join("hello.txt");
+    while Instant::now() < ready_deadline {
+        if std::fs::read(&hello_path).is_ok()
+            && fs_dedup::mount::active_mount_info_for_store(&store_dir).is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(std::fs::read(&hello_path).unwrap(), b"startup-lock-ws1");
+
+    let umount_out = Command::new(bin)
+        .args(["umount", mount_point.to_str().unwrap()])
+        .output()
+        .expect("run dedupfs umount");
+    assert!(
+        umount_out.status.success(),
+        "umount failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&umount_out.stdout),
+        String::from_utf8_lossy(&umount_out.stderr)
+    );
+
+    let mut child = child_guard.0.take().unwrap();
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "mount exited with {status:?}");
+            break;
+        }
+        if Instant::now() >= wait_deadline {
+            let _ = child.kill();
+            panic!("mount process did not exit after umount");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // After clean unmount, liveness lock must be removed and `import_dir` succeeds again!
+    assert!(fs_dedup::mount::has_active_mount_lock(&store_dir).is_none());
+    let lock_files: usize = std::fs::read_dir(store_dir.join("mounts"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("lock"))
+        .count();
+    assert_eq!(lock_files, 0, "clean unmount must delete liveness lock file");
+    store.import_dir(&src2, "ws2", 2, None).unwrap();
+}
+
+#[test]
 fn import_update_skips_unchanged_updates_modified_adds_new_and_deletes_removed() {
     let tmp = TempDir::new("import_update");
     let src = tmp.0.join("src");

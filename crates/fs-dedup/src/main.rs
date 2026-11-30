@@ -569,10 +569,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let store_dir = discover_store(explicit_store.as_deref())?;
             let ws = pos.first().map(String::as_str);
             // Never run offline `dedup` (which assumes 0 open handles) while a live mount is
-            // serving the same store; forward to the live mount's control pipe if matching!
-            if let Some((mp, mounted_ws, pipe)) =
-                fs_dedup::mount::active_mount_info_for_store(&store_dir)
-            {
+            // starting up or serving the same store; forward to the live mount's control pipe!
+            let mut active_pipe = fs_dedup::mount::active_mount_info_for_store(&store_dir);
+            if active_pipe.is_none() {
+                if let Some(mp) = fs_dedup::mount::has_active_mount_lock(&store_dir) {
+                    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+                    while Instant::now() < deadline {
+                        if let Some(info) =
+                            fs_dedup::mount::active_mount_info_for_store(&store_dir)
+                        {
+                            active_pipe = Some(info);
+                            break;
+                        }
+                        if fs_dedup::mount::has_active_mount_lock(&store_dir).is_none() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    if active_pipe.is_none()
+                        && fs_dedup::mount::has_active_mount_lock(&store_dir).is_some()
+                    {
+                        return Err(format!(
+                            "mount at {mp} is still starting up (control pipe not ready yet); retry `dedup` shortly"
+                        )
+                        .into());
+                    }
+                }
+            }
+            if let Some((mp, mounted_ws, pipe)) = active_pipe {
                 if ws.is_none() || ws == Some(mounted_ws.as_str()) {
                     let reply = fs_dedup::mount::trigger_live_dedup(&pipe, idle_secs)?;
                     println!("forwarded dedup to active mount at {mp} ({mounted_ws}): {reply}");

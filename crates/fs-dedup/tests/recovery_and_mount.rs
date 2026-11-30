@@ -295,3 +295,81 @@ fn p1c_transient_io_error_during_scrub_does_not_mark_corrupt_or_fail_open() {
     // Reference `Error` so unused-import lint stays quiet across cfg targets.
     let _: fn() -> Option<Error> = || None;
 }
+
+/// Problem 2 (offline lock semantics): Stale `.lock` files under `<store>/mounts/` are cleaned
+/// up automatically, while an open `FILE_SHARE_READ`-only `.lock` handle blocks `import`, `gc`,
+/// and `fsck --fix` immediately even when no named pipe exists yet!
+#[cfg(windows)]
+#[test]
+fn p2_mount_liveness_lock_detects_live_handle_and_cleans_stale_lock() {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = TempDir::new("p2_liveness_lock");
+    let store_dir = tmp.0.join("store");
+    let src1 = tmp.0.join("src1");
+    let src2 = tmp.0.join("src2");
+    std::fs::create_dir_all(&src1).unwrap();
+    std::fs::create_dir_all(&src2).unwrap();
+    std::fs::write(src1.join("a.txt"), b"hello-ws1").unwrap();
+    std::fs::write(src2.join("b.txt"), b"hello-ws2").unwrap();
+
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    store.import_dir(&src1, "ws1", 2, None).unwrap();
+
+    // 1. Stale (closed) lock file must be detected as dead and cleaned up automatically.
+    let stale_lock = store_dir.join("mounts").join("mount-999999-stale.lock");
+    std::fs::write(&stale_lock, b"stale").unwrap();
+    assert!(
+        fs_dedup::mount::has_active_mount_lock(&store_dir).is_none(),
+        "stale closed lock file must not report active mount"
+    );
+    assert!(
+        !stale_lock.exists(),
+        "stale closed lock file must be cleaned up"
+    );
+
+    // 2. Live lock file held with FILE_SHARE_READ (no pipe, no LOCALAPPDATA record) MUST
+    //    immediately block `import`, `gc`, and `fsck --fix`!
+    let live_lock_path = store_dir.join("mounts").join("mount-123456-live.lock");
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    let mut live_handle = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&live_lock_path)
+        .unwrap();
+    live_handle
+        .write_all(br#"{"pid":123456,"store":"x","workspace":"ws1","mount_point":"M:\\mnt","pipe_name":"p"}"#)
+        .unwrap();
+    live_handle.flush().unwrap();
+
+    assert_eq!(
+        fs_dedup::mount::has_active_mount_lock(&store_dir).as_deref(),
+        Some("M:\\mnt")
+    );
+    assert_eq!(
+        fs_dedup::mount::active_mount_for_store(&store_dir).as_deref(),
+        Some("M:\\mnt")
+    );
+    assert!(
+        store.import_dir(&src2, "ws2", 1, None).is_err(),
+        "import must be refused while liveness lock is held"
+    );
+    assert!(
+        store.gc(0).is_err(),
+        "gc must be refused while liveness lock is held"
+    );
+    assert!(
+        store.fsck_with_options(true, false).is_err(),
+        "fsck --fix must be refused while liveness lock is held"
+    );
+
+    // 3. Releasing the handle simulates process exit/crash: next check cleans it up and unblocks ops.
+    drop(live_handle);
+    assert!(fs_dedup::mount::has_active_mount_lock(&store_dir).is_none());
+    assert!(!live_lock_path.exists());
+    store.import_dir(&src2, "ws2", 1, None).unwrap();
+}

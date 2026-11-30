@@ -70,8 +70,43 @@ fn norm_path_key(p: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+/// Returns `Some(mount_point)` immediately if any live `dedupfs mount` process holds an active
+/// OS liveness lock file under `<store_root>/mounts/*.lock`.
+///
+/// Stale lock files left behind by crashed processes are deleted automatically during this check.
+pub fn has_active_mount_lock(store_root: &Path) -> Option<String> {
+    let entries = fs::read_dir(store_root.join("mounts")).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("lock") {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                // Stale lock from a dead process — cleaned up automatically.
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(_) => {
+                // On Windows, `FILE_SHARE_READ`-only handles block `remove_file` with
+                // `ERROR_SHARING_VIOLATION`, proving the mount process is alive right now.
+                let label = fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<MountRecord>(&raw).ok())
+                    .map(|rec| rec.mount_point)
+                    .unwrap_or_else(|| path.display().to_string());
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
 /// Returns `Some((mount_point, workspace, pipe_name))` if a live `dedupfs mount` process is
-/// currently serving `store_root`.
+/// currently serving `store_root` AND its control named pipe is reachable (used for forwarding
+/// `umount` and online `dedup`).
 pub fn active_mount_info_for_store(store_root: &Path) -> Option<(String, String, String)> {
     let target = norm_path_key(store_root);
     let entries = fs::read_dir(mounts_dir()).ok()?;
@@ -103,10 +138,12 @@ pub fn active_mount_info_for_store(store_root: &Path) -> Option<(String, String,
     None
 }
 
-/// Returns `Some(mount_point)` if a live `dedupfs mount` process is currently serving `store_root`.
-/// Used by `fsck --fix` and `gc` to refuse modifying packs/metadata concurrently with a mount.
+/// Returns `Some(mount_point)` if a live `dedupfs mount` process is starting up or actively
+/// serving `store_root`. Used by `import`, `gc`, and `fsck --fix` to refuse concurrent pack/meta
+/// mutations with zero startup race window.
 pub fn active_mount_for_store(store_root: &Path) -> Option<String> {
-    active_mount_info_for_store(store_root).map(|(mp, _, _)| mp)
+    has_active_mount_lock(store_root)
+        .or_else(|| active_mount_info_for_store(store_root).map(|(mp, _, _)| mp))
 }
 
 /// Triggers a safe online `dedup` sweep through a running mount's control pipe so active handles,
@@ -153,19 +190,16 @@ pub fn run_mount(
     let store = DedupStore::open_with_cache(store_dir, opts.cache_bytes)?;
     let ws_name_owned = ws_name.to_owned();
     let total_size = store.config().volume_size_bytes;
-    let pipe_name = format!(
-        r"\\.\pipe\dedupfs-{}-{}",
-        mount_key(mount_point),
-        std::process::id()
-    );
+    let key = mount_key(mount_point);
+    let pipe_name = format!(r"\\.\pipe\dedupfs-{key}-{}", std::process::id());
     let mp_clone = mount_point.to_path_buf();
     let rec_path = record_path(mount_point);
     let store_path_str = store.root().display().to_string();
 
-    // R2: Write active mount record atomically while holding `pack.lock` (non-blocking) BEFORE
-    // opening the workspace backend or starting WinFsp. If an `import` / `gc` holds `pack.lock`,
-    // mount refuses cleanly; otherwise `import` / `gc` acquiring `pack.lock` afterward sees this
-    // live mount record with zero race window!
+    // Problem 2 / R2: Hold the per-mount OS liveness lock (`<store>/mounts/mount-<pid>-<key>.lock`)
+    // AND write the global mount record atomically while holding `pack.lock` (bounded 10s retry)
+    // BEFORE opening the workspace backend or starting WinFsp. `_liveness_guard` stays held until
+    // `run_mount` returns so there is zero startup or shutdown race window against `import`/`gc`.
     let record = MountRecord {
         pid: std::process::id(),
         store: store_path_str.clone(),
@@ -175,7 +209,8 @@ pub fn run_mount(
     };
     let record_json = serde_json::to_string_pretty(&record)
         .map_err(|e| Error::Other(format!("serialize mount record: {e}")))?;
-    store.write_mount_record_under_pack_lock(&rec_path, &record_json)?;
+    let _liveness_guard =
+        store.register_mount_under_pack_lock(&key, &rec_path, &record_json)?;
 
     struct MountRecordCleanup(PathBuf);
     impl Drop for MountRecordCleanup {
