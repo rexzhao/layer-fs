@@ -863,10 +863,10 @@ impl DedupStore {
         Ok(guard)
     }
 
-    /// Replays any durably queued `pending_chunk_releases` AND scrubs unsealed packs if ANY
-    /// workspace has an interrupted `import_state` row when no active writer holds `pack.lock` (R1).
+    /// Replays any durably queued `pending_chunk_releases` AND scrubs unsealed packs once if ANY
+    /// workspace has an unscrubbed interrupted `import_state` row when no writer holds `pack.lock`.
     fn recover_pending_releases_if_idle(&self) -> Result<()> {
-        let (has_pending, has_interrupted): (bool, bool) = {
+        let (has_pending, needs_scrub): (bool, bool) = {
             let conn = self.meta.lock().unwrap();
             let pending = conn
                 .query_row("SELECT 1 FROM pending_chunk_releases LIMIT 1", [], |r| {
@@ -874,17 +874,17 @@ impl DedupStore {
                 })
                 .optional()?
                 .is_some();
-            let interrupted = conn
+            let unscrubbed = conn
                 .query_row(
-                    "SELECT 1 FROM import_state WHERE in_progress != 0 LIMIT 1",
+                    "SELECT 1 FROM import_state WHERE in_progress != 0 AND scrubbed = 0 LIMIT 1",
                     [],
                     |r| r.get::<_, i64>(0),
                 )
                 .optional()?
                 .is_some();
-            (pending, interrupted)
+            (pending, unscrubbed)
         };
-        if !has_pending && !has_interrupted {
+        if !has_pending && !needs_scrub {
             return Ok(());
         }
         let Some(_guard) = self.try_acquire_pack_lock_only() else {
@@ -893,39 +893,50 @@ impl DedupStore {
         if has_pending {
             self.replay_pending_releases_locked()?;
         }
-        if has_interrupted {
+        if needs_scrub {
             self.scrub_unsealed_packs_if_interrupted_locked()?;
         }
         Ok(())
     }
 
-    /// R1 / Problem 1 & S1b: Store-wide interrupted-import scrub (caller MUST hold `pack.lock`).
+    /// R1 / Problem 1, S1b & Problem 3: Store-wide interrupted-import scrub (caller MUST hold `pack.lock`).
     ///
-    /// Whenever ANY workspace has `import_state.in_progress != 0`, verifies every healthy chunk in
-    /// unsealed packs (`packs.sealed = 0` — sealed packs were already `sync_data()`'d in
-    /// `seal_active()`):
+    /// Whenever ANY workspace has `import_state.in_progress != 0 AND scrubbed = 0`, verifies every
+    /// healthy chunk in unsealed packs (`packs.sealed = 0` — sealed packs were already `sync_data()`'d
+    /// in `seal_active()`):
     /// - Confirmed corruption (`Error::Corrupt` or pack file `NotFound`): marks `chunks.corrupt = 1`
     ///   in-place WITHOUT deleting the row or losing its `refcount`, moves its bytes from
     ///   `packs.live_bytes` to `packs.dead_bytes`, and evicts it from `chunk_loc_cache`.
-    /// - Any other I/O error (e.g. sharing violation from another process): aborts the scrub
-    ///   immediately without marking ANY chunk corrupt and returns `Err` so recovery retries later!
+    /// - Any other I/O error (e.g. sharing violation from another process): aborts immediately
+    ///   without marking any chunk corrupt, sealing any pack, or setting `scrubbed = 1`, so
+    ///   recovery retries safely later.
+    /// - On clean completion: seals all checked unsealed packs (`packs.sealed = 1`), marks
+    ///   `import_state.scrubbed = 1`, and syncs `PackWriter` so subsequent opens/commands never
+    ///   re-scan already-scrubbed packs while preserving `in_progress = 1` & `epoch` for R3 `--update`.
     fn scrub_unsealed_packs_if_interrupted_locked(&self) -> Result<()> {
-        let has_interrupted: bool = {
+        let needs_scrub: bool = {
             let conn = self.meta.lock().unwrap();
             conn.query_row(
-                "SELECT 1 FROM import_state WHERE in_progress != 0 LIMIT 1",
+                "SELECT 1 FROM import_state WHERE in_progress != 0 AND scrubbed = 0 LIMIT 1",
                 [],
                 |r| r.get::<_, i64>(0),
             )
             .optional()?
             .is_some()
         };
-        if !has_interrupted {
+        if !needs_scrub {
             return Ok(());
         }
 
-        let unsealed_chunks: Vec<(Hash32, ChunkLoc)> = {
+        let (unsealed_pack_ids, unsealed_chunks): (Vec<u64>, Vec<(Hash32, ChunkLoc)>) = {
             let conn = self.meta.lock().unwrap();
+            let mut pack_stmt = conn.prepare("SELECT pack_id FROM packs WHERE sealed = 0")?;
+            let pack_rows = pack_stmt.query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+            let mut pack_ids = Vec::new();
+            for row in pack_rows {
+                pack_ids.push(row?);
+            }
+
             let mut stmt = conn.prepare(
                 "SELECT c.hash, c.pack_id, c.offset, c.raw_len, c.stored_len, c.codec
                  FROM chunks c
@@ -961,11 +972,8 @@ impl DedupStore {
                     }
                 }
             }
-            out
+            (pack_ids, out)
         };
-        if unsealed_chunks.is_empty() {
-            return Ok(());
-        }
 
         let mut corrupt_chunks: Vec<(Hash32, ChunkLoc)> = Vec::new();
         for (hash, loc) in unsealed_chunks {
@@ -977,13 +985,11 @@ impl DedupStore {
                 }
                 Err(other_err) => {
                     // S1b: Transient I/O error (e.g. Windows sharing violation on pack file):
-                    // abort without marking any chunk corrupt so we retry safely later!
+                    // abort without marking any chunk corrupt or setting scrubbed = 1 so we
+                    // retry safely later!
                     return Err(other_err);
                 }
             }
-        }
-        if corrupt_chunks.is_empty() {
-            return Ok(());
         }
 
         let mut dead_by_pack: HashMap<u64, u64> = HashMap::new();
@@ -992,29 +998,46 @@ impl DedupStore {
             let mut conn = self.meta.lock().unwrap();
             let tx = conn.transaction()?;
             {
-                let mut mark_corrupt = tx.prepare_cached(
-                    "UPDATE chunks SET corrupt = 1 WHERE hash = ?1 AND corrupt = 0",
-                )?;
-                for &(hash, loc) in &corrupt_chunks {
-                    if mark_corrupt.execute(params![hash.as_slice()])? > 0 {
-                        let rec = RECORD_HEADER_BYTES as u64 + u64::from(loc.stored_len);
-                        *dead_by_pack.entry(loc.pack_id).or_insert(0) += rec;
-                        hashes.push(hash);
+                if !corrupt_chunks.is_empty() {
+                    let mut mark_corrupt = tx.prepare_cached(
+                        "UPDATE chunks SET corrupt = 1 WHERE hash = ?1 AND corrupt = 0",
+                    )?;
+                    for &(hash, loc) in &corrupt_chunks {
+                        if mark_corrupt.execute(params![hash.as_slice()])? > 0 {
+                            let rec = RECORD_HEADER_BYTES as u64 + u64::from(loc.stored_len);
+                            *dead_by_pack.entry(loc.pack_id).or_insert(0) += rec;
+                            hashes.push(hash);
+                        }
+                    }
+                    let mut upd_pack = tx.prepare_cached(
+                        "UPDATE packs
+                         SET live_bytes = MAX(0, live_bytes - ?1),
+                             dead_bytes = dead_bytes + ?1
+                         WHERE pack_id = ?2",
+                    )?;
+                    for (pid, dead) in dead_by_pack {
+                        upd_pack.execute(params![dead as i64, pid as i64])?;
                     }
                 }
-                let mut upd_pack = tx.prepare_cached(
-                    "UPDATE packs
-                     SET live_bytes = MAX(0, live_bytes - ?1),
-                         dead_bytes = dead_bytes + ?1
-                     WHERE pack_id = ?2",
-                )?;
-                for (pid, dead) in dead_by_pack {
-                    upd_pack.execute(params![dead as i64, pid as i64])?;
+                if !unsealed_pack_ids.is_empty() {
+                    let mut seal_pack =
+                        tx.prepare_cached("UPDATE packs SET sealed = 1 WHERE pack_id = ?1")?;
+                    for pid in &unsealed_pack_ids {
+                        seal_pack.execute(params![*pid as i64])?;
+                    }
                 }
+                tx.execute(
+                    "UPDATE import_state SET scrubbed = 1 WHERE in_progress != 0",
+                    [],
+                )?;
             }
             tx.commit()?;
         }
         self.invalidate_chunk_locs(&hashes);
+        if !unsealed_pack_ids.is_empty() {
+            // Ensure PackWriter never resumes a pack that was just sealed by scrub.
+            self.sync_pack_writer_from_db()?;
+        }
         Ok(())
     }
 
@@ -1597,7 +1620,7 @@ impl DedupStore {
             let mark_res: Result<()> = (|| {
                 let tx = conn.transaction()?;
                 tx.execute(
-                    "INSERT OR REPLACE INTO import_state (ws_id, in_progress, epoch) VALUES (?1, 1, ?2)",
+                    "INSERT OR REPLACE INTO import_state (ws_id, in_progress, epoch, scrubbed) VALUES (?1, 1, ?2, 0)",
                     params![ws_id as i64, persisted_floor],
                 )?;
                 tx.commit()?;

@@ -373,3 +373,103 @@ fn p2_mount_liveness_lock_detects_live_handle_and_cleans_stale_lock() {
     assert!(!live_lock_path.exists());
     store.import_dir(&src2, "ws2", 1, None).unwrap();
 }
+
+/// Problem 3: Once an interrupted import's unsealed packs have been scrubbed, those packs are
+/// sealed (`sealed = 1`), `import_state.scrubbed` is set to `1`, and subsequent `open()` /
+/// `import` / `gc` calls do NOT re-scan those packs again (while R3 `--update` still sees
+/// `in_progress = 1` & `epoch` for the interrupted workspace).
+#[test]
+fn p3_scrub_runs_once_seals_unsealed_packs_and_skips_reopen_rescan() {
+    let tmp = TempDir::new("p3_one_shot_scrub");
+    let store_dir = tmp.0.join("store");
+    let src = tmp.0.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+
+    let payload = b"P3-ONE-SHOT-SCRUB-PACK-DATA-0123456789".repeat(1024);
+    std::fs::write(src.join("file.bin"), &payload).unwrap();
+
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    let s1 = store.import_dir(&src, "ws1", 2, None).unwrap();
+    let ws1_id = s1.ws_id;
+
+    let (pack_id, offset) = {
+        let conn = store.open_conn().unwrap();
+        let (pid, off): (i64, i64) = conn
+            .query_row("SELECT pack_id, offset FROM chunks LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        // Simulate an interrupted import (unsealed pack + in_progress = 1, scrubbed = 0).
+        conn.execute(
+            "INSERT OR REPLACE INTO import_state (ws_id, in_progress, epoch, scrubbed) VALUES (?1, 1, 1, 0)",
+            rusqlite::params![ws1_id as i64],
+        )
+        .unwrap();
+        (pid as u64, off as usize)
+    };
+    drop(store);
+
+    // First open: scrubs pack 1 (healthy), seals pack 1 (`sealed = 1`), sets `scrubbed = 1`.
+    let opened1 = DedupStore::open(&store_dir).unwrap();
+    {
+        let conn = opened1.open_conn().unwrap();
+        let sealed: i64 = conn
+            .query_row(
+                "SELECT sealed FROM packs WHERE pack_id = ?1",
+                rusqlite::params![pack_id as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sealed, 1, "scrub must seal checked unsealed packs");
+        let (in_prog, scrubbed): (i64, i64) = conn
+            .query_row(
+                "SELECT in_progress, scrubbed FROM import_state WHERE ws_id = ?1",
+                rusqlite::params![ws1_id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(in_prog, 1, "in_progress must remain 1 until recovery update finishes");
+        assert_eq!(scrubbed, 1, "scrub must mark import_state.scrubbed = 1");
+    }
+    drop(opened1);
+
+    // Now flip a byte in pack 1 (simulating post-scrub bitrot — NOT an interrupted import) and
+    // reopen: because scrub already completed (`scrubbed = 1` and `sealed = 1`), the second open
+    // MUST NOT re-run scrub, so `chunks.corrupt` remains 0!
+    let pack_file = fs_dedup::pack::pack_path(&store_dir.join("packs"), pack_id);
+    let mut bytes = std::fs::read(&pack_file).unwrap();
+    bytes[offset + 48 + 4] ^= 0xFF;
+    std::fs::write(&pack_file, &bytes).unwrap();
+
+    let opened2 = DedupStore::open(&store_dir).unwrap();
+    {
+        let conn = opened2.open_conn().unwrap();
+        let corrupt: i64 = conn
+            .query_row("SELECT corrupt FROM chunks LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            corrupt, 0,
+            "second open must NOT re-run unsealed scrub once scrubbed = 1"
+        );
+    }
+
+    // `fsck --verify-packs` still catches the post-scrub corruption on explicit demand!
+    assert_eq!(opened2.fsck_with_options(false, true).unwrap().corrupt_chunks, 1);
+
+    // And R3 `--update` on `ws1` STILL sees `in_progress = 1` and re-verifies `file.bin`!
+    let src2 = tmp.0.join("src2");
+    std::fs::create_dir_all(&src2).unwrap();
+    std::fs::write(src2.join("other.bin"), b"P3-NEW-PACK-CONTENT-0123456789".repeat(512)).unwrap();
+    opened2.import_dir(&src2, "ws2", 2, None).unwrap();
+    // Verify ws2 wrote to a NEW pack (> pack_id) instead of resuming the sealed pack 1.
+    {
+        let conn = opened2.open_conn().unwrap();
+        let max_pack_id: i64 = conn
+            .query_row("SELECT MAX(pack_id) FROM packs", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            max_pack_id as u64 > pack_id,
+            "new writes after scrub must roll to a new pack rather than resuming sealed pack {pack_id}"
+        );
+    }
+}

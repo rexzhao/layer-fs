@@ -253,7 +253,8 @@ CREATE TABLE IF NOT EXISTS pending_chunk_releases (
 CREATE TABLE IF NOT EXISTS import_state (
     ws_id       INTEGER PRIMARY KEY,
     in_progress INTEGER NOT NULL,
-    epoch       INTEGER NOT NULL DEFAULT 0
+    epoch       INTEGER NOT NULL DEFAULT 0,
+    scrubbed    INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS evicted_corrupt_chunks (
@@ -288,6 +289,10 @@ pub fn open_meta_connection(path: &Path) -> Result<Connection> {
     );
     let _ = conn.execute(
         "ALTER TABLE import_state ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE import_state ADD COLUMN scrubbed INTEGER NOT NULL DEFAULT 0",
         [],
     );
     conn.set_prepared_statement_cache_capacity(64);
