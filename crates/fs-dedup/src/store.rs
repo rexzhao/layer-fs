@@ -1588,8 +1588,9 @@ impl DedupStore {
         self.replay_pending_releases_locked()?;
         self.scrub_unsealed_packs_if_interrupted_locked()?;
 
-        // Q3 / R3: Check whether a prior import into THIS `ws_id` was interrupted, and determine
-        // its unverified `epoch` floor (`interrupted_epoch_floor`):
+        // Q3 / R3 / Problem 5: Look up `import_state` in O(1) by `ws_id` PK (no full `inodes` scan!)
+        // to determine both whether a prior import into THIS `ws_id` was interrupted (`in_progress != 0`)
+        // and the monotonic `epoch` watermark:
         // - `None`: prior import finished cleanly -> normal `(size, mtime, attrs)` fast-skip.
         // - `Some(0)`: legacy/unknown interrupted epoch -> conservatively re-verify all files.
         // - `Some(floor > 0)`: re-verify ONLY files with `import_epoch >= floor` (R3)!
@@ -1597,24 +1598,19 @@ impl DedupStore {
         // finishes cleanly so back-to-back crashes never lose track of earlier unverified epochs!
         let (interrupted_epoch_floor, current_epoch): (Option<i64>, i64) = {
             let mut conn = self.meta.lock().unwrap();
-            let prev_floor: Option<i64> = conn
+            let prev_state: Option<(i64, i64)> = conn
                 .query_row(
-                    "SELECT epoch FROM import_state WHERE ws_id = ?1 AND in_progress != 0",
+                    "SELECT in_progress, epoch FROM import_state WHERE ws_id = ?1",
                     params![ws_id as i64],
-                    |r| r.get::<_, i64>(0),
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
                 )
                 .optional()?;
-            let max_existing_epoch: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(MAX(import_epoch), 0) FROM inodes WHERE ws_id = ?1",
-                    params![ws_id as i64],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0);
-            let cur_ep = now_ns()
-                .max(1)
-                .max(max_existing_epoch.saturating_add(1))
-                .max(prev_floor.unwrap_or(0).saturating_add(1));
+            let (prev_floor, prev_epoch) = match prev_state {
+                Some((in_prog, ep)) if in_prog != 0 => (Some(ep), ep),
+                Some((_, ep)) => (None, ep),
+                None => (None, 0),
+            };
+            let cur_ep = now_ns().max(1).max(prev_epoch.saturating_add(1));
             let persisted_floor = prev_floor.unwrap_or(cur_ep);
             let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
             let mark_res: Result<()> = (|| {
@@ -2694,8 +2690,8 @@ impl DedupStore {
                     params![final_next as i64, ws_id as i64],
                 )?;
                 tx.execute(
-                    "DELETE FROM import_state WHERE ws_id = ?1",
-                    params![ws_id as i64],
+                    "INSERT OR REPLACE INTO import_state (ws_id, in_progress, epoch, scrubbed) VALUES (?1, 0, ?2, 1)",
+                    params![ws_id as i64, current_epoch],
                 )?;
                 tx.commit()?;
                 Ok(())
@@ -3409,14 +3405,22 @@ impl DedupStore {
                 out
             };
 
-            // R4: Pre-verify all live chunks in `pack_id` (O(1) RAM) BEFORE appending anything to
-            // a new pack. If any chunk in this pack is corrupt, skip ONLY this pack, record it in
-            // `summary.skipped_corrupt_packs`, and continue compacting remaining healthy packs!
+            // Problem 4a / R4: Single-pass read + BLAKE3 verify per live chunk in `pack_id`,
+            // reusing the verified stored payloads directly for compaction so each live chunk is
+            // read, decompressed, and hashed ONCE. If any chunk in this pack is corrupt, drop the
+            // staged payloads without writing to any target pack, skip ONLY this pack, and keep
+            // compacting remaining healthy packs!
+            let mut verified_chunks: Vec<(Hash32, ChunkLoc, Vec<u8>)> =
+                Vec::with_capacity(live_chunks.len());
             let mut corrupt_msg: Option<String> = None;
-            for (hash, old_loc) in &live_chunks {
-                if let Err(Error::Corrupt(msg)) = self.packs.verify_chunk(hash, *old_loc) {
-                    corrupt_msg = Some(msg);
-                    break;
+            for &(hash, old_loc) in &live_chunks {
+                match self.packs.read_stored_payload(&hash, old_loc) {
+                    Ok(payload) => verified_chunks.push((hash, old_loc, payload)),
+                    Err(Error::Corrupt(msg)) => {
+                        corrupt_msg = Some(msg);
+                        break;
+                    }
+                    Err(other) => return Err(other),
                 }
             }
             if let Some(msg) = corrupt_msg {
@@ -3427,14 +3431,13 @@ impl DedupStore {
                 continue;
             }
 
-            let mut moved = Vec::with_capacity(live_chunks.len());
+            let mut moved = Vec::with_capacity(verified_chunks.len());
             let mut pack_updates = Vec::new();
             {
                 let mut pw = self.packs.writer();
-                for (hash, old_loc) in &live_chunks {
-                    let payload = self.packs.read_stored_payload(hash, *old_loc)?;
-                    let new_loc = pw.append(hash, old_loc.codec, old_loc.raw_len, &payload)?;
-                    moved.push((*hash, new_loc));
+                for (hash, old_loc, payload) in verified_chunks {
+                    let new_loc = pw.append(&hash, old_loc.codec, old_loc.raw_len, &payload)?;
+                    moved.push((hash, new_loc));
                 }
                 // Durably sync compacted pack bytes BEFORE updating SQLite and deleting old pack!
                 pw.sync_data()?;
@@ -3539,19 +3542,18 @@ impl DedupStore {
     /// every stored chunk in `.pack` files end-to-end (header + decompression + BLAKE3-256) in
     /// parallel across CPU cores (Q5).
     pub fn fsck_with_options(&self, fix: bool, verify_packs: bool) -> Result<FsckSummary> {
-        // R5: Hold `pack.lock` whenever `verify_packs == true` (as well as `fix == true`) so a
-        // concurrent offline `gc` cannot move or delete packs out from under pack verification
-        // and cause false-positive corruption reports!
-        let _pack_guard = if fix || verify_packs {
+        // Problem 4b: Only hold `pack.lock` up front when `fix == true`. Read-only
+        // `fsck --verify-packs` scans packs lock-free without stalling concurrent writers, and
+        // acquires `pack.lock` ONLY if a chunk fails verification so it can re-query SQLite and
+        // re-verify once to eliminate false positives from concurrent GC/dedup pack moves!
+        let _pack_guard = if fix {
             let guard = self.acquire_pack_write_lock()?;
-            if fix {
-                if let Some(mp) = crate::mount::active_mount_for_store(&self.root) {
-                    return Err(Error::Other(format!(
-                        "refusing `fsck --fix` while store is actively mounted at {mp}; unmount first"
-                    )));
-                }
-                self.replay_pending_releases_locked()?;
+            if let Some(mp) = crate::mount::active_mount_for_store(&self.root) {
+                return Err(Error::Other(format!(
+                    "refusing `fsck --fix` while store is actively mounted at {mp}; unmount first"
+                )));
             }
+            self.replay_pending_releases_locked()?;
             Some(guard)
         } else {
             None
@@ -3738,13 +3740,13 @@ impl DedupStore {
                     .max(1);
                 let cursor = std::sync::atomic::AtomicUsize::new(0);
                 let verified = AtomicU64::new(0);
-                let corrupt = AtomicU64::new(0);
+                let suspects: Mutex<Vec<Hash32>> = Mutex::new(Vec::new());
                 std::thread::scope(|scope| {
                     for _ in 0..workers {
                         let list = &chunks_to_verify;
                         let cur = &cursor;
                         let ver = &verified;
-                        let cor = &corrupt;
+                        let sus = &suspects;
                         let packs = &self.packs;
                         scope.spawn(move || loop {
                             let idx = cur.fetch_add(1, Ordering::Relaxed);
@@ -3754,13 +3756,100 @@ impl DedupStore {
                             if packs.verify_chunk(hash, *loc).is_ok() {
                                 ver.fetch_add(1, Ordering::Relaxed);
                             } else {
-                                cor.fetch_add(1, Ordering::Relaxed);
+                                sus.lock().unwrap().push(*hash);
                             }
                         });
                     }
                 });
                 summary.verified_chunks += verified.load(Ordering::Relaxed);
-                summary.corrupt_chunks += corrupt.load(Ordering::Relaxed);
+
+                let suspect_hashes = suspects.into_inner().unwrap();
+                if !suspect_hashes.is_empty() {
+                    // Problem 4b: Acquire `pack.lock` only on suspects (if not already held by
+                    // `fix == true`), re-query SQLite for the chunk's latest location, and
+                    // re-verify once so concurrent pack moves/deletes never cause false positives.
+                    let _recheck_guard = if _pack_guard.is_none() {
+                        Some(self.acquire_pack_lock_only_with_timeout(Duration::from_secs(30))?)
+                    } else {
+                        None
+                    };
+                    let refreshed: Vec<(Hash32, Option<(ChunkLoc, bool)>)> = {
+                        let conn = self.meta.lock().unwrap();
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT pack_id, offset, raw_len, stored_len, codec, corrupt
+                             FROM chunks WHERE hash = ?1",
+                        )?;
+                        let mut out = Vec::with_capacity(suspect_hashes.len());
+                        for hash in suspect_hashes {
+                            let row: Option<(u64, u64, u32, u32, u8, i64)> = stmt
+                                .query_row(params![hash.as_slice()], |r| {
+                                    Ok((
+                                        r.get::<_, i64>(0)? as u64,
+                                        r.get::<_, i64>(1)? as u64,
+                                        r.get::<_, i64>(2)? as u32,
+                                        r.get::<_, i64>(3)? as u32,
+                                        r.get::<_, i64>(4)? as u8,
+                                        r.get::<_, i64>(5)?,
+                                    ))
+                                })
+                                .optional()?;
+                            match row {
+                                None => out.push((hash, None)),
+                                Some((pid, off, rlen, slen, codec_u8, corrupt)) => {
+                                    if corrupt != 0 {
+                                        out.push((
+                                            hash,
+                                            Some((
+                                                ChunkLoc {
+                                                    pack_id: pid,
+                                                    offset: off,
+                                                    raw_len: rlen,
+                                                    stored_len: slen,
+                                                    codec: Codec::None,
+                                                },
+                                                true,
+                                            )),
+                                        ));
+                                    } else if let Ok(codec) = Codec::from_u8(codec_u8) {
+                                        out.push((
+                                            hash,
+                                            Some((
+                                                ChunkLoc {
+                                                    pack_id: pid,
+                                                    offset: off,
+                                                    raw_len: rlen,
+                                                    stored_len: slen,
+                                                    codec,
+                                                },
+                                                false,
+                                            )),
+                                        ));
+                                    } else {
+                                        summary.corrupt_chunks += 1;
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    };
+                    for (hash, state) in refreshed {
+                        match state {
+                            None => {
+                                // Chunk was deleted concurrently while scan ran — not corrupt.
+                            }
+                            Some((_, true)) => {
+                                summary.corrupt_chunks += 1;
+                            }
+                            Some((fresh_loc, false)) => {
+                                if self.packs.verify_chunk(&hash, fresh_loc).is_ok() {
+                                    summary.verified_chunks += 1;
+                                } else {
+                                    summary.corrupt_chunks += 1;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

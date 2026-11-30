@@ -320,21 +320,24 @@ pub fn run_mount(
                                 let Some(_dedup_guard) = DedupBusyGuard::try_acquire(&d_busy) else {
                                     continue;
                                 };
-                                if let Ok(sum) =
-                                    d_store.dedup_workspace(Some(&d_ws), idle, |w, inode| {
-                                        w == ws_id
-                                            && (d_adapter.has_open_handles(inode)
-                                                || d_adapter.backend().is_file_dirty(inode))
-                                    })
-                                {
-                                    if sum.deduped_files > 0 {
-                                        eprintln!(
-                                            "[dedup] `{}`: {} files -> {:.1} MiB reclaimed ({:.1} MiB new stored)",
-                                            d_ws,
-                                            sum.deduped_files,
-                                            sum.reclaimed_overlay_bytes as f64 / (1024.0 * 1024.0),
-                                            sum.stored_bytes as f64 / (1024.0 * 1024.0),
-                                        );
+                                match d_store.dedup_workspace(Some(&d_ws), idle, |w, inode| {
+                                    w == ws_id
+                                        && (d_adapter.has_open_handles(inode)
+                                            || d_adapter.backend().is_file_dirty(inode))
+                                }) {
+                                    Ok(sum) => {
+                                        if sum.deduped_files > 0 {
+                                            eprintln!(
+                                                "[dedup] `{}`: {} files -> {:.1} MiB reclaimed ({:.1} MiB new stored)",
+                                                d_ws,
+                                                sum.deduped_files,
+                                                sum.reclaimed_overlay_bytes as f64 / (1024.0 * 1024.0),
+                                                sum.stored_bytes as f64 / (1024.0 * 1024.0),
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        eprintln!("[dedup] `{d_ws}` error: {err}");
                                     }
                                 }
                             }

@@ -473,3 +473,136 @@ fn p3_scrub_runs_once_seals_unsealed_packs_and_skips_reopen_rescan() {
         );
     }
 }
+
+/// Problem 4b: Read-only `fsck --verify-packs` runs lock-free on healthy stores without blocking
+/// on `pack.lock`, and acquires `pack.lock` only to re-verify suspects so real corruption is
+/// still detected cleanly.
+#[cfg(windows)]
+#[test]
+fn p4_fsck_verify_packs_runs_without_holding_pack_lock_and_rechecks_suspects() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = TempDir::new("p4_fsck_lockfree");
+    let store_dir = tmp.0.join("store");
+    let src = tmp.0.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.bin"), b"P4-FSCK-LOCKFREE-AAA".repeat(1024)).unwrap();
+    std::fs::write(src.join("b.bin"), b"P4-FSCK-LOCKFREE-BBB".repeat(1024)).unwrap();
+
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    store.import_dir(&src, "ws1", 2, None).unwrap();
+
+    // Hold `<store>/pack.lock` exclusively to simulate a concurrent writer: read-only
+    // `fsck --verify-packs` on healthy packs MUST succeed without waiting on `pack.lock`!
+    let pack_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(store_dir.join("pack.lock"))
+        .unwrap();
+
+    let clean = store
+        .fsck_with_options(false, true)
+        .expect("read-only fsck --verify-packs must not block on pack.lock for healthy store");
+    assert!(clean.verified_chunks >= 2);
+    assert_eq!(clean.corrupt_chunks, 0);
+    drop(pack_lock);
+
+    // Corrupt 1 chunk byte -> `fsck --verify-packs` re-checks under `pack.lock` and confirms it.
+    let (pack_id, offset) = {
+        let conn = store.open_conn().unwrap();
+        let (pid, off): (i64, i64) = conn
+            .query_row("SELECT pack_id, offset FROM chunks LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        (pid as u64, off as usize)
+    };
+    let pack_file = fs_dedup::pack::pack_path(&store_dir.join("packs"), pack_id);
+    let mut bytes = std::fs::read(&pack_file).unwrap();
+    bytes[offset + 48 + 5] ^= 0xFF;
+    std::fs::write(&pack_file, &bytes).unwrap();
+
+    let dirty = store.fsck_with_options(false, true).unwrap();
+    assert_eq!(dirty.corrupt_chunks, 1);
+}
+
+/// Problem 5: Clean import completion retains the `import_state` row with `in_progress = 0` and
+/// `epoch = current_epoch`, so subsequent imports compute the next monotonic epoch in O(1)
+/// without scanning `inodes` and without falsely triggering interrupted-import recovery.
+#[test]
+fn p5_import_state_persists_completed_epoch_for_o1_lookup() {
+    let tmp = TempDir::new("p5_import_epoch");
+    let store_dir = tmp.0.join("store");
+    let src = tmp.0.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.bin"), b"P5-EPOCH-FILE-A-0123456789".repeat(256)).unwrap();
+
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    let s1 = store.import_dir(&src, "ws1", 2, None).unwrap();
+    let ws1_id = s1.ws_id;
+
+    // Clean import must keep row `(ws1_id, in_progress=0, epoch>0, scrubbed=1)`.
+    let epoch1: i64 = {
+        let conn = store.open_conn().unwrap();
+        let (in_prog, ep, scrubbed): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT in_progress, epoch, scrubbed FROM import_state WHERE ws_id = ?1",
+                rusqlite::params![ws1_id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(in_prog, 0, "clean import must set in_progress = 0");
+        assert_eq!(scrubbed, 1, "clean import must set scrubbed = 1");
+        assert!(ep > 0, "clean import must persist positive epoch");
+        ep
+    };
+
+    // Advance `import_state.epoch` far ahead of wall clock (`inodes` still has `epoch1`), then
+    // add `b.bin` and run `--update`. Next epoch MUST advance past the bumped `import_state.epoch`
+    // (proving O(1) lookup from `import_state`), while `a.bin` keeps its fast-skip (`unchanged = 1`)!
+    let bumped_epoch = epoch1 + 10_000_000_000_000;
+    {
+        let conn = store.open_conn().unwrap();
+        conn.execute(
+            "UPDATE import_state SET epoch = ?1 WHERE ws_id = ?2",
+            rusqlite::params![bumped_epoch, ws1_id as i64],
+        )
+        .unwrap();
+    }
+    std::fs::write(src.join("b.bin"), b"P5-EPOCH-FILE-B-9876543210".repeat(256)).unwrap();
+    let s2 = store.import_dir_update(&src, "ws1", 2, None).unwrap();
+    assert_eq!(
+        s2.unchanged_files, 1,
+        "in_progress=0 row must NOT disable size/mtime fast-skip"
+    );
+    assert_eq!(s2.files, 2);
+
+    {
+        let conn = store.open_conn().unwrap();
+        let (in_prog, ep2, scrubbed): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT in_progress, epoch, scrubbed FROM import_state WHERE ws_id = ?1",
+                rusqlite::params![ws1_id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(in_prog, 0);
+        assert_eq!(scrubbed, 1);
+        assert!(
+            ep2 > bumped_epoch,
+            "new import epoch ({ep2}) must advance monotonically from import_state.epoch ({bumped_epoch})"
+        );
+        let b_epoch: i64 = conn
+            .query_row(
+                "SELECT i.import_epoch FROM dentries d JOIN inodes i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
+                 WHERE d.ws_id = ?1 AND d.display_name = X'622E62696E'",
+                rusqlite::params![ws1_id as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(b_epoch, ep2);
+    }
+}
