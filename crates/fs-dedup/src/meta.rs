@@ -196,7 +196,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     raw_len     INTEGER NOT NULL,
     stored_len  INTEGER NOT NULL,
     codec       INTEGER NOT NULL,
-    refcount    INTEGER NOT NULL
+    refcount    INTEGER NOT NULL,
+    corrupt     INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_chunks_pack ON chunks(pack_id);
@@ -276,7 +277,11 @@ pub fn open_meta_connection(path: &Path) -> Result<Connection> {
          PRAGMA foreign_keys = OFF;",
     )?;
     conn.execute_batch(SCHEMA_SQL)?;
-    // Forward-compatible schema migrations for existing stores created before R3/R1.
+    // Forward-compatible schema migrations for existing stores.
+    let _ = conn.execute(
+        "ALTER TABLE chunks ADD COLUMN corrupt INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     let _ = conn.execute(
         "ALTER TABLE inodes ADD COLUMN import_epoch INTEGER NOT NULL DEFAULT 0",
         [],
@@ -318,10 +323,50 @@ pub fn next_pack_id(conn: &Connection) -> Result<u64> {
     Ok(max_id.map_or(1, |v| (v as u64) + 1))
 }
 
-/// Looks up one chunk's pack location by BLAKE3-256 hash.
+/// Looks up one chunk's pack location by BLAKE3-256 hash for READ paths.
+/// Returns `Err(Error::Corrupt)` immediately if the chunk is marked `corrupt != 0` so readers
+/// never attempt to serve bytes from a known-corrupt pack record.
 pub fn get_chunk_loc(conn: &Connection, hash: &Hash32) -> Result<Option<ChunkLoc>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT pack_id, offset, raw_len, stored_len, codec FROM chunks WHERE hash = ?1",
+        "SELECT pack_id, offset, raw_len, stored_len, codec, corrupt FROM chunks WHERE hash = ?1",
+    )?;
+    let row: Option<(i64, i64, i64, i64, i64, i64)> = stmt
+        .query_row(params![hash.as_slice()], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .optional()?;
+    match row {
+        Some((pack_id, offset, _raw_len, _stored_len, _codec, corrupt)) if corrupt != 0 => {
+            Err(Error::Corrupt(format!(
+                "chunk {:02x?} is marked corrupt (pack {} at offset {})",
+                &hash[..4],
+                pack_id,
+                offset
+            )))
+        }
+        Some((pack_id, offset, raw_len, stored_len, codec, _)) => Ok(Some(ChunkLoc {
+            pack_id: pack_id as u64,
+            offset: offset as u64,
+            raw_len: raw_len as u32,
+            stored_len: stored_len as u32,
+            codec: Codec::from_u8(codec as u8)?,
+        })),
+        None => Ok(None),
+    }
+}
+
+/// Looks up one chunk's pack location ONLY if it is healthy (`corrupt = 0`), returning `Ok(None)`
+/// for both missing and corrupt rows so deduplication/reuse paths re-write corrupt chunks cleanly.
+pub fn get_healthy_chunk_loc(conn: &Connection, hash: &Hash32) -> Result<Option<ChunkLoc>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT pack_id, offset, raw_len, stored_len, codec FROM chunks WHERE hash = ?1 AND corrupt = 0",
     )?;
     let row: Option<(i64, i64, i64, i64, i64)> = stmt
         .query_row(params![hash.as_slice()], |r| {
@@ -422,7 +467,8 @@ pub fn replay_pending_chunk_releases(tx: &rusqlite::Transaction<'_>) -> Result<V
 }
 
 /// Decrements a chunk's refcount by `dec_refs`; if refcount reaches `<= 0`, deletes the row
-/// from `chunks`, updates `packs.live_bytes` / `dead_bytes`, and returns `Ok(true)`.
+/// from `chunks`, updates `packs.live_bytes` / `dead_bytes` (only when `corrupt == 0`, since
+/// corrupt rows already accounted their bytes as dead when flagged), and returns `Ok(true)`.
 pub fn decrement_chunk_refs(
     tx: &rusqlite::Transaction<'_>,
     hash: &Hash32,
@@ -432,22 +478,24 @@ pub fn decrement_chunk_refs(
         return Ok(false);
     }
     let mut dec_stmt = tx.prepare_cached(
-        "UPDATE chunks SET refcount = refcount - ?1 WHERE hash = ?2 RETURNING refcount, pack_id, stored_len",
+        "UPDATE chunks SET refcount = refcount - ?1 WHERE hash = ?2 RETURNING refcount, pack_id, stored_len, corrupt",
     )?;
-    let info: Option<(i64, i64, i64)> = dec_stmt
+    let info: Option<(i64, i64, i64, i64)> = dec_stmt
         .query_row(params![dec_refs as i64, hash.as_slice()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })
         .optional()?;
-    if let Some((refcount, pack_id, stored_len)) = info {
+    if let Some((refcount, pack_id, stored_len, corrupt)) = info {
         if refcount <= 0 {
             let mut del_stmt = tx.prepare_cached("DELETE FROM chunks WHERE hash = ?1")?;
             del_stmt.execute(params![hash.as_slice()])?;
-            let record_bytes = crate::pack::RECORD_HEADER_BYTES as i64 + stored_len;
-            let mut pack_dead_stmt = tx.prepare_cached(
-                "UPDATE packs SET live_bytes = MAX(0, live_bytes - ?1), dead_bytes = dead_bytes + ?1 WHERE pack_id = ?2",
-            )?;
-            pack_dead_stmt.execute(params![record_bytes, pack_id])?;
+            if corrupt == 0 {
+                let record_bytes = crate::pack::RECORD_HEADER_BYTES as i64 + stored_len;
+                let mut pack_dead_stmt = tx.prepare_cached(
+                    "UPDATE packs SET live_bytes = MAX(0, live_bytes - ?1), dead_bytes = dead_bytes + ?1 WHERE pack_id = ?2",
+                )?;
+                pack_dead_stmt.execute(params![record_bytes, pack_id])?;
+            }
             return Ok(true);
         }
     }
@@ -492,46 +540,83 @@ pub fn upsert_pack_updates(
     Ok(())
 }
 
-/// Inserts a newly written chunk (refcount = `add_refs`) or increments its refcount if it already exists.
-/// Returns `Error::Corrupt` if `loc` is `None` and the chunk row does not exist (never silently drops a ref).
+/// Inserts a newly written chunk (`refcount = add_refs`), repairs an existing `corrupt != 0` row
+/// in-place while preserving its accumulated refcount (even when `add_refs == 0` during in-place
+/// `--update` repair), or increments a healthy row's refcount.
+/// Returns `Error::Corrupt` if `loc` is `None` and no healthy chunk row exists.
 pub fn upsert_chunk_ref(
     tx: &rusqlite::Transaction<'_>,
     hash: &Hash32,
     loc: Option<ChunkLoc>,
     add_refs: u64,
 ) -> Result<()> {
-    if add_refs == 0 {
-        return Ok(());
-    }
     if let Some(loc) = loc {
-        let mut ins = tx.prepare_cached(
-            "INSERT OR IGNORE INTO chunks (hash, pack_id, offset, raw_len, stored_len, codec, refcount)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        let record_bytes = crate::pack::RECORD_HEADER_BYTES as i64 + i64::from(loc.stored_len);
+        if add_refs > 0 {
+            let mut ins = tx.prepare_cached(
+                "INSERT OR IGNORE INTO chunks (hash, pack_id, offset, raw_len, stored_len, codec, refcount, corrupt)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+            )?;
+            let inserted = ins.execute(params![
+                hash.as_slice(),
+                loc.pack_id as i64,
+                loc.offset as i64,
+                i64::from(loc.raw_len),
+                i64::from(loc.stored_len),
+                i64::from(loc.codec as u8),
+                add_refs as i64,
+            ])?;
+            if inserted > 0 {
+                let mut add_live = tx.prepare_cached(
+                    "UPDATE packs SET live_bytes = live_bytes + ?1 WHERE pack_id = ?2",
+                )?;
+                add_live.execute(params![record_bytes, loc.pack_id as i64])?;
+                return Ok(());
+            }
+        }
+        // Row already exists: if it was marked `corrupt != 0`, repair it in-place with the new
+        // pack location and preserve its existing refcount (+ `add_refs`).
+        let mut repair = tx.prepare_cached(
+            "UPDATE chunks
+             SET pack_id = ?1, offset = ?2, raw_len = ?3, stored_len = ?4, codec = ?5,
+                 refcount = refcount + ?6, corrupt = 0
+             WHERE hash = ?7 AND corrupt != 0",
         )?;
-        let inserted = ins.execute(params![
-            hash.as_slice(),
+        let repaired = repair.execute(params![
             loc.pack_id as i64,
             loc.offset as i64,
             i64::from(loc.raw_len),
             i64::from(loc.stored_len),
             i64::from(loc.codec as u8),
             add_refs as i64,
+            hash.as_slice(),
         ])?;
-        if inserted > 0 {
-            let record_bytes = crate::pack::RECORD_HEADER_BYTES as i64 + i64::from(loc.stored_len);
+        if repaired > 0 {
             let mut add_live = tx.prepare_cached(
                 "UPDATE packs SET live_bytes = live_bytes + ?1 WHERE pack_id = ?2",
             )?;
             add_live.execute(params![record_bytes, loc.pack_id as i64])?;
             return Ok(());
         }
+        // Existing row is already healthy: the newly appended duplicate record becomes dead_bytes.
+        let mut add_dead = tx.prepare_cached(
+            "UPDATE packs SET dead_bytes = dead_bytes + ?1 WHERE pack_id = ?2",
+        )?;
+        add_dead.execute(params![record_bytes, loc.pack_id as i64])?;
+        if add_refs == 0 {
+            return Ok(());
+        }
     }
-    let mut upd =
-        tx.prepare_cached("UPDATE chunks SET refcount = refcount + ?1 WHERE hash = ?2")?;
+    if add_refs == 0 {
+        return Ok(());
+    }
+    let mut upd = tx.prepare_cached(
+        "UPDATE chunks SET refcount = refcount + ?1 WHERE hash = ?2 AND corrupt = 0",
+    )?;
     let updated = upd.execute(params![add_refs as i64, hash.as_slice()])?;
     if updated == 0 {
         return Err(Error::Corrupt(format!(
-            "upsert_chunk_ref: missing chunk row for hash {:02x?}",
+            "upsert_chunk_ref: missing or corrupt chunk row for hash {:02x?}",
             &hash[..4]
         )));
     }

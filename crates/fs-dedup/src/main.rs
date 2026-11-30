@@ -657,17 +657,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 sum.total_chunks,
             );
             println!(
-                "  missing_chunks={} mismatched_refcounts={} orphan_chunks={} pack_accounting_diffs={}",
+                "  missing_chunks={} corrupt_chunks={} mismatched_refcounts={} orphan_chunks={} pack_accounting_diffs={}",
                 sum.missing_chunks,
+                sum.corrupt_chunks,
                 sum.mismatched_refcounts,
                 sum.orphan_chunks,
                 sum.pack_accounting_fixed,
             );
             if verify_packs {
-                println!(
-                    "  verified_chunks={} corrupt_chunks={}",
-                    sum.verified_chunks, sum.corrupt_chunks,
-                );
+                println!("  verified_chunks={}", sum.verified_chunks);
             }
             if sum.missing_chunks > 0 || sum.corrupt_chunks > 0 {
                 return Err(format!(

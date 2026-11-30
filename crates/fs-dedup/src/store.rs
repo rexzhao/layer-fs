@@ -8,7 +8,8 @@ use crate::error::{Error, Result};
 use crate::filter::CompiledFilter;
 use crate::meta::{
     cancel_pending_chunk_release, create_empty_workspace, decode_manifest, encode_manifest,
-    enqueue_pending_chunk_release, find_workspace_id, get_chunk_loc, is_hot_db_name, load_inode,
+    enqueue_pending_chunk_release, find_workspace_id, get_chunk_loc, get_healthy_chunk_loc,
+    is_hot_db_name, load_inode,
     next_pack_id, now_ns, open_meta_connection, open_readonly_meta_connection,
     release_manifest_chunks, replay_pending_chunk_releases, upsert_chunk_ref, upsert_pack_updates,
     InodeRow, ManifestEntry, StoreConfig, StoreStats, WorkspaceInfo, KIND_DIR, KIND_FILE,
@@ -188,7 +189,7 @@ impl KnownChunks {
         let mut shards: Vec<RwLock<HashSet<Hash32, Hash32BuildHasher>>> = (0..KNOWN_SHARDS)
             .map(|_| RwLock::new(HashSet::with_hasher(Hash32BuildHasher::default())))
             .collect();
-        let mut stmt = conn.prepare("SELECT hash FROM chunks")?;
+        let mut stmt = conn.prepare("SELECT hash FROM chunks WHERE corrupt = 0")?;
         let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
         for row in rows {
             let bytes = row?;
@@ -557,8 +558,12 @@ impl DedupStore {
             chunk_loc_cache,
             inode_cache,
         });
-        // Recover any durable `pending_chunk_releases` left over from an interrupted/failed update.
-        store.recover_pending_releases_if_idle()?;
+        // Recover any durable `pending_chunk_releases` / interrupted-import unsealed pack scrub
+        // when idle. Log & defer transient I/O errors (e.g. another process holding a pack file
+        // open exclusively) rather than failing `DedupStore::open()` (S1b).
+        if let Err(err) = store.recover_pending_releases_if_idle() {
+            eprintln!("[dedupfs] warning: startup recovery deferred: {err}");
+        }
         Ok(store)
     }
 
@@ -740,8 +745,10 @@ impl DedupStore {
             .remove(&(ws_id, inode_id));
     }
 
-    /// Non-blocking attempt to acquire `pack.lock` (returns `Ok(None)` if another writer holds it).
-    fn try_acquire_pack_write_lock(&self) -> Result<Option<PackWriteGuard<'_>>> {
+    /// Non-blocking attempt to acquire `pack.lock` WITHOUT opening any pack file for writing
+    /// (used for read-only recovery/scrub during `DedupStore::open()` so an externally locked
+    /// pack file never causes `resume_pack` to fail before error classification!).
+    fn try_acquire_pack_lock_only(&self) -> Option<PackWriteGuard<'_>> {
         let lock_path = self.root.join("pack.lock");
         let mut opts = OpenOptions::new();
         opts.create(true).read(true).write(true);
@@ -750,15 +757,20 @@ impl DedupStore {
             use std::os::windows::fs::OpenOptionsExt;
             opts.share_mode(0);
         }
-        let lock_file = match opts.open(&lock_path) {
-            Ok(f) => f,
-            Err(_) => return Ok(None),
-        };
-        self.sync_pack_writer_from_db()?;
-        Ok(Some(PackWriteGuard {
+        let lock_file = opts.open(&lock_path).ok()?;
+        Some(PackWriteGuard {
             store: self,
             _lock_file: lock_file,
-        }))
+        })
+    }
+
+    /// Non-blocking attempt to acquire `pack.lock` (returns `Ok(None)` if another writer holds it).
+    fn try_acquire_pack_write_lock(&self) -> Result<Option<PackWriteGuard<'_>>> {
+        let Some(guard) = self.try_acquire_pack_lock_only() else {
+            return Ok(None);
+        };
+        self.sync_pack_writer_from_db()?;
+        Ok(Some(guard))
     }
 
     fn sync_pack_writer_from_db(&self) -> Result<()> {
@@ -822,7 +834,7 @@ impl DedupStore {
         if !has_pending && !has_interrupted {
             return Ok(());
         }
-        let Some(_guard) = self.try_acquire_pack_write_lock()? else {
+        let Some(_guard) = self.try_acquire_pack_lock_only() else {
             return Ok(());
         };
         if has_pending {
@@ -834,14 +846,16 @@ impl DedupStore {
         Ok(())
     }
 
-    /// R1: Store-wide interrupted-import scrub (caller MUST hold `pack.lock`).
+    /// R1 / Problem 1 & S1b: Store-wide interrupted-import scrub (caller MUST hold `pack.lock`).
     ///
-    /// Whenever ANY workspace has `import_state.in_progress != 0`, verifies every chunk stored in
+    /// Whenever ANY workspace has `import_state.in_progress != 0`, verifies every healthy chunk in
     /// unsealed packs (`packs.sealed = 0` — sealed packs were already `sync_data()`'d in
-    /// `seal_active()`), evicts any corrupt/truncated chunks from `chunks`, accounts their bytes
-    /// into `packs.dead_bytes`, and records their hashes in `evicted_corrupt_chunks` so:
-    /// - Neither another workspace's `import` nor offline `dedup` can ever silently reuse a torn chunk,
-    /// - A subsequent recovery `import --update` skips stale old refs for evicted chunks cleanly!
+    /// `seal_active()`):
+    /// - Confirmed corruption (`Error::Corrupt` or pack file `NotFound`): marks `chunks.corrupt = 1`
+    ///   in-place WITHOUT deleting the row or losing its `refcount`, moves its bytes from
+    ///   `packs.live_bytes` to `packs.dead_bytes`, and evicts it from `chunk_loc_cache`.
+    /// - Any other I/O error (e.g. sharing violation from another process): aborts the scrub
+    ///   immediately without marking ANY chunk corrupt and returns `Err` so recovery retries later!
     fn scrub_unsealed_packs_if_interrupted_locked(&self) -> Result<()> {
         let has_interrupted: bool = {
             let conn = self.meta.lock().unwrap();
@@ -863,7 +877,7 @@ impl DedupStore {
                 "SELECT c.hash, c.pack_id, c.offset, c.raw_len, c.stored_len, c.codec
                  FROM chunks c
                  JOIN packs p ON p.pack_id = c.pack_id
-                 WHERE p.sealed = 0",
+                 WHERE p.sealed = 0 AND c.corrupt = 0",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
@@ -902,8 +916,17 @@ impl DedupStore {
 
         let mut corrupt_chunks: Vec<(Hash32, ChunkLoc)> = Vec::new();
         for (hash, loc) in unsealed_chunks {
-            if self.packs.verify_chunk(&hash, loc).is_err() {
-                corrupt_chunks.push((hash, loc));
+            match self.packs.verify_chunk(&hash, loc) {
+                Ok(()) => {}
+                Err(Error::Corrupt(_)) => corrupt_chunks.push((hash, loc)),
+                Err(Error::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
+                    corrupt_chunks.push((hash, loc));
+                }
+                Err(other_err) => {
+                    // S1b: Transient I/O error (e.g. Windows sharing violation on pack file):
+                    // abort without marking any chunk corrupt so we retry safely later!
+                    return Err(other_err);
+                }
             }
         }
         if corrupt_chunks.is_empty() {
@@ -916,13 +939,11 @@ impl DedupStore {
             let mut conn = self.meta.lock().unwrap();
             let tx = conn.transaction()?;
             {
-                let mut del = tx.prepare_cached("DELETE FROM chunks WHERE hash = ?1")?;
-                let mut ins_evicted = tx.prepare_cached(
-                    "INSERT OR IGNORE INTO evicted_corrupt_chunks (hash) VALUES (?1)",
+                let mut mark_corrupt = tx.prepare_cached(
+                    "UPDATE chunks SET corrupt = 1 WHERE hash = ?1 AND corrupt = 0",
                 )?;
                 for &(hash, loc) in &corrupt_chunks {
-                    if del.execute(params![hash.as_slice()])? > 0 {
-                        ins_evicted.execute(params![hash.as_slice()])?;
+                    if mark_corrupt.execute(params![hash.as_slice()])? > 0 {
                         let rec = RECORD_HEADER_BYTES as u64 + u64::from(loc.stored_len);
                         *dead_by_pack.entry(loc.pack_id).or_insert(0) += rec;
                         hashes.push(hash);
@@ -942,21 +963,6 @@ impl DedupStore {
         }
         self.invalidate_chunk_locs(&hashes);
         Ok(())
-    }
-
-    /// Loads all hashes currently recorded in `evicted_corrupt_chunks`.
-    fn load_evicted_corrupt_chunks(&self) -> Result<HashSet<Hash32>> {
-        let conn = self.meta.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT hash FROM evicted_corrupt_chunks")?;
-        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
-        let mut set = HashSet::new();
-        for r in rows {
-            let bytes = r?;
-            if bytes.len() == 32 {
-                set.insert(bytes.try_into().unwrap());
-            }
-        }
-        Ok(set)
     }
 
     /// Applies and clears all rows in `pending_chunk_releases` (caller MUST hold `pack.lock`).
@@ -1430,7 +1436,6 @@ impl DedupStore {
         root_child_id: u64,
         root_kind: u8,
         overlay_to_delete: &mut Vec<u64>,
-        skip_release_hashes: &HashSet<Hash32>,
     ) -> Result<u64> {
         let mut removed = 0u64;
         // Remove the entry binding in parent first.
@@ -1467,9 +1472,7 @@ impl DedupStore {
                         // Persist deferred chunk releases atomically inside the same transaction
                         // as the inode delete so a crash/failure never drifts refcounts.
                         for e in decode_manifest(&row.manifest)? {
-                            if !skip_release_hashes.contains(&e.hash) {
-                                enqueue_pending_chunk_release(tx, &e.hash, 1)?;
-                            }
+                            enqueue_pending_chunk_release(tx, &e.hash, 1)?;
                         }
                     } else if row.storage_mode == STORAGE_OVERLAY {
                         overlay_to_delete.push(node_id);
@@ -1551,8 +1554,6 @@ impl DedupStore {
             mark_res?;
             (prev_floor, cur_ep)
         };
-
-        let evicted_corrupt = Arc::new(self.load_evicted_corrupt_chunks()?);
 
         struct ExistingChild {
             display_name: Vec<u8>,
@@ -1994,7 +1995,6 @@ impl DedupStore {
         // Stage 3: sequential SQLite metadata committer thread.
         let store_c = Arc::clone(self);
         let budget_c = Arc::clone(&budget);
-        let evicted_c = Arc::clone(&evicted_corrupt);
         let f_c = Arc::clone(&files_done);
         let upd_c = Arc::clone(&updated_done);
         let l_c = Arc::clone(&logical_done);
@@ -2019,8 +2019,9 @@ impl DedupStore {
                     upsert_pack_updates(&tx, &cb.pack_updates)?;
 
                     // Collect old chunk refs from modified files being replaced in place.
-                    // Skip any hashes already evicted as corrupt during Q3 recovery (their `chunks`
-                    // row no longer exists, so they must not cancel out freshly re-written refs).
+                    // Corrupt chunks remain in `chunks` with `corrupt = 1` and their exact
+                    // `refcount`, so old refs always cancel against new refs cleanly and any
+                    // freshly written `unclaimed_locs` entry repairs the row in-place!
                     let mut old_refs: HashMap<Hash32, u64> = HashMap::new();
                     for item in &cb.files {
                         if let Some(old_mode) = item.replacing_mode {
@@ -2028,9 +2029,7 @@ impl DedupStore {
                                 if let Some(old_row) = load_inode(&tx, ws_id, item.inode_id)? {
                                     if !old_row.manifest.is_empty() {
                                         for e in decode_manifest(&old_row.manifest)? {
-                                            if !evicted_c.contains(&e.hash) {
-                                                *old_refs.entry(e.hash).or_insert(0) += 1;
-                                            }
+                                            *old_refs.entry(e.hash).or_insert(0) += 1;
                                         }
                                     }
                                 }
@@ -2055,6 +2054,8 @@ impl DedupStore {
                     // Compute NET refcount deltas: reused chunks cancel out before touching SQLite,
                     // and any net decrements are recorded DURABLY in `pending_chunk_releases` inside
                     // this same transaction so crash/failure recovery is always exact!
+                    // Even when `add == 0`, if `unclaimed_locs` has a freshly written copy of `hash`
+                    // (e.g. repairing a `corrupt = 1` row in-place), pass `loc` to `upsert_chunk_ref`!
                     for (hash, mut add) in new_refs {
                         if let Some(old_cnt) = old_refs.get_mut(&hash) {
                             let cancel = add.min(*old_cnt);
@@ -2065,8 +2066,8 @@ impl DedupStore {
                             let cancelled = cancel_pending_chunk_release(&tx, &hash, add)?;
                             add -= cancelled;
                         }
-                        if add > 0 {
-                            let loc = unclaimed_locs.remove(&hash);
+                        let loc = unclaimed_locs.remove(&hash);
+                        if add > 0 || loc.is_some() {
                             upsert_chunk_ref(&tx, &hash, loc, add)?;
                         }
                     }
@@ -2386,7 +2387,6 @@ impl DedupStore {
                                     p.inode_id,
                                     p.kind,
                                     &mut ov,
-                                    &evicted_corrupt,
                                 )?;
                                 removed_done.fetch_add(n, Ordering::Relaxed);
                                 tx.commit()?;
@@ -2463,7 +2463,6 @@ impl DedupStore {
                                         p.inode_id,
                                         p.kind,
                                         &mut ov,
-                                        &evicted_corrupt,
                                     )?;
                                     removed_done.fetch_add(n, Ordering::Relaxed);
                                     tx.commit()?;
@@ -2516,7 +2515,6 @@ impl DedupStore {
                                 child.inode_id,
                                 child.kind,
                                 &mut ov,
-                                &evicted_corrupt,
                             )?;
                             removed_done.fetch_add(n, Ordering::Relaxed);
                         }
@@ -2623,14 +2621,6 @@ impl DedupStore {
                     "DELETE FROM import_state WHERE ws_id = ?1",
                     params![ws_id as i64],
                 )?;
-                let remaining_interrupted: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM import_state WHERE in_progress != 0",
-                    [],
-                    |r| r.get(0),
-                )?;
-                if remaining_interrupted == 0 {
-                    tx.execute("DELETE FROM evicted_corrupt_chunks", [])?;
-                }
                 tx.commit()?;
                 Ok(())
             })();
@@ -2997,10 +2987,10 @@ impl DedupStore {
                             }
                         }
 
-                        // Detect any missing chunk whose refcount hit 0 between phase 1 and tx.
+                        // Detect any missing or corrupt chunk that must be freshly written.
                         for &hash in ref_adds.keys() {
                             if !batch_written_locs.contains_key(&hash)
-                                && get_chunk_loc(&tx, &hash)?.is_none()
+                                && get_healthy_chunk_loc(&tx, &hash)?.is_none()
                             {
                                 if let Some((idx, (off, rlen))) = valid_idx.iter().find_map(|&i| {
                                     survivors[i]
@@ -3176,7 +3166,9 @@ impl DedupStore {
                         .entry(hash)
                         .or_insert((file_cursor, raw_len));
                     file_cursor += u64::from(raw_len);
-                    if chunk_hashes_seen.insert(hash) && get_chunk_loc(&ro_conn, &hash)?.is_none() {
+                    if chunk_hashes_seen.insert(hash)
+                        && get_healthy_chunk_loc(&ro_conn, &hash)?.is_none()
+                    {
                         let (c, stored) = compress_chunk(self.config.codec, chunk)?;
                         new_blobs_bytes = new_blobs_bytes.saturating_add(stored.len());
                         new_blobs.push((hash, c, raw_len, stored));
@@ -3288,10 +3280,10 @@ impl DedupStore {
         let mut summary = GcSummary::default();
         for (pack_id, size_bytes, live_bytes, dead_bytes) in pack_rows {
             if live_bytes == 0 {
-                // Entire pack is dead — delete immediately.
+                // Entire pack is dead — delete immediately (corrupt rows do not keep packs alive).
                 let conn = self.meta.lock().unwrap();
                 let live_count: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM chunks WHERE pack_id = ?1",
+                    "SELECT COUNT(*) FROM chunks WHERE pack_id = ?1 AND corrupt = 0",
                     params![pack_id as i64],
                     |r| r.get(0),
                 )?;
@@ -3313,11 +3305,11 @@ impl DedupStore {
                 continue;
             }
 
-            // Compact live chunks out of `pack_id` into fresh pack(s) without re-compressing.
+            // Compact live healthy chunks out of `pack_id` into fresh pack(s) without re-compressing.
             let live_chunks: Vec<(Hash32, ChunkLoc)> = {
                 let conn = self.meta.lock().unwrap();
                 let mut stmt = conn.prepare(
-                    "SELECT hash, offset, raw_len, stored_len, codec FROM chunks WHERE pack_id = ?1 ORDER BY offset ASC",
+                    "SELECT hash, offset, raw_len, stored_len, codec FROM chunks WHERE pack_id = ?1 AND corrupt = 0 ORDER BY offset ASC",
                 )?;
                 let rows = stmt.query_map(params![pack_id as i64], |r| {
                     let h: Vec<u8> = r.get(0)?;
@@ -3526,18 +3518,19 @@ impl DedupStore {
         let mut pack_live: HashMap<u64, u64> = HashMap::new();
         let mut present_hashes: HashSet<Hash32> = HashSet::new();
         {
-            let mut stmt =
-                tx.prepare("SELECT hash, pack_id, stored_len, refcount FROM chunks")?;
+            let mut stmt = tx
+                .prepare("SELECT hash, pack_id, stored_len, refcount, corrupt FROM chunks")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
                     r.get::<_, i64>(1)? as u64,
                     r.get::<_, i64>(2)? as u64,
                     r.get::<_, i64>(3)? as u64,
+                    r.get::<_, i64>(4)?,
                 ))
             })?;
             for row in rows {
-                let (h_bytes, pack_id, stored_len, db_refs) = row?;
+                let (h_bytes, pack_id, stored_len, db_refs, corrupt) = row?;
                 if h_bytes.len() != 32 {
                     continue;
                 }
@@ -3549,8 +3542,12 @@ impl DedupStore {
                     summary.orphan_chunks += 1;
                     orphans_to_delete.push(hash);
                 } else {
-                    let rec_bytes = RECORD_HEADER_BYTES as u64 + stored_len;
-                    *pack_live.entry(pack_id).or_insert(0) += rec_bytes;
+                    if corrupt != 0 {
+                        summary.corrupt_chunks += 1;
+                    } else {
+                        let rec_bytes = RECORD_HEADER_BYTES as u64 + stored_len;
+                        *pack_live.entry(pack_id).or_insert(0) += rec_bytes;
+                    }
                     if real_refs != db_refs {
                         summary.mismatched_refcounts += 1;
                         ref_fixes.push((hash, real_refs));
@@ -3621,7 +3618,7 @@ impl DedupStore {
         if verify_packs {
             let chunks_to_verify: Vec<(Hash32, ChunkLoc)> = {
                 let mut stmt = conn.prepare(
-                    "SELECT hash, pack_id, offset, raw_len, stored_len, codec FROM chunks ORDER BY pack_id ASC, offset ASC",
+                    "SELECT hash, pack_id, offset, raw_len, stored_len, codec FROM chunks WHERE corrupt = 0 ORDER BY pack_id ASC, offset ASC",
                 )?;
                 let rows = stmt.query_map([], |r| {
                     Ok((

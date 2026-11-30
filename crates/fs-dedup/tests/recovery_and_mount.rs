@@ -1,0 +1,297 @@
+//! Regression tests for crash recovery, mount liveness detection, one-shot scrub,
+//! GC/fsck concurrency & efficiency, and O(1) import epoch lookup.
+
+use fs_dedup::{Codec, DedupStore, DedupWorkspaceBackend, Error, StoreConfig};
+use fs_semantics::disposition::Disposition;
+use fs_winfsp::ops::{Path as OpsPath, WorkspaceOps};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fs-dedup-rec-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Problem 1a: Scrub must mark corrupt chunks in-place (`corrupt = 1`) instead of deleting the
+/// row, so re-importing identical content into a second workspace repairs the row in-place with
+/// refcount = 2 (healing ws1 too) and removing ws1 leaves ws2's chunk intact after GC.
+#[test]
+fn p1a_corrupt_chunk_in_place_marking_preserves_refcounts_on_reimport_and_remove_ws() {
+    let tmp = TempDir::new("p1a_corrupt_refcount");
+    let store_dir = tmp.0.join("store");
+    let src1 = tmp.0.join("src1");
+    let src2 = tmp.0.join("src2");
+    std::fs::create_dir_all(&src1).unwrap();
+    std::fs::create_dir_all(&src2).unwrap();
+
+    let payload = b"P1A-SHARED-CHUNK-DATA-0123456789ABCDEF".repeat(1024);
+    std::fs::write(src1.join("shared.bin"), &payload).unwrap();
+    std::fs::write(src2.join("shared.bin"), &payload).unwrap();
+
+    let cfg = StoreConfig {
+        codec: Codec::None,
+        verify_reads: false, // Even with verify_reads=false, corrupt=1 MUST fail reads!
+        ..StoreConfig::default()
+    };
+    let store = DedupStore::init(&store_dir, cfg).unwrap();
+    let s1 = store.import_dir(&src1, "ws1", 2, None).unwrap();
+    let ws1_id = s1.ws_id;
+
+    // Simulate interrupted import on ws1 and flip a payload byte inside the unsealed pack.
+    let (pack_id, offset) = {
+        let conn = store.open_conn().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO import_state (ws_id, in_progress, epoch) VALUES (?1, 1, 1)",
+            rusqlite::params![ws1_id as i64],
+        )
+        .unwrap();
+        let (pid, off): (i64, i64) = conn
+            .query_row("SELECT pack_id, offset FROM chunks LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        (pid as u64, off as usize)
+    };
+    let pack_file = fs_dedup::pack::pack_path(&store_dir.join("packs"), pack_id);
+    let mut bytes = std::fs::read(&pack_file).unwrap();
+    bytes[offset + 48 + 7] ^= 0xFF;
+    std::fs::write(&pack_file, &bytes).unwrap();
+    drop(store);
+
+    // Reopen: scrub marks chunk corrupt=1 while keeping row and refcount=1 intact.
+    let store = DedupStore::open(&store_dir).unwrap();
+    {
+        let conn = store.open_conn().unwrap();
+        let (refcount, corrupt): (i64, i64) = conn
+            .query_row("SELECT refcount, corrupt FROM chunks LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(refcount, 1, "corrupt chunk must keep its refcount");
+        assert_eq!(corrupt, 1, "corrupt chunk must be marked corrupt = 1");
+    }
+
+    // Even with verify_reads = false, reading ws1/shared.bin MUST fail (never return corrupt bytes).
+    {
+        let b1 = DedupWorkspaceBackend::open(store.clone(), "ws1").unwrap();
+        let f = b1
+            .create_or_open(&OpsPath::new(b"/shared.bin"), Disposition::Open)
+            .unwrap();
+        assert!(
+            b1.read(f.file_id, 0, payload.len()).is_err(),
+            "reading a corrupt=1 chunk must return an error even when verify_reads=false"
+        );
+    }
+
+    // `fsck(false)` (without --verify-packs) must report corrupt_chunks = 1 and zero drift.
+    let check1 = store.fsck(false).unwrap();
+    assert_eq!(check1.corrupt_chunks, 1);
+    assert_eq!(check1.missing_chunks, 0);
+    assert_eq!(check1.mismatched_refcounts, 0);
+    assert_eq!(check1.pack_accounting_fixed, 0);
+
+    // Import identical content into ws2 -> repairs the chunk row in-place with refcount = 2!
+    store.import_dir(&src2, "ws2", 2, None).unwrap();
+    {
+        let conn = store.open_conn().unwrap();
+        let (refcount, corrupt): (i64, i64) = conn
+            .query_row("SELECT refcount, corrupt FROM chunks LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(refcount, 2, "repaired chunk must preserve ws1 + ws2 refs");
+        assert_eq!(corrupt, 0, "repaired chunk must clear corrupt flag");
+    }
+
+    // Both ws1 and ws2 read back 100% intact!
+    for ws in ["ws1", "ws2"] {
+        let b = DedupWorkspaceBackend::open(store.clone(), ws).unwrap();
+        let f = b
+            .create_or_open(&OpsPath::new(b"/shared.bin"), Disposition::Open)
+            .unwrap();
+        assert_eq!(b.read(f.file_id, 0, payload.len()).unwrap(), payload);
+    }
+
+    // Removing ws1 must drop refcount 2 -> 1 (NOT 0!) and GC must keep ws2's data alive!
+    store.remove_workspace("ws1").unwrap();
+    store.gc(0).unwrap();
+    {
+        let b2 = DedupWorkspaceBackend::open(store.clone(), "ws2").unwrap();
+        let f = b2
+            .create_or_open(&OpsPath::new(b"/shared.bin"), Disposition::Open)
+            .unwrap();
+        assert_eq!(b2.read(f.file_id, 0, payload.len()).unwrap(), payload);
+    }
+    let check2 = store.fsck_with_options(false, true).unwrap();
+    assert_eq!(check2.corrupt_chunks, 0);
+    assert_eq!(check2.missing_chunks, 0);
+    assert_eq!(check2.mismatched_refcounts, 0);
+    assert_eq!(check2.orphan_chunks, 0);
+    assert_eq!(check2.pack_accounting_fixed, 0);
+}
+
+/// Problem 1b: When a corrupt chunk is NOT repaired, deleting workspaces decrements its refcount
+/// cleanly without double-counting `packs.dead_bytes`, and deletes the row once refcount hits 0.
+#[test]
+fn p1b_corrupt_chunk_survives_ws_delete_with_exact_refcount_when_not_repaired() {
+    let tmp = TempDir::new("p1b_corrupt_remove");
+    let store_dir = tmp.0.join("store");
+    let src = tmp.0.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+
+    let payload = b"P1B-UNREPAIRED-CORRUPT-CHUNK-01234567".repeat(1024);
+    std::fs::write(src.join("file.bin"), &payload).unwrap();
+
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    let s1 = store.import_dir(&src, "ws1", 2, None).unwrap();
+    store.clone_workspace("ws1", "ws2").unwrap();
+
+    let (pack_id, offset) = {
+        let conn = store.open_conn().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO import_state (ws_id, in_progress, epoch) VALUES (?1, 1, 1)",
+            rusqlite::params![s1.ws_id as i64],
+        )
+        .unwrap();
+        let (pid, off): (i64, i64) = conn
+            .query_row("SELECT pack_id, offset FROM chunks LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        (pid as u64, off as usize)
+    };
+    let pack_file = fs_dedup::pack::pack_path(&store_dir.join("packs"), pack_id);
+    let mut bytes = std::fs::read(&pack_file).unwrap();
+    bytes[offset + 48 + 3] ^= 0xFF;
+    std::fs::write(&pack_file, &bytes).unwrap();
+    drop(store);
+
+    let store = DedupStore::open(&store_dir).unwrap();
+    let c1 = store.fsck(false).unwrap();
+    assert_eq!(c1.corrupt_chunks, 1);
+    assert_eq!(c1.mismatched_refcounts, 0);
+    assert_eq!(c1.pack_accounting_fixed, 0);
+
+    // Delete ws1 -> refcount drops 2 -> 1, row stays corrupt = 1, pack accounting stays exact.
+    store.remove_workspace("ws1").unwrap();
+    {
+        let conn = store.open_conn().unwrap();
+        let (refcount, corrupt): (i64, i64) = conn
+            .query_row("SELECT refcount, corrupt FROM chunks LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(refcount, 1);
+        assert_eq!(corrupt, 1);
+    }
+    let c2 = store.fsck(false).unwrap();
+    assert_eq!(c2.corrupt_chunks, 1);
+    assert_eq!(c2.mismatched_refcounts, 0);
+    assert_eq!(c2.pack_accounting_fixed, 0);
+
+    // Delete ws2 -> refcount hits 0, row is deleted, dead_bytes is NOT double-counted!
+    store.remove_workspace("ws2").unwrap();
+    let c3 = store.fsck(false).unwrap();
+    assert_eq!(c3.total_chunks, 0);
+    assert_eq!(c3.corrupt_chunks, 0);
+    assert_eq!(c3.missing_chunks, 0);
+    assert_eq!(c3.pack_accounting_fixed, 0);
+}
+
+/// Problem 1c (S1b): A transient Windows sharing violation (`share_mode(0)`) on an unsealed pack
+/// file during `DedupStore::open()` MUST NOT fail `open()` and MUST NOT falsely mark healthy
+/// chunks as `corrupt = 1`.
+#[cfg(windows)]
+#[test]
+fn p1c_transient_io_error_during_scrub_does_not_mark_corrupt_or_fail_open() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = TempDir::new("p1c_transient_io");
+    let store_dir = tmp.0.join("store");
+    let src = tmp.0.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+
+    let payload = b"P1C-HEALTHY-PACK-LOCKED-BY-AV-SCANNER".repeat(1024);
+    std::fs::write(src.join("keep.bin"), &payload).unwrap();
+
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    let s1 = store.import_dir(&src, "ws1", 2, None).unwrap();
+
+    let pack_id: u64 = {
+        let conn = store.open_conn().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO import_state (ws_id, in_progress, epoch) VALUES (?1, 1, 1)",
+            rusqlite::params![s1.ws_id as i64],
+        )
+        .unwrap();
+        conn.query_row("SELECT pack_id FROM chunks LIMIT 1", [], |r| {
+            Ok(r.get::<_, i64>(0)? as u64)
+        })
+        .unwrap()
+    };
+    drop(store);
+
+    // Hold an exclusive Windows file handle (`share_mode(0)`) on pack 1 to simulate an external
+    // scanner/backup lock (OS error 32 ERROR_SHARING_VIOLATION).
+    let pack_file = fs_dedup::pack::pack_path(&store_dir.join("packs"), pack_id);
+    let exclusive_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&pack_file)
+        .expect("lock pack exclusively");
+
+    // 1. `DedupStore::open` must succeed (deferring scrub on transient I/O error).
+    let opened = DedupStore::open(&store_dir).expect("open must not fail on transient pack lock");
+
+    // 2. Healthy chunk MUST NOT have been marked `corrupt = 1`!
+    {
+        let conn = opened.open_conn().unwrap();
+        let corrupt_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chunks WHERE corrupt != 0", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            corrupt_count, 0,
+            "transient sharing violation must NEVER mark healthy chunks corrupt"
+        );
+    }
+    drop(opened);
+    drop(exclusive_lock);
+
+    // 3. Once the external lock is released, reopening verifies cleanly and data reads back intact.
+    let recovered = DedupStore::open(&store_dir).unwrap();
+    let backend = DedupWorkspaceBackend::open(recovered.clone(), "ws1").unwrap();
+    let f = backend
+        .create_or_open(&OpsPath::new(b"/keep.bin"), Disposition::Open)
+        .unwrap();
+    assert_eq!(backend.read(f.file_id, 0, payload.len()).unwrap(), payload);
+    drop(backend);
+
+    let check = recovered.fsck_with_options(false, true).unwrap();
+    assert_eq!(check.corrupt_chunks, 0);
+    assert_eq!(check.missing_chunks, 0);
+    assert_eq!(check.mismatched_refcounts, 0);
+    assert_eq!(check.pack_accounting_fixed, 0);
+
+    // Reference `Error` so unused-import lint stays quiet across cfg targets.
+    let _: fn() -> Option<Error> = || None;
+}
