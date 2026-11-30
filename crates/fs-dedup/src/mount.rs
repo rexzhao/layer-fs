@@ -183,6 +183,50 @@ pub fn trigger_live_dedup(pipe_name: &str, idle_secs: u64) -> Result<String> {
     }
 }
 
+/// Runs a `cp` **inside** a live mount's process, so the copy lands in the same caches the mount
+/// serves from and in its batch-reserved inode window.
+///
+/// Returns the summary line (`files=… dirs=…`) plus one `detail …` line per entry that failed under
+/// `--keep-going`. Goes through the named pipe because a second process opening the same
+/// `meta.sqlite` would allocate inode ids outside the mount's reservation, and its writes would stay
+/// invisible behind the mount's negative dentry cache until eviction.
+#[cfg(windows)]
+pub fn live_cp(
+    pipe_name: &str,
+    src: &str,
+    dst: &str,
+    opts: crate::copy::CopyOptions,
+) -> Result<(String, Vec<String>)> {
+    let request = format!(
+        "cp\t{}\t{src}\t{dst}",
+        crate::copy::flags_of(opts)
+    );
+    let reply = win_pipe::send_all_command(pipe_name, &request)?;
+    let mut lines = reply.lines();
+    let head = lines.next().unwrap_or("");
+    if let Some(err) = head.strip_prefix("ERR ") {
+        return Err(Error::Other(err.trim().to_owned()));
+    }
+    let Some(summary) = head.strip_prefix("OK ") else {
+        return Err(Error::Other(format!("unexpected cp reply {head:?}")));
+    };
+    let details = lines
+        .filter_map(|line| line.strip_prefix("detail ").map(str::to_owned))
+        .collect();
+    Ok((summary.to_owned(), details))
+}
+
+/// Non-Windows stub: the mount control pipe is Windows-only.
+#[cfg(not(windows))]
+pub fn live_cp(
+    _pipe_name: &str,
+    _src: &str,
+    _dst: &str,
+    _opts: crate::copy::CopyOptions,
+) -> Result<(String, Vec<String>)> {
+    Err(Error::Other("mount control pipe is Windows-only".into()))
+}
+
 fn volume_info(total_size: u64) -> VolumeInfo {
     let label_str = "dedupfs";
     let mut volume_label = [0u16; 32];
@@ -451,7 +495,7 @@ pub fn request_umount(mount_point: &Path, force: bool) -> Result<String> {
 }
 
 #[cfg(windows)]
-mod win_pipe {
+pub(crate) mod win_pipe {
     use super::*;
     use std::ffi::c_void;
     use std::fs::OpenOptions;
@@ -602,6 +646,11 @@ mod win_pipe {
                     let (files, dirs) = adapter.open_handle_kinds();
                     format!("OK workspace={ws_name} open_files={files} open_dirs={dirs}\n")
                 }
+                // `cp` runs INSIDE the mount process on purpose: only that process owns this
+                // workspace's dentry/inode caches and its batch-reserved `next_inode` window, so a
+                // copy performed here is immediately visible through the mount instead of hiding
+                // behind a negative dentry cache until eviction.
+                other if other.starts_with("cp\t") => cp_via_pipe(adapter, other),
                 "umount" | "umount-force" => {
                     let force = cmd == "umount-force";
                     let (open_files, _) = adapter.open_handle_kinds();
@@ -635,6 +684,42 @@ mod win_pipe {
         }
     }
 
+    /// Serves one `cp\t<flags>\t<src>\t<dst>` control request on the mount's own backend.
+    ///
+    /// The copy runs in the mount process because that process owns the workspace's caches and its
+    /// batch-reserved inode window. The reply is an `OK`/`ERR` line, one `detail` line per failed
+    /// entry, and an explicit `end` terminator.
+    fn cp_via_pipe(adapter: &Arc<fs_winfsp::DynAdapter>, request: &str) -> String {
+        let mut fields = request.splitn(4, '\t').skip(1);
+        let flags = fields.next().unwrap_or("");
+        let src = fields.next().unwrap_or("");
+        let dst = fields.next().unwrap_or("");
+        if src.is_empty() || dst.is_empty() {
+            return "ERR cp needs a source and a destination\nend\n".to_owned();
+        }
+        let policy = fs_winfsp::ops::CopyPolicy::from(crate::copy::options_from_flags(flags));
+        let outcome = adapter
+            .backend()
+            .copy_in_place(
+                &fs_winfsp::ops::Path::new(src.as_bytes()),
+                &fs_winfsp::ops::Path::new(dst.as_bytes()),
+                policy,
+            );
+        match outcome {
+            Ok(outcome) => {
+                let mut out = format!("OK {}\n", crate::copy::outcome_line(&outcome));
+                for err in &outcome.errors {
+                    out.push_str(&format!("detail {err}\n"));
+                }
+                // Explicit terminator: the client must not infer "the reply ended" from the pipe
+                // disconnecting, which would make a truncated response look complete.
+                out.push_str("end\n");
+                out
+            }
+            Err(e) => format!("ERR {e:?}\nend\n"),
+        }
+    }
+
     pub fn send_command(pipe_name: &str, cmd: &str) -> Result<String> {
         let mut pipe = OpenOptions::new()
             .read(true)
@@ -647,5 +732,193 @@ mod win_pipe {
         let mut reader = BufReader::new(pipe);
         reader.read_line(&mut resp)?;
         Ok(resp)
+    }
+
+    /// Sends a request whose reply spans several lines and reads up to the server's `end`
+    /// terminator, so a truncated reply can never be mistaken for a complete one.
+    pub fn send_all_command(pipe_name: &str, cmd: &str) -> Result<String> {
+        let mut pipe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe_name)
+            .map_err(|e| Error::Other(format!("connect mount pipe {pipe_name}: {e}")))?;
+        pipe.write_all(format!("{cmd}\n").as_bytes())?;
+        pipe.flush()?;
+        let mut out = String::new();
+        let mut reader = BufReader::new(pipe);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if line.trim_end() == "end" {
+                        break;
+                    }
+                    out.push_str(&line);
+                }
+                Err(e) => {
+                    if out.is_empty() {
+                        return Err(Error::Other(format!("read mount pipe: {e}")));
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::meta::{StoreConfig, ROOT_INODE};
+        use fs_winfsp::ops::{CopyPolicy, WorkspaceOps};
+        use std::sync::atomic::AtomicU64;
+
+        fn temp_store(label: &str) -> PathBuf {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let dir = std::env::temp_dir().join(format!(
+                "fs-dedup-pipe-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let src = dir.join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("Big.bin"), vec![0x5Au8; 300_000]).unwrap();
+            let store_dir = dir.join("store");
+            let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+            store.import_dir(&src, "ws", 2, None).unwrap();
+            store_dir
+        }
+
+        fn backend_for(store_dir: &Path) -> Arc<crate::DedupWorkspaceBackend> {
+            Arc::new(
+                crate::DedupWorkspaceBackend::open(DedupStore::open(store_dir).unwrap(), "ws")
+                    .unwrap(),
+            )
+        }
+
+        fn list_root(backend: &crate::DedupWorkspaceBackend) -> Vec<String> {
+            backend
+                .read_dir(ROOT_INODE)
+                .unwrap()
+                .into_iter()
+                .map(|e| String::from_utf8_lossy(&e.name).into_owned())
+                .collect()
+        }
+
+        /// A copy made on a backend that already has the directory cached must be visible
+        /// immediately, both in the listing and in a by-name open.
+        ///
+        /// `read_dir` marks a directory `complete = true` and then answers lookups for absent
+        /// names from RAM, so a copy that only commits rows leaves the new name invisible to the
+        /// live mount until the cache happens to be evicted.
+        #[test]
+        fn copy_is_visible_to_a_backend_that_already_listed_the_directory() {
+            let store_dir = temp_store("visible");
+            let backend = backend_for(&store_dir);
+            assert_eq!(list_root(&backend), ["Big.bin"]);
+
+            backend
+                .copy_bytes(b"Big.bin", b"Big.copy.bin", crate::CopyOptions::default())
+                .unwrap();
+
+            let after = list_root(&backend);
+            assert!(
+                after.iter().any(|n| n == "Big.copy.bin"),
+                "copy missing from listing: {after:?}"
+            );
+            let opened = backend
+                .create_or_open(
+                    &fs_winfsp::ops::Path::new(b"/Big.copy.bin"),
+                    fs_semantics::disposition::Disposition::Open,
+                )
+                .unwrap_or_else(|e| panic!("open of copy failed: {e:?}"));
+            assert_eq!(opened.size, 300_000);
+        }
+
+        /// A `cp` request must round-trip through the real serve loop and report its summary.
+        #[test]
+        fn serve_pipe_answers_cp_with_a_shareable_copy() {
+            let store_dir = temp_store("cp_ok");
+            let adapter: Arc<fs_winfsp::DynAdapter> = Arc::new(fs_winfsp::DynAdapter::new(Box::new(
+                crate::DedupWorkspaceBackend::open(DedupStore::open(&store_dir).unwrap(), "ws")
+                    .unwrap(),
+            )));
+
+            let reply = cp_via_pipe(&adapter, "cp\tk\tBig.bin\tBig.copy.bin");
+            let mut lines = reply.lines();
+            let head = lines.next().unwrap_or("");
+            let summary = head
+                .strip_prefix("OK ")
+                .unwrap_or_else(|| panic!("expected OK, got {reply:?}"));
+            assert!(summary.contains("files=1"), "{summary}");
+            assert!(summary.contains("written_bytes=0"), "{summary}");
+            assert_eq!(lines.next(), Some("end"), "reply must be terminated");
+
+            // Read the copy back through the same backend the pipe served.
+            let node = adapter
+                .backend()
+                .create_or_open(
+                    &fs_winfsp::ops::Path::new(b"/Big.copy.bin"),
+                    fs_semantics::disposition::Disposition::Open,
+                )
+                .unwrap();
+            assert_eq!(node.size, 300_000);
+            assert_eq!(
+                adapter.backend().read(node.file_id, 0, node.size as usize).unwrap(),
+                vec![0x5Au8; 300_000]
+            );
+        }
+
+        /// A request naming a missing source must fail loudly, not produce an empty success.
+        #[test]
+        fn serve_pipe_reports_cp_failures_as_err() {
+            let store_dir = temp_store("cp_err");
+            let adapter: Arc<fs_winfsp::DynAdapter> = Arc::new(fs_winfsp::DynAdapter::new(Box::new(
+                crate::DedupWorkspaceBackend::open(DedupStore::open(&store_dir).unwrap(), "ws")
+                    .unwrap(),
+            )));
+            let reply = cp_via_pipe(&adapter, "cp\t\tMissing.bin\tCopy.bin");
+            assert!(reply.starts_with("ERR "), "{reply:?}");
+            assert!(reply.trim_end().ends_with("end"), "{reply:?}");
+        }
+
+        /// The backend-level entry point the pipe calls shares payload and refuses to replace.
+        #[test]
+        fn copy_in_place_shares_payload_and_refuses_existing_destinations() {
+            let store_dir = temp_store("cp_policy");
+            let backend = backend_for(&store_dir);
+            let policy = CopyPolicy::default();
+
+            let outcome = backend
+                .copy_in_place(
+                    &fs_winfsp::ops::Path::new(b"Big.bin"),
+                    &fs_winfsp::ops::Path::new(b"Big.copy.bin"),
+                    policy,
+                )
+                .unwrap();
+            assert_eq!(outcome.files, 1, "the fresh destination must be created");
+            assert_eq!(outcome.shared_files, 1);
+            assert_eq!(outcome.written_bytes, 0);
+
+            let again = backend.copy_in_place(
+                &fs_winfsp::ops::Path::new(b"Big.bin"),
+                &fs_winfsp::ops::Path::new(b"Big.copy.bin"),
+                policy,
+            );
+            assert!(
+                matches!(again, Err(fs_winfsp::ops::OpsError::NameCollision)),
+                "an existing destination must be refused, got {again:?}"
+            );
+            // The refused copy must not have damaged the destination.
+            let kept = backend
+                .create_or_open(
+                    &fs_winfsp::ops::Path::new(b"/Big.copy.bin"),
+                    fs_semantics::disposition::Disposition::Open,
+                )
+                .unwrap();
+            assert_eq!(kept.size, 300_000);
+        }
     }
 }

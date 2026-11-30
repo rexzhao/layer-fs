@@ -86,6 +86,7 @@ fn print_help() {
            dedupfs init [dir] [--codec zstd1|lz4|none] [--pack-size 128M] [--exclude <pat>] [--no-dedup <pat>] [--unity-preset]\n  \
            dedupfs config [--add-exclude <pat>] [--rm-exclude <pat>] [--add-no-dedup <pat>] [--rm-no-dedup <pat>] [--unity-preset]\n  \
            dedupfs import <source_dir> [--name <ws>] [--update] [--exclude <pat>] [--threads N]\n  \
+           dedupfs cp <src> <dst> [--ws <name>] [--into] [-k] [--allow-self]  (destination must not exist)\n  \
            dedupfs create <ws>\n  \
            dedupfs clone <src_ws> <new_ws>\n  \
            dedupfs rm <ws>\n  \
@@ -471,6 +472,110 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let store = DedupStore::open(&store_dir)?;
             store.remove_workspace(ws)?;
             println!("removed workspace `{ws}` (run `dedupfs gc` to reclaim dead pack space)");
+        }
+        "cp" => {
+            let mut ws: Option<String> = None;
+            let mut opts = fs_dedup::CopyOptions::default();
+            let mut pos: Vec<String> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--ws" => {
+                        ws = Some(
+                            args.get(i + 1)
+                                .ok_or("--ws requires a workspace name")?
+                                .clone(),
+                        );
+                        i += 2;
+                    }
+                    "-n" | "--no-clobber" => {
+                        return Err(
+                            "`-n` is redundant: `cp` never replaces an existing destination".into(),
+                        );
+                    }
+                    "--into" => {
+                        opts.into = true;
+                        i += 1;
+                    }
+                    "-k" | "--keep-going" => {
+                        opts.keep_going = true;
+                        i += 1;
+                    }
+                    "--allow-self" => {
+                        opts.allow_self = true;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "unknown option {other:?}; usage: dedupfs [--store <dir>] cp [--ws <name>] \
+                             [--into] [-k|--keep-going] [--allow-self] <src> <dst>"
+                        )
+                        .into());
+                    }
+                    other => {
+                        pos.push(other.to_owned());
+                        i += 1;
+                    }
+                }
+            }
+            if pos.len() != 2 {
+                return Err("usage: dedupfs [--store <dir>] cp [--ws <name>] [-n|--no-clobber] [--into] \
+                     [-k|--keep-going] [--allow-self] <src> <dst>"
+                    .into());
+            }
+            let store_dir = discover_store(explicit_store.as_deref())?;
+
+            // A workspace named in either path (`@ws:...`) must be the mounted one for the
+            // in-process route; otherwise a bare path falls back to `--ws`.
+            let named: Vec<&str> = pos
+                .iter()
+                .filter_map(|p| p.strip_prefix('@'))
+                .filter_map(|rest| rest.split_once(':').map(|(ws, _)| ws))
+                .collect();
+            if let Some((mount_point, mounted_ws, pipe)) =
+                fs_dedup::mount::active_mount_info_for_store(&store_dir)
+            {
+                if named.iter().all(|w| *w == mounted_ws.as_str()) {
+                    let t0 = Instant::now();
+                    let (summary, details) = fs_dedup::mount::live_cp(
+                        &pipe,
+                        pos[0].as_str(),
+                        pos[1].as_str(),
+                        opts,
+                    )?;
+                    println!(
+                        "copied {} -> {} through mount {mount_point} in {:.2}s ({summary})",
+                        pos[0],
+                        pos[1],
+                        t0.elapsed().as_secs_f64()
+                    );
+                    for detail in details {
+                        println!("  ! {detail}");
+                    }
+                    return Ok(());
+                }
+            }
+
+            let store = DedupStore::open(&store_dir)?;
+            let backend = fs_dedup::DedupWorkspaceBackend::open(store, &ws.ok_or(
+                "no workspace given; pass `--ws <name>` or write `@<ws>:<path>` for each path",
+            )?)?;
+            let t0 = Instant::now();
+            let summary = backend.copy_tree(pos[0].as_str(), pos[1].as_str(), opts)?;
+            println!(
+                "copied {} -> {} in {:.2}s: {} file(s), {} dir(s), {} ({} chunk refs shared, {} overlay bytes)",
+                pos[0],
+                pos[1],
+                t0.elapsed().as_secs_f64(),
+                summary.files,
+                summary.dirs,
+                fmt_bytes(summary.bytes),
+                summary.shared_chunks,
+                fmt_bytes(summary.overlay_bytes),
+            );
+            for detail in &summary.errors {
+                println!("  ! {detail}");
+            }
         }
         "list" => {
             if args.len() != 1 {

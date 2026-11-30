@@ -23,8 +23,8 @@ use fs_semantics::attributes::{report as report_attributes, validate as validate
 use fs_semantics::disposition::{decide, Action, Disposition, Exists, Failure, Outcome};
 use fs_semantics::name::fold_bytes;
 use fs_winfsp::ops::{
-    Attributes, DirEntry, DirOutcome, Kind, NodeInfo, OpenOutcome, OpenTarget, OpsError, OpsResult,
-    Path, RenameOutcome, Times, WorkspaceOps,
+    Attributes, CopyOutcome, CopyPolicy, DirEntry, DirOutcome, Kind, NodeInfo, OpenOutcome,
+    OpenTarget, OpsError, OpsResult, Path, RenameOutcome, Times, WorkspaceOps,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -393,7 +393,7 @@ impl DedupWorkspaceBackend {
 
     /// Allocates an inode ID, batch-reserving `INODE_ALLOC_BATCH` IDs in SQLite so normal
     /// file/dir creations only execute `UPDATE workspaces` once per 256 allocations.
-    fn alloc_inode(&self, tx: &rusqlite::Transaction<'_>) -> OpsResult<u64> {
+    fn alloc_inode(&self, tx: &Connection) -> OpsResult<u64> {
         let id = self.next_inode.fetch_add(1, Ordering::Relaxed);
         if id >= self.reserved_inode_end.load(Ordering::Relaxed) {
             let new_end = id.saturating_add(INODE_ALLOC_BATCH);
@@ -485,6 +485,12 @@ impl DedupWorkspaceBackend {
         }
     }
 
+    /// Drops a cached dentry so the next lookup re-reads it from SQLite.
+    ///
+    /// This also drops the directory's `complete` flag: a `complete` directory answers lookups for
+    /// *absent* names out of RAM, so leaving it set after a namespace mutation would hide every
+    /// entry that mutation created until the whole directory was evicted. Dropping the flag costs
+    /// one SQLite lookup and keeps the negative cache truthful.
     fn invalidate_dentry(&self, parent_id: u64, folded: &[u8]) {
         self.note_write_activity(now_ns());
         let mut guard = self.dentry_shard(parent_id).write().unwrap();
@@ -493,6 +499,7 @@ impl DedupWorkspaceBackend {
         let removed = if let Some(dir) = guard.get_mut(parent_id) {
             dir.generation = new_gen;
             dir.sorted_names = None;
+            dir.complete = false;
             dir.entries.remove(folded).is_some()
         } else {
             false
@@ -2124,6 +2131,21 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         Ok(())
     }
 
+    fn copy_in_place(
+        &self,
+        src: &Path<'_>,
+        dst: &Path<'_>,
+        policy: CopyPolicy,
+    ) -> OpsResult<CopyOutcome> {
+        // The mount's control channel reaches this through `dyn WorkspaceOps`, so the copy lands in
+        // the one instance that owns the caches and the batch-reserved inode window.
+        let opts = crate::copy::CopyOptions::from(policy);
+        let summary = self
+            .copy_bytes(src.display(), dst.display(), opts)
+            .map_err(map_err)?;
+        Ok(CopyOutcome::from(summary))
+    }
+
     fn checkpoint_wal(&self) -> OpsResult<()> {
         // M4 / N1: Run WAL checkpoint on a dedicated connection OUTSIDE `store.lock_meta()`.
         // Use non-blocking `PASSIVE` during active workloads (`PRAGMA journal_size_limit = 64 MiB`
@@ -2499,4 +2521,94 @@ impl DedupWorkspaceBackend {
             replaced: None,
         })
     }
+
+    /// Copies a file or tree **inside this workspace** without moving payload bytes.
+    ///
+    /// `src` / `dst` are workspace-relative paths (the same syntax the WinFsp callbacks see).
+    /// Chunk-backed sources share their manifest (`refcount += 1` per chunk) instead of being
+    /// read, decompressed and re-compressed; overlay sources are copied as local files. The copy is
+    /// one SQLite transaction, and every cache this backend owns is invalidated before returning,
+    /// so an immediately following `Open`/`ReadDir` through the mount sees the result.
+    ///
+    /// Inode ids come from `alloc_inode`, so the batch-reserved `next_inode` window stays
+    /// authoritative and ids are never double-allocated against a live mount.
+    pub fn copy_tree(
+        &self,
+        src: &str,
+        dst: &str,
+        opts: crate::copy::CopyOptions,
+    ) -> crate::Result<crate::copy::CopySummary> {
+        self.copy_dispatch(Paths::Text { src, dst }, opts)
+    }
+
+    /// [`Self::copy_tree`] for byte paths, as the WinFsp callbacks and the mount control channel
+    /// hand them over. Byte-exact, so a name that is not UTF-8 is copied under its real name
+    /// instead of a lossily converted one.
+    pub fn copy_bytes(
+        &self,
+        src: &[u8],
+        dst: &[u8],
+        opts: crate::copy::CopyOptions,
+    ) -> crate::Result<crate::copy::CopySummary> {
+        self.copy_dispatch(Paths::Bytes { src, dst }, opts)
+    }
+
+    fn copy_dispatch(
+        &self,
+        paths: Paths<'_>,
+        opts: crate::copy::CopyOptions,
+    ) -> crate::Result<crate::copy::CopySummary> {
+        // Buffered overlay sizes live only in RAM while this backend serves writes, so a source read
+        // through `load_inode` would report a stale `size`. Flush first: `flush_all_dirty` takes
+        // `lock_inode` -> `lock_meta` itself, so it must run before we take the write connection.
+        self.flush_all_dirty()
+            .map_err(|e| crate::Error::Other(format!("{e:?}")))?;
+        let mut conn = self.store.lock_meta();
+        let tx = conn.transaction()?;
+        let mut alloc = |tx: &rusqlite::Connection, ws_id: u64| {
+            if ws_id == self.ws_id {
+                self.alloc_inode(tx)
+                    .map_err(|e| crate::Error::Other(format!("{e:?}")))
+            } else {
+                crate::copy::sql_alloc(tx, ws_id)
+            }
+        };
+        let (summary, inv) = match paths {
+            Paths::Text { src, dst } => crate::copy::copy(
+                &self.store,
+                &tx,
+                src,
+                dst,
+                Some(self.ws_name.as_str()),
+                opts,
+                &mut alloc,
+            )?,
+            Paths::Bytes { src, dst } => crate::copy::copy_relative(
+                &self.store,
+                &tx,
+                self.ws_id,
+                src,
+                dst,
+                opts,
+                &mut alloc,
+            )?,
+        };
+        tx.commit()?;
+        drop(conn);
+        self.note_write_activity(now_ns());
+        for inode_id in &inv.inodes {
+            self.store.invalidate_inode(self.ws_id, *inode_id);
+            self.clear_dirty(*inode_id);
+        }
+        for (parent_id, folded) in &inv.dentries {
+            self.invalidate_dentry(*parent_id, folded);
+        }
+        Ok(summary)
+    }
+}
+
+/// Which flavour of path a copy was called with.
+enum Paths<'a> {
+    Text { src: &'a str, dst: &'a str },
+    Bytes { src: &'a [u8], dst: &'a [u8] },
 }

@@ -4,6 +4,7 @@
 
 pub mod backend;
 pub mod chunker;
+pub mod copy;
 pub mod error;
 pub mod filter;
 pub mod meta;
@@ -15,6 +16,7 @@ pub mod store;
 
 pub use backend::DedupWorkspaceBackend;
 pub use chunker::Codec;
+pub use copy::{CopyOptions, CopySummary};
 pub use error::{Error, Result};
 pub use filter::{UNITY_IMPORT_EXCLUDE_PRESET, UNITY_NO_DEDUP_PRESET};
 pub use meta::{StoreConfig, StoreStats, WorkspaceInfo};

@@ -175,6 +175,37 @@ pub struct RenameOutcome {
     pub replaced: Option<u64>,
 }
 
+/// Knobs for [`WorkspaceOps::copy_in_place`], mirroring `cp`'s command-line switches.
+///
+/// A struct rather than three `bool` parameters: at a call site like
+/// `copy_in_place(src, dst, false, true, false)` nobody can tell which flag is which.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopyPolicy {
+    /// Place the source **inside** the destination directory (`cp src dir/`).
+    pub into: bool,
+    /// Continue past failing entries and report them in [`CopyOutcome::errors`].
+    pub keep_going: bool,
+    /// Allow a destination inside the source (an intentionally partial self-copy).
+    pub allow_self: bool,
+}
+
+/// What [`WorkspaceOps::copy_in_place`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CopyOutcome {
+    /// Files created.
+    pub files: u64,
+    /// Directories created, including missing destination parents.
+    pub dirs: u64,
+    /// Files whose payload was shared rather than rewritten (manifest sharing, block clone, …).
+    pub shared_files: u64,
+    /// Logical bytes reachable at the destination after the copy.
+    pub bytes: u64,
+    /// Physical bytes the backend had to write; `0` for a fully shared copy.
+    pub written_bytes: u64,
+    /// Per-entry failures gathered under [`CopyPolicy::keep_going`].
+    pub errors: Vec<String>,
+}
+
 /// One directory entry, as `read_dir` returns it.
 ///
 /// No `.`/`..`: the adapter synthesises those, and a backend that also returned them would make the adapter show them
@@ -503,6 +534,38 @@ pub trait WorkspaceOps {
         Ok(())
     }
 
+    /// Copies `src` to `dst` **inside this volume**, using whatever internal shortcut the backend
+    /// has — manifest sharing, block cloning, a reflink — instead of reading and rewriting the
+    /// bytes. `cp` through the mount cannot do that on its own: Windows only offloads a local copy
+    /// for ReFS block cloning or NTFS ODX, so a user-mode file system is otherwise condemned to
+    /// `read` + `write` for every byte.
+    ///
+    /// The default refuses, which is the truthful answer for a backend that treats payload as
+    /// opaque bytes: there is nothing cheaper than `read` + `write` for it, and pretending
+    /// otherwise would hand the caller a silent, slower fallback.
+    ///
+    /// This is **not** a WinFsp callback — the kernel never calls it. It exists for the mount's
+    /// control channel, so a store-side command can reach the one backend instance that owns the
+    /// caches and the inode id window, instead of a second process fighting over the same metadata.
+    ///
+    /// The destination must not already exist: a copy never replaces an entry, so no live handle
+    /// can lose the inode it is reading and the backend never has to retire a name out from under
+    /// the mount.
+    ///
+    /// # Errors
+    ///
+    /// [`OpsError::Other`] when the backend has no shortcut (the default).
+    fn copy_in_place(
+        &self,
+        _src: &Path<'_>,
+        _dst: &Path<'_>,
+        _policy: CopyPolicy,
+    ) -> OpsResult<CopyOutcome> {
+        Err(OpsError::Other(
+            "copy_in_place is not supported by this backend".into(),
+        ))
+    }
+
     /// Single-pass open/create handling both files and directories in one path traversal, returning
     /// the entry's full metadata and `(parent_id, stored_name)` binding (with empty name for root).
     ///
@@ -774,6 +837,15 @@ impl WorkspaceOps for Box<dyn WorkspaceOps + Send + Sync> {
 
     fn checkpoint_wal(&self) -> OpsResult<()> {
         (**self).checkpoint_wal()
+    }
+
+    fn copy_in_place(
+        &self,
+        src: &Path<'_>,
+        dst: &Path<'_>,
+        policy: CopyPolicy,
+    ) -> OpsResult<CopyOutcome> {
+        (**self).copy_in_place(src, dst, policy)
     }
 
     fn open_entry(
