@@ -82,3 +82,23 @@ fn only_whole_records_are_written() {
         "cell padding: zeroed — WinFsp may copy the padded span, and stale bytes there look like data"
     );
 }
+
+#[test]
+fn push_eof_appends_two_zero_bytes_when_space_remains() {
+    let name = units("a.txt");
+    let record = dir_info::aligned(dir_info::record_size(name.len()));
+    let mut storage = vec![0xAAu8; record + 4];
+    let mut buffer = DirBuffer::new(&mut storage);
+    assert!(buffer.push(&name, &info(1)));
+    assert!(buffer.push_eof(), "EOF sentinel fits in remaining 4 bytes");
+    assert_eq!(buffer.written(), record + 2);
+    assert_eq!(&storage[record..record + 2], &[0, 0]);
+    assert_eq!(&storage[record + 2..record + 4], &[0xAA, 0xAA]);
+
+    // When fewer than 2 bytes remain, push_eof refuses cleanly without mutating written().
+    let mut tight = vec![0xAAu8; record + 1];
+    let mut tight_buf = DirBuffer::new(&mut tight);
+    assert!(tight_buf.push(&name, &info(1)));
+    assert!(!tight_buf.push_eof());
+    assert_eq!(tight_buf.written(), record);
+}

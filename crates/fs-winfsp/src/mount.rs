@@ -18,6 +18,9 @@ use crate::loader::{resolve_library, LoadError};
 /// provider. Named here rather than inlined so the choice is visible.
 pub const DISK_DEVICE: &str = "winfsp.Disk";
 
+/// The network-redirector device name (`fsctl.h:53`: `winfsp` + `.Net`), used when exposing a UNC prefix (`\server\share`).
+pub const NET_DEVICE: &str = "winfsp.Net";
+
 /// What the four lifecycle calls reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lifecycle {

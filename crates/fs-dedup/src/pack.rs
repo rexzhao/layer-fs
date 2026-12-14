@@ -1,9 +1,10 @@
 //! Immutable append-only external `.pack` files with O(1) positional reads and a
 //! sharded in-memory LRU decoded chunk cache.
 
-use crate::chunker::{decompress_chunk_arc, Codec, Hash32, Hash32BuildHasher};
+use crate::chunker::{decompress_chunk_arc, decompress_chunk_into, Codec, Hash32, Hash32BuildHasher};
 use crate::error::{Error, Result};
 use crate::parallel_io::ParallelFile;
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
@@ -352,6 +353,48 @@ impl ReaderPool {
     }
 }
 
+const MAX_SCRATCH_RETAIN: usize = 2 * 1024 * 1024;
+
+thread_local! {
+    /// Per-thread reusable buffer for `.pack` record reads, eliminating per-chunk heap allocation
+    /// and zero-fill (`vec![0u8; total_len]`) on every uncached chunk read across dispatcher threads.
+    static PACK_READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_pack_scratch<T>(len: usize, f: impl FnOnce(&mut [u8]) -> Result<T>) -> Result<T> {
+    if len > MAX_SCRATCH_RETAIN {
+        let mut owned = vec![0u8; len];
+        return f(&mut owned);
+    }
+    PACK_READ_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        f(&mut buf[..len])
+    })
+}
+
+fn validate_record_header(record: &[u8], hash: &Hash32, loc: ChunkLoc) -> Result<Codec> {
+    let magic = u32::from_le_bytes(record[0..4].try_into().unwrap());
+    if magic != RECORD_MAGIC {
+        return Err(Error::Corrupt(format!(
+            "bad chunk record magic in pack {} at offset {}",
+            loc.pack_id, loc.offset
+        )));
+    }
+    let codec = Codec::from_u8(record[4])?;
+    let raw_len = u32::from_le_bytes(record[8..12].try_into().unwrap());
+    let stored_len = u32::from_le_bytes(record[12..16].try_into().unwrap());
+    if raw_len != loc.raw_len || stored_len != loc.stored_len || &record[16..48] != hash {
+        return Err(Error::Corrupt(format!(
+            "chunk header mismatch in pack {} at offset {}",
+            loc.pack_id, loc.offset
+        )));
+    }
+    Ok(codec)
+}
+
 /// Thread-safe pack store supporting genuinely parallel `FILE_FLAG_OVERLAPPED` chunk reads,
 /// single-flight decompression, zero-copy `Arc<[u8]>` cache insertion, and serialized appends.
 pub struct PackStore {
@@ -359,6 +402,7 @@ pub struct PackStore {
     writer: Mutex<PackWriter>,
     readers: RwLock<ReaderPool>,
     cache: Vec<Mutex<CacheShard>>,
+    cache_enabled: bool,
     verify_reads: bool,
 }
 
@@ -379,6 +423,7 @@ impl PackStore {
             writer: Mutex::new(PackWriter::new(packs_dir, pack_target_bytes, next_pack_id)),
             readers: RwLock::new(ReaderPool::new()),
             cache,
+            cache_enabled: per_shard > 0,
             verify_reads: true,
         }
     }
@@ -408,10 +453,47 @@ impl PackStore {
         self.writer.lock().unwrap()
     }
 
+    /// Reads a slice `[slice_start..slice_start + dst.len()]` of `hash` directly into `dst`.
+    ///
+    /// When the RAM chunk cache is disabled (`--cache 0`, e.g. relying on Windows NTOS Cache
+    /// Manager under `--fast-read`), bypasses the cache shard mutex, single-flight slot, and
+    /// `Arc<[u8]>` allocation completely — copying directly out of the thread-local read buffer.
+    pub fn read_chunk_into(
+        &self,
+        hash: &Hash32,
+        loc: ChunkLoc,
+        slice_start: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let slice_end = slice_start
+            .checked_add(dst.len())
+            .ok_or_else(|| Error::Corrupt("chunk slice range overflow".into()))?;
+        if !self.cache_enabled {
+            return self.read_chunk_into_uncached(hash, loc, slice_start, dst, self.verify_reads);
+        }
+        let raw = self.read_chunk(hash, loc)?;
+        let slice = raw.get(slice_start..slice_end).ok_or_else(|| {
+            Error::Corrupt(format!(
+                "chunk slice [{slice_start}..{slice_end}] out of bounds for raw_len={} (pack {}, offset {})",
+                raw.len(),
+                loc.pack_id,
+                loc.offset
+            ))
+        })?;
+        dst.copy_from_slice(slice);
+        Ok(())
+    }
+
     /// Reads raw uncompressed bytes of `hash` at `loc`, using the sharded CLOCK-LRU cache,
     /// `FILE_FLAG_OVERLAPPED` parallel kernel I/O, single-flight decompression coalescing, and
     /// single-allocation decompression directly into `Arc<[u8]>`.
     pub fn read_chunk(&self, hash: &Hash32, loc: ChunkLoc) -> Result<Arc<[u8]>> {
+        if !self.cache_enabled {
+            return self.read_chunk_uncached(hash, loc, self.verify_reads);
+        }
         let shard_idx = (hash[0] as usize) & (CACHE_SHARDS - 1);
         let leader_slot = {
             let mut shard = self.cache[shard_idx]
@@ -521,35 +603,91 @@ impl PackStore {
     ) -> Result<Arc<[u8]>> {
         let file = self.open_reader(loc.pack_id)?;
         let total_len = RECORD_HEADER_BYTES + loc.stored_len as usize;
-        let mut record = vec![0u8; total_len];
-        file.read_exact_at(loc.offset, &mut record)?;
+        with_pack_scratch(total_len, |record| {
+            file.read_exact_at(loc.offset, record)?;
+            let codec = validate_record_header(record, hash, loc)?;
+            let raw =
+                decompress_chunk_arc(codec, &record[RECORD_HEADER_BYTES..], loc.raw_len as usize)?;
+            // R2-8 / Q5: Verify BLAKE3-256 content digest on uncached pack reads when enabled.
+            if verify_checksum && crate::chunker::blake3_hash(&raw) != *hash {
+                return Err(Error::Corrupt(format!(
+                    "chunk payload checksum mismatch in pack {} at offset {}",
+                    loc.pack_id, loc.offset
+                )));
+            }
+            Ok(raw)
+        })
+    }
 
-        let magic = u32::from_le_bytes(record[0..4].try_into().unwrap());
-        if magic != RECORD_MAGIC {
-            return Err(Error::Corrupt(format!(
-                "bad chunk record magic in pack {} at offset {}",
-                loc.pack_id, loc.offset
-            )));
-        }
-        let codec = Codec::from_u8(record[4])?;
-        let raw_len = u32::from_le_bytes(record[8..12].try_into().unwrap());
-        let stored_len = u32::from_le_bytes(record[12..16].try_into().unwrap());
-        if raw_len != loc.raw_len || stored_len != loc.stored_len || &record[16..48] != hash {
-            return Err(Error::Corrupt(format!(
-                "chunk header mismatch in pack {} at offset {}",
-                loc.pack_id, loc.offset
-            )));
-        }
-
-        let raw = decompress_chunk_arc(codec, &record[RECORD_HEADER_BYTES..], raw_len as usize)?;
-        // R2-8 / Q5: Verify BLAKE3-256 content digest on uncached pack reads when enabled.
-        if verify_checksum && crate::chunker::blake3_hash(&raw) != *hash {
-            return Err(Error::Corrupt(format!(
-                "chunk payload checksum mismatch in pack {} at offset {}",
-                loc.pack_id, loc.offset
-            )));
-        }
-        Ok(raw)
+    fn read_chunk_into_uncached(
+        &self,
+        hash: &Hash32,
+        loc: ChunkLoc,
+        slice_start: usize,
+        dst: &mut [u8],
+        verify_checksum: bool,
+    ) -> Result<()> {
+        let file = self.open_reader(loc.pack_id)?;
+        let total_len = RECORD_HEADER_BYTES + loc.stored_len as usize;
+        with_pack_scratch(total_len, |record| {
+            file.read_exact_at(loc.offset, record)?;
+            let codec = validate_record_header(record, hash, loc)?;
+            let stored = &record[RECORD_HEADER_BYTES..];
+            let slice_end = slice_start
+                .checked_add(dst.len())
+                .ok_or_else(|| Error::Corrupt("chunk slice range overflow".into()))?;
+            if codec == Codec::None {
+                if stored.len() != loc.raw_len as usize {
+                    return Err(Error::Corrupt(format!(
+                        "raw chunk length mismatch in pack {} at offset {}",
+                        loc.pack_id, loc.offset
+                    )));
+                }
+                if verify_checksum && crate::chunker::blake3_hash(stored) != *hash {
+                    return Err(Error::Corrupt(format!(
+                        "chunk payload checksum mismatch in pack {} at offset {}",
+                        loc.pack_id, loc.offset
+                    )));
+                }
+                let slice = stored.get(slice_start..slice_end).ok_or_else(|| {
+                    Error::Corrupt(format!(
+                        "raw chunk slice [{slice_start}..{slice_end}] out of bounds for len={} (pack {}, offset {})",
+                        stored.len(),
+                        loc.pack_id,
+                        loc.offset
+                    ))
+                })?;
+                dst.copy_from_slice(slice);
+                return Ok(());
+            }
+            if slice_start == 0 && dst.len() == loc.raw_len as usize {
+                decompress_chunk_into(codec, stored, dst)?;
+                if verify_checksum && crate::chunker::blake3_hash(dst) != *hash {
+                    return Err(Error::Corrupt(format!(
+                        "chunk payload checksum mismatch in pack {} at offset {}",
+                        loc.pack_id, loc.offset
+                    )));
+                }
+                return Ok(());
+            }
+            let raw = decompress_chunk_arc(codec, stored, loc.raw_len as usize)?;
+            if verify_checksum && crate::chunker::blake3_hash(&raw) != *hash {
+                return Err(Error::Corrupt(format!(
+                    "chunk payload checksum mismatch in pack {} at offset {}",
+                    loc.pack_id, loc.offset
+                )));
+            }
+            let slice = raw.get(slice_start..slice_end).ok_or_else(|| {
+                Error::Corrupt(format!(
+                    "decoded chunk slice [{slice_start}..{slice_end}] out of bounds for len={} (pack {}, offset {})",
+                    raw.len(),
+                    loc.pack_id,
+                    loc.offset
+                ))
+            })?;
+            dst.copy_from_slice(slice);
+            Ok(())
+        })
     }
 
     /// Reads raw on-disk stored bytes (still compressed) for pack GC compaction without re-compressing,
@@ -673,6 +811,74 @@ mod tests {
             matches!(err, Error::Corrupt(ref msg) if msg.contains("checksum mismatch")),
             "expected Corrupt checksum mismatch, got {err:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_chunk_into_uncached_none_and_compressed_slices() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "dedupfs_uncached_into_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // `cache_bytes = 0` exercises the direct uncached `read_chunk_into_uncached` fast path.
+        let store = PackStore::open(dir.clone(), 16 * 1024 * 1024, 1, 0);
+
+        let raw_payload: Vec<u8> = (0..40_000usize).map(|i| ((i * 31) % 251) as u8).collect();
+        let raw_hash = crate::chunker::blake3_hash(&raw_payload);
+        let zstd_payload = b"compressible-pack-payload-0123456789-".repeat(1024);
+        let zstd_hash = crate::chunker::blake3_hash(&zstd_payload);
+        let (zstd_codec, zstd_stored) =
+            crate::chunker::compress_chunk(Codec::Zstd1, &zstd_payload).unwrap();
+
+        let (loc_raw, loc_zstd) = {
+            let mut pw = store.writer();
+            let l1 = pw
+                .append(&raw_hash, Codec::None, raw_payload.len() as u32, &raw_payload)
+                .unwrap();
+            let l2 = pw
+                .append(
+                    &zstd_hash,
+                    zstd_codec,
+                    zstd_payload.len() as u32,
+                    &zstd_stored,
+                )
+                .unwrap();
+            pw.flush().unwrap();
+            (l1, l2)
+        };
+
+        // Full and sliced reads for Codec::None
+        let mut full_raw = vec![0u8; raw_payload.len()];
+        store
+            .read_chunk_into(&raw_hash, loc_raw, 0, &mut full_raw)
+            .unwrap();
+        assert_eq!(full_raw, raw_payload);
+
+        let mut slice_raw = vec![0u8; 4096];
+        store
+            .read_chunk_into(&raw_hash, loc_raw, 1234, &mut slice_raw)
+            .unwrap();
+        assert_eq!(slice_raw, raw_payload[1234..1234 + 4096]);
+
+        // Full and sliced reads for Codec::Zstd1
+        let mut full_zstd = vec![0u8; zstd_payload.len()];
+        store
+            .read_chunk_into(&zstd_hash, loc_zstd, 0, &mut full_zstd)
+            .unwrap();
+        assert_eq!(full_zstd, zstd_payload);
+
+        let mut slice_zstd = vec![0u8; 2048];
+        store
+            .read_chunk_into(&zstd_hash, loc_zstd, 512, &mut slice_zstd)
+            .unwrap();
+        assert_eq!(slice_zstd, zstd_payload[512..512 + 2048]);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

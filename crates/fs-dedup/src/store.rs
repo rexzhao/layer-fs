@@ -7,13 +7,12 @@ use crate::chunker::{
 use crate::error::{Error, Result};
 use crate::filter::CompiledFilter;
 use crate::meta::{
-    cancel_pending_chunk_release, create_empty_workspace, decode_manifest, encode_manifest,
-    enqueue_pending_chunk_release, find_workspace_id, get_chunk_loc, get_healthy_chunk_loc,
-    is_hot_db_name, load_inode,
-    next_pack_id, now_ns, open_meta_connection, open_readonly_meta_connection,
-    release_manifest_chunks, replay_pending_chunk_releases, upsert_chunk_ref, upsert_pack_updates,
-    InodeRow, ManifestEntry, StoreConfig, StoreStats, WorkspaceInfo, KIND_DIR, KIND_FILE,
-    ROOT_INODE, STORAGE_CHUNKS, STORAGE_OVERLAY,
+    begin_write_tx, cancel_pending_chunk_release, create_empty_workspace, decode_manifest,
+    encode_manifest, enqueue_pending_chunk_release, find_workspace_id, get_chunk_loc,
+    get_healthy_chunk_loc, is_hot_db_name, load_inode, next_pack_id, now_ns, open_meta_connection,
+    open_readonly_meta_connection, release_manifest_chunks, replay_pending_chunk_releases,
+    upsert_chunk_ref, upsert_pack_updates, InodeRow, ManifestEntry, StoreConfig, StoreStats,
+    WorkspaceInfo, KIND_DIR, KIND_FILE, ROOT_INODE, STORAGE_CHUNKS, STORAGE_OVERLAY,
 };
 use crate::overlay::OverlayStore;
 use crate::pack::{ChunkLoc, PackStore, DEFAULT_CACHE_BYTES, RECORD_HEADER_BYTES};
@@ -457,7 +456,7 @@ impl ByteBudget {
 
 /// Exclusive cross-process & intra-process guard serializing pack allocation, appends, GC, and
 /// `fsck --fix` across independent `DedupStore` handles on the same store directory.
-struct PackWriteGuard<'a> {
+pub(crate) struct PackWriteGuard<'a> {
     store: &'a DedupStore,
     _lock_file: File,
 }
@@ -536,7 +535,9 @@ impl DedupStore {
 
     /// Opens an existing dedup store with a custom decoded chunk cache size.
     pub fn open_with_cache(dir: impl AsRef<Path>, cache_bytes: usize) -> Result<Arc<Self>> {
-        let root = fs::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf());
+        let root = crate::meta::normalize_local_path(
+            &fs::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf()),
+        );
         let config_path = root.join("store.json");
         let meta_path = root.join("meta.sqlite");
         if !config_path.exists() || !meta_path.exists() {
@@ -592,7 +593,9 @@ impl DedupStore {
         dir: impl AsRef<Path>,
         mutate: impl FnOnce(&mut StoreConfig),
     ) -> Result<StoreConfig> {
-        let root = fs::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf());
+        let root = crate::meta::normalize_local_path(
+            &fs::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf()),
+        );
         let config_path = root.join("store.json");
         if !config_path.exists() {
             return Err(Error::NotFound(format!(
@@ -665,13 +668,22 @@ impl DedupStore {
         open_readonly_meta_connection(&self.meta_path)
     }
 
+    /// Checks the sharded CLOCK RAM cache for a chunk's pack location without requiring a SQLite connection.
+    #[inline]
+    pub fn get_cached_chunk_loc(&self, hash: &Hash32) -> Option<ChunkLoc> {
+        let shard = (hash[0] as usize) & (META_CACHE_SHARDS - 1);
+        let guard = self.chunk_loc_cache[shard].read().unwrap();
+        let (loc, ref_bit) = guard.get(hash)?;
+        ref_bit.store(true, Ordering::Relaxed);
+        Some(*loc)
+    }
+
     /// Looks up a chunk's pack location using the sharded CLOCK RAM cache before falling back to SQLite.
     pub fn resolve_chunk_loc(&self, conn: &Connection, hash: &Hash32) -> Result<Option<ChunkLoc>> {
-        let shard = (hash[0] as usize) & (META_CACHE_SHARDS - 1);
-        if let Some((loc, ref_bit)) = self.chunk_loc_cache[shard].read().unwrap().get(hash) {
-            ref_bit.store(true, Ordering::Relaxed);
-            return Ok(Some(*loc));
+        if let Some(loc) = self.get_cached_chunk_loc(hash) {
+            return Ok(Some(loc));
         }
+        let shard = (hash[0] as usize) & (META_CACHE_SHARDS - 1);
         let loc = get_chunk_loc(conn, hash)?;
         if let Some(found) = loc {
             let mut guard = self.chunk_loc_cache[shard].write().unwrap();
@@ -702,17 +714,45 @@ impl DedupStore {
         guard.insert((ws_id, inode.inode_id), inode);
     }
 
-    /// Marks a cached inode clean (`dirty = false`) once its `(size, written_ns)` has been
-    /// committed to SQLite, leaving it dirty if a newer concurrent write updated it.
-    pub fn clear_inode_dirty(&self, ws_id: u64, inode_id: u64, flushed_size: u64, flushed_ts: i64) {
+    /// Marks a cached inode clean (`dirty = false`) once its buffered metadata has been committed
+    /// to SQLite, leaving it dirty if a newer concurrent mutation updated any flushed field.
+    pub fn clear_inode_dirty(
+        &self,
+        ws_id: u64,
+        inode_id: u64,
+        flushed_size: Option<u64>,
+        flushed_attrs: Option<u32>,
+        flushed_written: Option<i64>,
+        flushed_changed: Option<i64>,
+    ) {
         let shard = ((ws_id ^ inode_id) as usize) & (META_CACHE_SHARDS - 1);
         let mut guard = self.inode_cache[shard].write().unwrap();
         if let Some(prev) = guard.get_mut_val(&(ws_id, inode_id)) {
-            if prev.dirty && prev.size == flushed_size && prev.written_ns == flushed_ts {
+            if prev.dirty
+                && flushed_size.is_none_or(|s| prev.size == s)
+                && flushed_attrs.is_none_or(|a| prev.attributes == a)
+                && flushed_written.is_none_or(|w| prev.written_ns == w)
+                && flushed_changed.is_none_or(|c| prev.changed_ns == c)
+            {
                 let mut clean = (**prev).clone();
                 clean.dirty = false;
                 *prev = Arc::new(clean);
             }
+        }
+    }
+
+    /// Updates `written_ns` and `changed_ns` of a cached inode in place (if present in RAM).
+    /// Used when directory-entry mutations (`create`, `mkdir`, `remove`, `rename`, `copy`)
+    /// advance a parent directory's mtime/ctime so readers (including Git's `core.untrackedCache`)
+    /// observe the new timestamp immediately.
+    pub fn update_cached_inode_mtime(&self, ws_id: u64, inode_id: u64, ts: i64) {
+        let shard = ((ws_id ^ inode_id) as usize) & (META_CACHE_SHARDS - 1);
+        let mut guard = self.inode_cache[shard].write().unwrap();
+        if let Some(prev) = guard.get_mut_val(&(ws_id, inode_id)) {
+            let mut updated = (**prev).clone();
+            updated.written_ns = ts;
+            updated.changed_ns = ts;
+            *prev = Arc::new(updated);
         }
     }
 
@@ -763,6 +803,22 @@ impl DedupStore {
             .write()
             .unwrap()
             .remove(&(ws_id, inode_id));
+    }
+
+    /// Evicts all cached `CachedInode` entries belonging to `ws_id` (used after offline
+    /// `import_dir` / `--update` or `remove_workspace` on a reused `Arc<DedupStore>`).
+    pub fn invalidate_workspace_inodes(&self, ws_id: u64) {
+        for shard in &self.inode_cache {
+            let mut guard = shard.write().unwrap();
+            let keys: Vec<(u64, u64)> = guard
+                .entries
+                .iter()
+                .filter_map(|(k, _, _)| (k.0 == ws_id).then_some(*k))
+                .collect();
+            for key in keys {
+                guard.remove(&key);
+            }
+        }
     }
 
     /// Non-blocking attempt to acquire `pack.lock` WITHOUT opening any pack file for writing
@@ -913,7 +969,7 @@ impl DedupStore {
     /// - On clean completion: seals all checked unsealed packs (`packs.sealed = 1`), marks
     ///   `import_state.scrubbed = 1`, and syncs `PackWriter` so subsequent opens/commands never
     ///   re-scan already-scrubbed packs while preserving `in_progress = 1` & `epoch` for R3 `--update`.
-    fn scrub_unsealed_packs_if_interrupted_locked(&self) -> Result<()> {
+    pub(crate) fn scrub_unsealed_packs_if_interrupted_locked(&self) -> Result<()> {
         let needs_scrub: bool = {
             let conn = self.meta.lock().unwrap();
             conn.query_row(
@@ -1018,7 +1074,7 @@ impl DedupStore {
             let mut conn = self.meta.lock().unwrap();
             let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
             let commit_res: Result<()> = (|| {
-                let tx = conn.transaction()?;
+                let tx = begin_write_tx(&mut conn)?;
                 {
                     if !corrupt_chunks.is_empty() {
                         let mut mark_corrupt = tx.prepare_cached(
@@ -1071,7 +1127,7 @@ impl DedupStore {
     fn replay_pending_releases_locked(&self) -> Result<()> {
         let deleted = {
             let mut conn = self.meta.lock().unwrap();
-            let tx = conn.transaction()?;
+            let tx = begin_write_tx(&mut conn)?;
             let deleted = replay_pending_chunk_releases(&tx)?;
             tx.commit()?;
             deleted
@@ -1083,7 +1139,7 @@ impl DedupStore {
     /// Acquires the exclusive `<store>/pack.lock` file and synchronizes `PackWriter`'s
     /// `next_pack_id` and active unsealed pack directly from `meta.sqlite`.
     /// Prevents independent `DedupStore` handles / processes from colliding on pack IDs.
-    fn acquire_pack_write_lock(&self) -> Result<PackWriteGuard<'_>> {
+    pub(crate) fn acquire_pack_write_lock(&self) -> Result<PackWriteGuard<'_>> {
         let lock_path = self.root.join("pack.lock");
         let deadline = Instant::now() + Duration::from_secs(5);
         let lock_file = loop {
@@ -1145,7 +1201,7 @@ impl DedupStore {
     /// Creates a brand-new empty workspace.
     pub fn create_workspace(&self, name: &str) -> Result<u64> {
         let mut conn = self.meta.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = begin_write_tx(&mut conn)?;
         let ws_id = create_empty_workspace(&tx, name)?;
         tx.commit()?;
         Ok(ws_id)
@@ -1161,7 +1217,7 @@ impl DedupStore {
         }
         let mut conn = self.meta.lock().unwrap();
         let src_ws_id = find_workspace_id(&conn, src_name)?;
-        let tx = conn.transaction()?;
+        let tx = begin_write_tx(&mut conn)?;
         let exists: Option<i64> = tx
             .query_row(
                 "SELECT ws_id FROM workspaces WHERE name = ?1",
@@ -1233,14 +1289,9 @@ impl DedupStore {
             }
         }
         for inode_id in overlay_inodes {
-            let src_file = self.overlay.file_path(src_ws_id, inode_id);
-            if src_file.exists() {
-                let dst_file = self.overlay.file_path(dst_ws_id, inode_id);
-                if let Some(p) = dst_file.parent() {
-                    fs::create_dir_all(p)?;
-                }
-                fs::copy(&src_file, &dst_file)?;
-            }
+            let _ = self
+                .overlay
+                .copy_file(src_ws_id, inode_id, dst_ws_id, inode_id)?;
         }
 
         tx.commit()?;
@@ -1251,7 +1302,7 @@ impl DedupStore {
     pub fn remove_workspace(&self, name: &str) -> Result<()> {
         let mut conn = self.meta.lock().unwrap();
         let ws_id = find_workspace_id(&conn, name)?;
-        let tx = conn.transaction()?;
+        let tx = begin_write_tx(&mut conn)?;
 
         let mut manifests = Vec::new();
         {
@@ -1286,8 +1337,57 @@ impl DedupStore {
         tx.commit()?;
         drop(conn);
         self.invalidate_chunk_locs(&deleted_chunks);
+        self.invalidate_workspace_inodes(ws_id);
         self.overlay.remove_workspace(ws_id)?;
         Ok(())
+    }
+
+    /// Resolves the implicit default workspace when the user omits a workspace name:
+    /// 1. Returns `"main"` if it exists.
+    /// 2. Otherwise, if the store contains exactly one workspace (e.g. legacy single-workspace
+    ///    stores), returns that workspace's name.
+    /// 3. Otherwise returns `NotFound` (empty store) or `InvalidInput` (ambiguous multiple workspaces).
+    pub fn resolve_default_workspace(&self) -> Result<String> {
+        let names: Vec<String> = {
+            let conn = self.meta.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT name FROM workspaces ORDER BY ws_id ASC")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        if names.iter().any(|n| n == crate::meta::DEFAULT_WORKSPACE) {
+            return Ok(crate::meta::DEFAULT_WORKSPACE.to_owned());
+        }
+        if names.len() == 1 {
+            return Ok(names.into_iter().next().unwrap());
+        }
+        if names.is_empty() {
+            return Err(Error::NotFound(format!(
+                "no workspaces exist in store; run `dedupfs create {}` or `dedupfs import <dir>`",
+                crate::meta::DEFAULT_WORKSPACE
+            )));
+        }
+        Err(Error::InvalidInput(format!(
+            "multiple workspaces exist ({}) and no `{}` workspace; specify a workspace explicitly",
+            names.join(", "),
+            crate::meta::DEFAULT_WORKSPACE
+        )))
+    }
+
+    /// Like [`Self::resolve_default_workspace`], but if the store has zero workspaces yet,
+    /// automatically creates the default `"main"` workspace and returns its name.
+    pub fn ensure_default_workspace(&self) -> Result<String> {
+        match self.resolve_default_workspace() {
+            Ok(name) => Ok(name),
+            Err(Error::NotFound(_)) => {
+                self.create_workspace(crate::meta::DEFAULT_WORKSPACE)?;
+                Ok(crate::meta::DEFAULT_WORKSPACE.to_owned())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Lists all workspaces with file/directory counts and logical/overlay byte totals.
@@ -1450,6 +1550,37 @@ impl DedupStore {
         update: bool,
         progress_cb: Option<Box<dyn Fn(ImportProgress) + Send + Sync>>,
     ) -> Result<ImportSummary> {
+        self.import_dir_to_path(
+            source,
+            ws_name,
+            None,
+            threads,
+            extra_excludes,
+            update,
+            progress_cb,
+        )
+    }
+
+    /// Imports `source` directly into an optional workspace-relative `target_path` (e.g.
+    /// `"evol_release_261204/Library"`).
+    ///
+    /// - When `target_path` is `None` (or empty), imports into the workspace root `/` (requiring a
+    ///   new or empty workspace unless `update` is `true`).
+    /// - When `target_path` is `Some(subpath)`, reuses an existing workspace (or creates it if
+    ///   absent), auto-creates missing parent directories along `subpath`, and **requires the
+    ///   final target path not to exist** unless `update` is `true`. Uses the full 3-stage
+    ///   streaming `import` pipeline at native speed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_dir_to_path(
+        self: &Arc<Self>,
+        source: impl AsRef<Path>,
+        ws_name: &str,
+        target_path: Option<&str>,
+        threads: usize,
+        extra_excludes: &[String],
+        update: bool,
+        progress_cb: Option<Box<dyn Fn(ImportProgress) + Send + Sync>>,
+    ) -> Result<ImportSummary> {
         let mut excludes = self.config.import_exclude.clone();
         for pat in extra_excludes {
             if !excludes.iter().any(|e| e.eq_ignore_ascii_case(pat)) {
@@ -1458,6 +1589,42 @@ impl DedupStore {
         }
         let start = Instant::now();
         let canon_src = self.validate_import_source(source.as_ref())?;
+        let target_segments = match target_path {
+            Some(raw) => parse_import_target_segments(raw)?,
+            None => Vec::new(),
+        };
+
+        // Subpath import (`target_segments` non-empty): can target an existing non-empty workspace
+        // (or create a new one if absent); never removes the workspace on error.
+        if !target_segments.is_empty() {
+            let existing: Option<(u64, u64)> = {
+                let conn = self.meta.lock().unwrap();
+                conn.query_row(
+                    "SELECT ws_id, next_inode FROM workspaces WHERE name = ?1",
+                    params![ws_name],
+                    |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+                )
+                .optional()?
+            };
+            let (ws_id, initial_next_inode) = match existing {
+                Some((id, next_id)) => (id, next_id.max(ROOT_INODE + 1)),
+                None => (self.create_workspace(ws_name)?, ROOT_INODE + 1),
+            };
+            let mut summary = self.import_dir_inner(
+                ws_id,
+                initial_next_inode,
+                &target_segments,
+                update,
+                &canon_src,
+                &excludes,
+                threads.max(1),
+                progress_cb,
+            )?;
+            summary.workspace = ws_name.to_owned();
+            summary.ws_id = ws_id;
+            summary.elapsed_secs = start.elapsed().as_secs_f64();
+            return Ok(summary);
+        }
 
         if update {
             let existing = {
@@ -1473,6 +1640,7 @@ impl DedupStore {
                 let mut summary = self.import_dir_inner(
                     ws_id,
                     initial_next_inode.max(ROOT_INODE + 1),
+                    &[],
                     true,
                     &canon_src,
                     &excludes,
@@ -1486,10 +1654,45 @@ impl DedupStore {
             }
         }
 
-        let ws_id = self.create_workspace(ws_name)?;
+        // If `ws_name` already exists (for example the default empty `main` workspace created by
+        // `dedupfs init`) and has zero dentries, reuse it for a fresh import instead of failing
+        // with `AlreadyExists`. A non-empty workspace still requires `--update` or `--name`.
+        let existing_for_fresh: Option<(u64, u64, bool)> = {
+            let conn = self.meta.lock().unwrap();
+            let ws_row: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT ws_id, next_inode FROM workspaces WHERE name = ?1",
+                    params![ws_name],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((id, next_id)) = ws_row {
+                let has_any: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM dentries WHERE ws_id = ?1 LIMIT 1",
+                        params![id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Some((id as u64, (next_id as u64).max(ROOT_INODE + 1), has_any.is_some()))
+            } else {
+                None
+            }
+        };
+
+        let (ws_id, initial_next_inode, reused_empty) = match existing_for_fresh {
+            Some((_, _, true)) => {
+                return Err(Error::AlreadyExists(format!(
+                    "workspace {ws_name:?} already exists and is not empty; pass a target subpath, --update, or --name <ws>"
+                )));
+            }
+            Some((id, next_id, false)) => (id, next_id, true),
+            None => (self.create_workspace(ws_name)?, ROOT_INODE + 1, false),
+        };
         let result = self.import_dir_inner(
             ws_id,
-            ROOT_INODE + 1,
+            initial_next_inode,
+            &[],
             false,
             &canon_src,
             &excludes,
@@ -1505,13 +1708,29 @@ impl DedupStore {
             }
             Err(err) => {
                 let _ = self.remove_workspace(ws_name);
+                if reused_empty {
+                    let _ = self.create_workspace(ws_name);
+                }
                 Err(err)
             }
         }
     }
 
     fn validate_import_source(&self, source: &Path) -> Result<PathBuf> {
-        let canon_src = fs::canonicalize(source)
+        #[cfg(windows)]
+        let normalized_buf: Option<PathBuf> = {
+            let s = source.to_string_lossy();
+            if s.starts_with("//") {
+                Some(PathBuf::from(s.replace('/', "\\")))
+            } else {
+                None
+            }
+        };
+        #[cfg(not(windows))]
+        let normalized_buf: Option<PathBuf> = None;
+        let effective = normalized_buf.as_deref().unwrap_or(source);
+
+        let canon_src = fs::canonicalize(effective)
             .map_err(|e| Error::InvalidInput(format!("cannot access source {}: {e}", source.display())))?;
         if !canon_src.is_dir() {
             return Err(Error::InvalidInput(format!(
@@ -1594,6 +1813,7 @@ impl DedupStore {
         self: &Arc<Self>,
         ws_id: u64,
         initial_next_inode: u64,
+        target_segments: &[Vec<u8>],
         is_update: bool,
         canon_src: &Path,
         excludes: &[String],
@@ -1613,6 +1833,101 @@ impl DedupStore {
         // interrupted import BEFORE loading `KnownChunks` (R1).
         self.replay_pending_releases_locked()?;
         self.scrub_unsealed_packs_if_interrupted_locked()?;
+
+        // Resolve/create optional target subpath inside `ws_id` AFTER acquiring `pack.lock` and
+        // confirming no active mount. When `target_segments` is non-empty, parent directories are
+        // auto-created and the final target component MUST NOT exist unless `is_update` is true.
+        let mut initial_next_inode = initial_next_inode;
+        let mut effective_is_update = is_update;
+        let start_dir_inode: u64 = if target_segments.is_empty() {
+            ROOT_INODE
+        } else {
+            let mut conn = self.meta.lock().unwrap();
+            let tx = begin_write_tx(&mut conn)?;
+            let ts = now_ns();
+            let mut cur = ROOT_INODE;
+            let parent_len = target_segments.len() - 1;
+            for seg in &target_segments[..parent_len] {
+                let folded = fold_bytes(seg);
+                let existing: Option<(i64, i64)> = tx
+                    .query_row(
+                        "SELECT child_id, kind FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 AND folded_name = ?3",
+                        params![ws_id as i64, cur as i64, folded.as_slice()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                match existing {
+                    Some((cid, kind)) if kind as u8 == KIND_DIR => cur = cid as u64,
+                    Some(_) => {
+                        return Err(Error::InvalidInput(format!(
+                            "target parent component {:?} is a file, not a directory",
+                            String::from_utf8_lossy(seg)
+                        )));
+                    }
+                    None => {
+                        let new_id = initial_next_inode;
+                        initial_next_inode += 1;
+                        tx.execute(
+                            "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
+                             VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?4, ?4, ?5, X'', 0, 0)",
+                            params![ws_id as i64, new_id as i64, i64::from(KIND_DIR), ts, i64::from(STORAGE_CHUNKS)],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO dentries (ws_id, parent_id, folded_name, display_name, child_id, kind)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![ws_id as i64, cur as i64, folded.as_slice(), seg.as_slice(), new_id as i64, i64::from(KIND_DIR)],
+                        )?;
+                        cur = new_id;
+                    }
+                }
+            }
+            let last_disp = target_segments.last().unwrap();
+            let last_folded = fold_bytes(last_disp);
+            let existing_leaf: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT child_id, kind FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 AND folded_name = ?3",
+                    params![ws_id as i64, cur as i64, last_folded.as_slice()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let leaf_id = match existing_leaf {
+                Some((cid, kind)) if kind as u8 == KIND_DIR && is_update => cid as u64,
+                Some(_) => {
+                    let pretty: Vec<String> = target_segments
+                        .iter()
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .collect();
+                    return Err(Error::AlreadyExists(format!(
+                        "target path {:?} already exists in workspace; choose a non-existent path or pass --update",
+                        pretty.join("/")
+                    )));
+                }
+                None => {
+                    let new_id = initial_next_inode;
+                    initial_next_inode += 1;
+                    tx.execute(
+                        "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
+                         VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?4, ?4, ?5, X'', 0, 0)",
+                        params![ws_id as i64, new_id as i64, i64::from(KIND_DIR), ts, i64::from(STORAGE_CHUNKS)],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO dentries (ws_id, parent_id, folded_name, display_name, child_id, kind)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![ws_id as i64, cur as i64, last_folded.as_slice(), last_disp.as_slice(), new_id as i64, i64::from(KIND_DIR)],
+                    )?;
+                    // Target directory is brand new and empty -> use the fastest fresh-import path!
+                    effective_is_update = false;
+                    new_id
+                }
+            };
+            tx.execute(
+                "UPDATE workspaces SET next_inode = MAX(next_inode, ?1) WHERE ws_id = ?2",
+                params![initial_next_inode as i64, ws_id as i64],
+            )?;
+            tx.commit()?;
+            leaf_id
+        };
+        let is_update = effective_is_update;
 
         // Q3 / R3 / Problem 5: Look up `import_state` in O(1) by `ws_id` PK (no full `inodes` scan!)
         // to determine both whether a prior import into THIS `ws_id` was interrupted (`in_progress != 0`)
@@ -1640,7 +1955,7 @@ impl DedupStore {
             let persisted_floor = prev_floor.unwrap_or(cur_ep);
             let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
             let mark_res: Result<()> = (|| {
-                let tx = conn.transaction()?;
+                let tx = begin_write_tx(&mut conn)?;
                 tx.execute(
                     "INSERT OR REPLACE INTO import_state (ws_id, in_progress, epoch, scrubbed) VALUES (?1, 1, ?2, 0)",
                     params![ws_id as i64, persisted_floor],
@@ -2113,7 +2428,7 @@ impl DedupStore {
                 let mut overlays_to_remove: Vec<u64> = Vec::new();
                 {
                     let mut conn = store_c.meta.lock().unwrap();
-                    let tx = conn.transaction()?;
+                    let tx = begin_write_tx(&mut conn)?;
                     upsert_pack_updates(&tx, &cb.pack_updates)?;
 
                     // Collect old chunk refs from modified files being replaced in place.
@@ -2248,7 +2563,7 @@ impl DedupStore {
                     *dead_by_pack.entry(loc.pack_id).or_insert(0) += rec;
                 }
                 let mut conn = store_c.meta.lock().unwrap();
-                let tx = conn.transaction()?;
+                let tx = begin_write_tx(&mut conn)?;
                 {
                     let mut add_dead = tx.prepare_cached(
                         "UPDATE packs SET dead_bytes = dead_bytes + ?1 WHERE pack_id = ?2",
@@ -2269,7 +2584,7 @@ impl DedupStore {
         type PendingDir = (u64, u64, Vec<u8>, Vec<u8>, i64, i64);
         // Walk source directory tree, batch-inserting directories and feeding file jobs to workers.
         let mut dir_stack: Vec<(PathBuf, u64, String)> =
-            vec![(canon_src.to_path_buf(), ROOT_INODE, String::new())];
+            vec![(canon_src.to_path_buf(), start_dir_inode, String::new())];
         let mut pending_dirs: Vec<PendingDir> = Vec::with_capacity(1024);
 
         let flush_dirs = |pending: &mut Vec<PendingDir>| -> Result<()> {
@@ -2277,7 +2592,7 @@ impl DedupStore {
                 return Ok(());
             }
             let mut conn = self.meta.lock().unwrap();
-            let tx = conn.transaction()?;
+            let tx = begin_write_tx(&mut conn)?;
             {
                 let mut ins_inode = tx.prepare_cached(
                     "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
@@ -2476,7 +2791,7 @@ impl DedupStore {
                             let mut ov = Vec::new();
                             {
                                 let mut conn = self.meta.lock().unwrap();
-                                let tx = conn.transaction()?;
+                                let tx = begin_write_tx(&mut conn)?;
                                 let n = Self::delete_subtree(
                                     &tx,
                                     ws_id,
@@ -2552,7 +2867,7 @@ impl DedupStore {
                                 let mut ov = Vec::new();
                                 {
                                     let mut conn = self.meta.lock().unwrap();
-                                    let tx = conn.transaction()?;
+                                    let tx = begin_write_tx(&mut conn)?;
                                     let n = Self::delete_subtree(
                                         &tx,
                                         ws_id,
@@ -2603,7 +2918,7 @@ impl DedupStore {
                     let mut ov = Vec::new();
                     {
                         let mut conn = self.meta.lock().unwrap();
-                        let tx = conn.transaction()?;
+                        let tx = begin_write_tx(&mut conn)?;
                         for (folded, child) in existing_children {
                             let n = Self::delete_subtree(
                                 &tx,
@@ -2710,7 +3025,7 @@ impl DedupStore {
             let mut conn = self.meta.lock().unwrap();
             let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
             let commit_res: Result<()> = (|| {
-                let tx = conn.transaction()?;
+                let tx = begin_write_tx(&mut conn)?;
                 tx.execute(
                     "UPDATE workspaces SET next_inode = MAX(next_inode, ?1) WHERE ws_id = ?2",
                     params![final_next as i64, ws_id as i64],
@@ -2725,6 +3040,7 @@ impl DedupStore {
             let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
             commit_res?;
         }
+        self.invalidate_workspace_inodes(ws_id);
 
         Ok(ImportSummary {
             workspace: String::new(),
@@ -2760,7 +3076,7 @@ impl DedupStore {
         F: Fn(u64, u64) -> bool,
     {
         let cutoff_ns = now_ns().saturating_sub((idle_secs as i64).saturating_mul(1_000_000_000));
-        let candidates: Vec<(u64, u64, u64, i64)> = {
+        let (ws_filter, candidates): (Option<u64>, Vec<(u64, u64, u64, i64)>) = {
             let conn = self.meta.lock().unwrap();
             let ws_filter = match ws_name {
                 Some(name) => Some(find_workspace_id(&conn, name)?),
@@ -2815,7 +3131,7 @@ impl DedupStore {
                     out.push(row?);
                 }
             }
-            out
+            (ws_filter, out)
         };
 
         let mut summary = DedupSummary {
@@ -2823,6 +3139,14 @@ impl DedupStore {
             ..Default::default()
         };
         if candidates.is_empty() {
+            match ws_filter {
+                Some(ws_id) => {
+                    let _ = self.overlay.compact_if_needed(ws_id);
+                }
+                None => {
+                    let _ = self.overlay.compact_all_if_needed();
+                }
+            }
             return Ok(summary);
         }
 
@@ -2836,30 +3160,70 @@ impl DedupStore {
         let ro_conn = self.open_readonly_conn()?;
 
         // Reconstruct relative path for each candidate when `no_dedup` directory rules are configured.
-        // Uses `idx_dentries_child` index + `prepare_cached` (O(depth * log N) instead of full scan!).
-        let resolve_rel_path = |ws_id: u64, mut node_id: u64| -> Option<String> {
+        // Force `INDEXED BY idx_dentries_child` because `dentries` is `WITHOUT ROWID` and without
+        // `ANALYZE` SQLite's planner otherwise falls back to a full `PRIMARY KEY (ws_id=?)` scan
+        // (turning 300k candidates into O(N^2) multi-hour CPU stalls!). Also memoize ancestor
+        // directory paths in `dir_path_cache` so each candidate only needs 1 indexed lookup.
+        let mut dir_path_cache: HashMap<(u64, u64), String> = HashMap::new();
+        let mut resolve_rel_path = |ws_id: u64, inode_id: u64| -> Option<String> {
             let mut stmt = ro_conn
                 .prepare_cached(
-                    "SELECT parent_id, display_name FROM dentries WHERE ws_id = ?1 AND child_id = ?2 LIMIT 1",
+                    "SELECT parent_id, display_name FROM dentries INDEXED BY idx_dentries_child
+                     WHERE ws_id = ?1 AND child_id = ?2 LIMIT 1",
                 )
                 .ok()?;
-            let mut parts: Vec<String> = Vec::new();
+            let (parent_id, file_name_bytes): (i64, Vec<u8>) = stmt
+                .query_row(params![ws_id as i64, inode_id as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()
+                .ok()
+                .flatten()?;
+            let file_name = String::from_utf8_lossy(&file_name_bytes);
+            let parent_id = parent_id as u64;
+            if parent_id == ROOT_INODE {
+                return Some(file_name.into_owned());
+            }
+            if let Some(dir_rel) = dir_path_cache.get(&(ws_id, parent_id)) {
+                return Some(format!("{dir_rel}/{file_name}"));
+            }
+            let mut chain: Vec<(u64, String)> = Vec::new();
+            let mut cur = parent_id;
+            let mut base: Option<String> = None;
             let mut depth = 0usize;
-            while node_id != ROOT_INODE && depth < 512 {
-                let row: Option<(i64, Vec<u8>)> = stmt
-                    .query_row(params![ws_id as i64, node_id as i64], |r| {
+            while cur != ROOT_INODE && depth < 512 {
+                if let Some(hit) = dir_path_cache.get(&(ws_id, cur)) {
+                    base = Some(hit.clone());
+                    break;
+                }
+                let (p_id, name_bytes): (i64, Vec<u8>) = stmt
+                    .query_row(params![ws_id as i64, cur as i64], |r| {
                         Ok((r.get(0)?, r.get(1)?))
                     })
                     .optional()
                     .ok()
-                    .flatten();
-                let (parent_id, name_bytes) = row?;
-                parts.push(String::from_utf8_lossy(&name_bytes).into_owned());
-                node_id = parent_id as u64;
+                    .flatten()?;
+                chain.push((cur, String::from_utf8_lossy(&name_bytes).into_owned()));
+                cur = p_id as u64;
                 depth += 1;
             }
-            parts.reverse();
-            Some(parts.join("/"))
+            let mut acc = base.unwrap_or_default();
+            for (dir_id, seg) in chain.into_iter().rev() {
+                if acc.is_empty() {
+                    acc = seg;
+                } else {
+                    acc.push('/');
+                    acc.push_str(&seg);
+                }
+                if dir_path_cache.len() < 65_536 {
+                    dir_path_cache.insert((ws_id, dir_id), acc.clone());
+                }
+            }
+            if acc.is_empty() {
+                Some(file_name.into_owned())
+            } else {
+                Some(format!("{acc}/{file_name}"))
+            }
         };
 
         // Persists any speculative pack spills from a skipped/aborted dedup candidate into
@@ -2881,7 +3245,7 @@ impl DedupStore {
                 *dead_by_pack.entry(loc.pack_id).or_insert(0) += rec;
             }
             let mut conn = self.meta.lock().unwrap();
-            let tx = conn.transaction()?;
+            let tx = begin_write_tx(&mut conn)?;
             upsert_pack_updates(&tx, pack_updates)?;
             {
                 let mut add_dead = tx.prepare_cached(
@@ -2909,7 +3273,6 @@ impl DedupStore {
             expected_size: u64,
             expected_written_ns: i64,
             actual_len: u64,
-            loose_path: PathBuf,
             entries: Vec<ManifestEntry>,
             entry_first_span: HashMap<Hash32, (u64, u32)>,
             new_blobs: Vec<(Hash32, Codec, u32, Vec<u8>)>,
@@ -3057,7 +3420,7 @@ impl DedupStore {
                     let mut conn = self.meta.lock().unwrap();
                     let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
                     let tx_res: Result<()> = (|| {
-                        let tx = conn.transaction()?;
+                        let tx = begin_write_tx(&mut conn)?;
 
                         // Authoritative re-check of each non-busy survivor inside the write tx.
                         let mut valid_idx: Vec<usize> = Vec::with_capacity(non_busy_idx.len());
@@ -3166,12 +3529,15 @@ impl DedupStore {
                             continue;
                         }
                         let mut raw = vec![0u8; rlen as usize];
-                        let read_ok = File::open(&survivors[idx].loose_path)
-                            .ok()
-                            .and_then(|ov_file| {
-                                crate::pack::read_exact_at(&ov_file, off, &mut raw).ok()
-                            })
-                            .is_some()
+                        let read_ok = self
+                            .overlay
+                            .read_exact_at(
+                                survivors[idx].ws_id,
+                                survivors[idx].inode_id,
+                                off,
+                                &mut raw,
+                            )
+                            .unwrap_or(false)
                             && blake3_hash(&raw) == hash;
                         if !read_ok {
                             // Overlay file was concurrently modified or removed while unlocked;
@@ -3217,8 +3583,13 @@ impl DedupStore {
 
         let mut pending_batch: Vec<PreparedDedup> = Vec::with_capacity(DEDUP_BATCH_MAX_FILES);
         let mut pending_batch_bytes: u64 = 0;
+        let mut touched_workspaces: HashSet<u64> = HashSet::new();
 
         for (ws_id, inode_id, expected_size, expected_written_ns) in candidates {
+            if is_busy(ws_id, inode_id) {
+                summary.skipped_busy += 1;
+                continue;
+            }
             if !self.no_dedup_filter.is_empty() {
                 if let Some(rel) = resolve_rel_path(ws_id, inode_id) {
                     if self.no_dedup_filter.matches(&rel) {
@@ -3227,11 +3598,6 @@ impl DedupStore {
                     }
                 }
             }
-            if is_busy(ws_id, inode_id) {
-                summary.skipped_busy += 1;
-                continue;
-            }
-            let loose_path = self.overlay.file_path(ws_id, inode_id);
             let mut entries = Vec::new();
             let mut entry_first_span: HashMap<Hash32, (u64, u32)> = HashMap::new();
             let mut new_blobs: Vec<(Hash32, Codec, u32, Vec<u8>)> = Vec::new();
@@ -3242,13 +3608,9 @@ impl DedupStore {
             let mut added_stored = 0u64;
             let actual_len: u64;
 
-            if expected_size == 0 || !loose_path.exists() {
+            if expected_size == 0 {
                 actual_len = 0;
             } else {
-                let Ok(mut file) = File::open(&loose_path) else {
-                    summary.skipped_changed += 1;
-                    continue;
-                };
                 // Chunk & hash outside both inode and meta write locks so foreground ops never stall.
                 // Check authoritative SQLite `get_chunk_loc` (NEVER `chunk_loc_cache`) and spill
                 // buffered compressed chunks to `PackWriter` at `DEDUP_MAX_BUFFER_BYTES` (4 MiB)
@@ -3256,7 +3618,7 @@ impl DedupStore {
                 let mut chunk_hashes_seen: HashSet<Hash32, Hash32BuildHasher> =
                     HashSet::with_hasher(Hash32BuildHasher::default());
                 let mut file_cursor = 0u64;
-                let read_res = chunk_reader(&mut file, |chunk| {
+                let read_res = self.overlay.chunk_file(ws_id, inode_id, |chunk| {
                     let hash = blake3_hash(chunk);
                     let raw_len = chunk.len() as u32;
                     entries.push(ManifestEntry { hash, raw_len });
@@ -3286,7 +3648,8 @@ impl DedupStore {
                     Ok(())
                 });
                 match read_res {
-                    Ok(len) => actual_len = len,
+                    Ok(Some(len)) => actual_len = len,
+                    Ok(None) => actual_len = 0,
                     Err(_) => {
                         let locs: Vec<ChunkLoc> = written_locs.into_values().collect();
                         record_aborted_spills(&locs, &mut pack_updates)?;
@@ -3296,6 +3659,7 @@ impl DedupStore {
                 }
             }
 
+            touched_workspaces.insert(ws_id);
             pending_batch_bytes = pending_batch_bytes.saturating_add(actual_len);
             pending_batch.push(PreparedDedup {
                 ws_id,
@@ -3303,7 +3667,6 @@ impl DedupStore {
                 expected_size,
                 expected_written_ns,
                 actual_len,
-                loose_path,
                 entries,
                 entry_first_span,
                 new_blobs,
@@ -3322,6 +3685,9 @@ impl DedupStore {
         }
 
         flush_dedup_batch(&mut pending_batch, &mut summary)?;
+        for ws_id in touched_workspaces {
+            let _ = self.overlay.compact_if_needed(ws_id);
+        }
 
         Ok(summary)
     }
@@ -3349,7 +3715,7 @@ impl DedupStore {
             let updates = pw.take_pack_updates();
             if !updates.is_empty() {
                 let mut conn = self.meta.lock().unwrap();
-                let tx = conn.transaction()?;
+                let tx = begin_write_tx(&mut conn)?;
                 upsert_pack_updates(&tx, &updates)?;
                 tx.commit()?;
             }
@@ -3479,7 +3845,7 @@ impl DedupStore {
                 let mut conn = self.meta.lock().unwrap();
                 let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
                 let commit_res: Result<()> = (|| {
-                    let tx = conn.transaction()?;
+                    let tx = begin_write_tx(&mut conn)?;
                     upsert_pack_updates(&tx, &pack_updates)?;
                     {
                         let mut upd = tx.prepare_cached(
@@ -3886,6 +4252,33 @@ impl DedupStore {
 
         Ok(summary)
     }
+}
+
+/// Parses an optional workspace-relative target subpath for `import_dir_to_path`.
+/// Rejects host drive paths (`C:\...`), UNC paths (`\\...` / `//...`), and `..` segments.
+fn parse_import_target_segments(raw: &str) -> Result<Vec<Vec<u8>>> {
+    let bytes = raw.as_bytes();
+    if raw.starts_with("\\\\")
+        || raw.starts_with("//")
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
+        return Err(Error::InvalidInput(format!(
+            "import target path {raw:?} must be workspace-relative (e.g. `evol_release_261204/Library`), not an OS/UNC path"
+        )));
+    }
+    let mut segs = Vec::new();
+    for seg in raw.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(Error::InvalidInput(format!(
+                "`..` is not allowed in import target path {raw:?}"
+            )));
+        }
+        segs.push(seg.as_bytes().to_vec());
+    }
+    Ok(segs)
 }
 
 #[cfg(test)]

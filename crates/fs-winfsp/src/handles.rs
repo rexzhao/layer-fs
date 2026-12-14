@@ -76,7 +76,7 @@ pub enum CloseEffect {
 }
 
 /// The table of open handles.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HandleTable {
     handles: std::collections::HashMap<HandleId, Handle>,
     /// O(1) reverse index `file_id -> HandleId` (one shared handle per open file).
@@ -87,9 +87,16 @@ pub struct HandleTable {
     /// Cleaned up on the last close (or after `remove_at`) so long-lived mounts never leak entries.
     bindings: std::collections::HashMap<u64, (u64, Vec<u8>)>,
     next: u64,
+    stride: u64,
     /// `FileId`s that have been marked delete-pending. Kept per **id**, not per name: the entry may be renamed
     /// between `set_delete(true)` and the last close, and the deletion must follow the object.
     pending: std::collections::HashSet<u64>,
+}
+
+impl Default for HandleTable {
+    fn default() -> Self {
+        Self::with_stride(0, 1)
+    }
 }
 
 /// The whole of criterion 3's third case, as one expression.
@@ -122,6 +129,11 @@ impl HandleTable {
         self.bindings.get(&file_id).cloned()
     }
 
+    /// Removes and returns the recorded binding of `file_id`, if any.
+    pub fn take_binding(&mut self, file_id: u64) -> Option<(u64, Vec<u8>)> {
+        self.bindings.remove(&file_id)
+    }
+
     /// Updates the binding of `file_id` after a rename moved it to `(parent, name)`.
     pub fn rebind(&mut self, file_id: u64, parent: u64, name: Vec<u8>) {
         if let Some(binding) = self.bindings.get_mut(&file_id) {
@@ -133,6 +145,20 @@ impl HandleTable {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty table whose issued [`HandleId`]s follow `offset + k * stride`, allowing sharded
+    /// callers (such as [`crate::Adapter`]) to route every `HandleId` directly to its shard in O(1).
+    #[must_use]
+    pub(crate) fn with_stride(offset: u64, stride: u64) -> Self {
+        Self {
+            handles: std::collections::HashMap::new(),
+            by_file: std::collections::HashMap::new(),
+            bindings: std::collections::HashMap::new(),
+            next: offset,
+            stride: stride.max(1),
+            pending: std::collections::HashSet::new(),
+        }
     }
 
     /// Opens a handle on `file_id` if sharing allows it.
@@ -173,7 +199,7 @@ impl HandleTable {
             }
         }
         let id = HandleId(self.next);
-        self.next += 1;
+        self.next += self.stride;
         self.handles.insert(
             id,
             Handle {
@@ -217,9 +243,22 @@ impl HandleTable {
 
     /// Marks one user-mode handle as closed (`IRP_MJ_CLEANUP`) while keeping kernel file-object
     /// refs alive until `IRP_MJ_CLOSE` (e.g. while Windows Cache Manager retains a section).
-    pub fn cleanup(&mut self, handle_id: HandleId) {
-        if let Some(handle) = self.handles.get_mut(&handle_id) {
-            handle.active_refs = handle.active_refs.saturating_sub(1);
+    ///
+    /// Per WinFsp's contract (`winfsp.h:365-374`), once the **last user handle** (`active_refs == 0`)
+    /// of a delete-pending entry completes `Cleanup`, returns [`CloseEffect::Remove`] and clears
+    /// the pending mark so the adapter unlinks the entry synchronously before `DeleteFileW` /
+    /// `RemoveDirectoryW` returns to the caller — preventing `STATUS_DIRECTORY_NOT_EMPTY` races
+    /// when a recursive delete immediately removes the parent directory before `IRP_MJ_CLOSE` fires.
+    pub fn cleanup(&mut self, handle_id: HandleId) -> CloseEffect {
+        let Some(handle) = self.handles.get_mut(&handle_id) else {
+            return CloseEffect::Nothing;
+        };
+        handle.active_refs = handle.active_refs.saturating_sub(1);
+        let file_id = handle.file_id;
+        if handle.active_refs == 0 && self.pending.remove(&file_id) {
+            CloseEffect::Remove(file_id)
+        } else {
+            CloseEffect::Nothing
         }
     }
 

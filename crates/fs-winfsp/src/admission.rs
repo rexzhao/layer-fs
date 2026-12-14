@@ -17,8 +17,33 @@
 //!
 //! Both are deliberate, and neither is a fallback: they are the difference between an operation that ends and one that hangs.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+const MODE_SHIFT: u32 = 62;
+const COUNT_MASK: u64 = (1u64 << MODE_SHIFT) - 1;
+const MODE_OPEN: u64 = 0;
+const MODE_PAUSED: u64 = 1;
+const MODE_CLOSING: u64 = 2;
+
+#[inline]
+fn admission_to_mode(admission: Admission) -> u64 {
+    match admission {
+        Admission::Open => MODE_OPEN,
+        Admission::Paused => MODE_PAUSED,
+        Admission::Closing => MODE_CLOSING,
+    }
+}
+
+#[inline]
+fn mode_to_admission(mode: u64) -> Admission {
+    match mode {
+        MODE_PAUSED => Admission::Paused,
+        MODE_CLOSING => Admission::Closing,
+        _ => Admission::Open,
+    }
+}
 
 /// Whether new opens are allowed in right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,16 +81,15 @@ pub enum Refused {
     Closing,
 }
 
-#[derive(Debug)]
-struct State {
-    admission: Admission,
-    in_flight: usize,
-}
-
 /// The admission gate. One per mounted adapter.
+///
+/// Packs `(mode: 2 bits, in_flight: 62 bits)` into a single `AtomicU64` so the hot `admit()` /
+/// `Ticket::drop()` path is completely lock-free (zero `Mutex` lock and zero `Condvar::notify_all`
+/// while the gate is `Open`). `wait_lock` + `changed` are touched only during `quiesce()`.
 #[derive(Debug)]
 pub struct Gatekeeper {
-    state: Mutex<State>,
+    packed: AtomicU64,
+    wait_lock: Mutex<()>,
     changed: Condvar,
 }
 
@@ -79,14 +103,17 @@ pub struct Ticket<'a> {
 
 impl Drop for Ticket<'_> {
     fn drop(&mut self) {
-        let mut state = self
-            .gate
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.in_flight = state.in_flight.saturating_sub(1);
-        drop(state);
-        self.gate.changed.notify_all();
+        let prev = self.gate.packed.fetch_sub(1, Ordering::AcqRel);
+        // Only wake waiters when a quiesce is actively waiting (mode != Open) and this ticket
+        // brought `in_flight` to zero. Taking `wait_lock` prevents lost wakeups with `wait_timeout`.
+        if (prev >> MODE_SHIFT) != MODE_OPEN && (prev & COUNT_MASK) == 1 {
+            let _guard = self
+                .gate
+                .wait_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.gate.changed.notify_all();
+        }
     }
 }
 
@@ -98,17 +125,25 @@ pub struct Quiesced<'a> {
 
 impl Drop for Quiesced<'_> {
     fn drop(&mut self) {
-        let mut state = self
+        let _guard = self
             .gate
-            .state
+            .wait_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Back to `Open` only from the state this guard set: if something else moved it (a failed quiesce that already resumed, say), overwriting would let this
-        // guard resurrect a gate that a newer quiesce had closed.
-        if state.admission != Admission::Open {
-            state.admission = Admission::Open;
+        // Back to `Open` only from the state this guard set: preserve any `in_flight` bits.
+        let mut cur = self.gate.packed.load(Ordering::Acquire);
+        while (cur >> MODE_SHIFT) != MODE_OPEN {
+            match self.gate.packed.compare_exchange_weak(
+                cur,
+                cur & COUNT_MASK,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
-        drop(state);
+        drop(_guard);
         self.gate.changed.notify_all();
     }
 }
@@ -139,21 +174,30 @@ impl Gatekeeper {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(State {
-                admission: Admission::Open,
-                in_flight: 0,
-            }),
+            packed: AtomicU64::new(MODE_OPEN << MODE_SHIFT),
+            wait_lock: Mutex::new(()),
             changed: Condvar::new(),
+        }
+    }
+
+    fn set_mode(&self, mode: u64) {
+        let mut cur = self.packed.load(Ordering::Acquire);
+        loop {
+            let next = (mode << MODE_SHIFT) | (cur & COUNT_MASK);
+            match self
+                .packed
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
     /// What the gate says right now (for assertions and for the message a refusal carries).
     #[must_use]
     pub fn admission(&self) -> Admission {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .admission
+        mode_to_admission(self.packed.load(Ordering::Acquire) >> MODE_SHIFT)
     }
 
     /// Takes a ticket for one path-entering callback.
@@ -162,25 +206,39 @@ impl Gatekeeper {
     ///
     /// [`Refused::Closing`] when a `switch` is running: the volume is going away, so the open must fail rather than wait.
     pub fn admit(&self) -> Result<Ticket<'_>, Refused> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            match state.admission {
-                Admission::Open => {
-                    state.in_flight += 1;
-                    return Ok(Ticket { gate: self });
+            // Lock-free fast path: atomically verify `mode == Open` and increment `in_flight`.
+            let mut cur = self.packed.load(Ordering::Acquire);
+            while (cur >> MODE_SHIFT) == MODE_OPEN {
+                match self.packed.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Ok(Ticket { gate: self }),
+                    Err(actual) => cur = actual,
                 }
-                // **Waiting** is safe here because a restore never needs the dispatcher, and it is what makes a `restore` observable as "the open arrived during
-                // it and then landed in the new view" rather than as an error the caller has to retry.
-                Admission::Paused => {
-                    state = self
-                        .changed
-                        .wait(state)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+
+            // Slow path: gate is `Paused` or `Closing`.
+            let mut guard = self
+                .wait_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                match self.packed.load(Ordering::Acquire) >> MODE_SHIFT {
+                    MODE_OPEN => break,
+                    MODE_CLOSING => return Err(Refused::Closing),
+                    // **Waiting** is safe here because a restore never needs the dispatcher, and it is what makes a `restore` observable as "the open arrived during
+                    // it and then landed in the new view" rather than as an error the caller has to retry.
+                    _ => {
+                        guard = self
+                            .changed
+                            .wait(guard)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
                 }
-                Admission::Closing => return Err(Refused::Closing),
             }
         }
     }
@@ -196,49 +254,41 @@ impl Gatekeeper {
         wait: Duration,
     ) -> Quiesce<'_> {
         let deadline = Instant::now() + wait;
-        let mut state = self
-            .state
+        let mut guard = self
+            .wait_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.admission = kind.state();
-        drop(state);
+        self.set_mode(admission_to_mode(kind.state()));
 
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while state.in_flight > 0 {
+        loop {
+            let in_flight = (self.packed.load(Ordering::Acquire) & COUNT_MASK) as usize;
+            if in_flight == 0 {
+                break;
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                let in_flight = state.in_flight;
-                state.admission = Admission::Open;
-                drop(state);
+                self.set_mode(MODE_OPEN);
+                drop(guard);
                 self.changed.notify_all();
                 return Quiesce::TimedOut { in_flight };
             }
-            let (next, timeout) = self
+            let (next, _timeout) = self
                 .changed
-                .wait_timeout(state, remaining.min(Duration::from_millis(50)))
+                .wait_timeout(guard, remaining.min(Duration::from_millis(50)))
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state = next;
-            if timeout.timed_out() && state.in_flight > 0 {
-                // Re-check the deadline on the next turn; the bounded wait exists so a missing notification cannot make this spin forever.
-                continue;
-            }
+            guard = next;
         }
-        drop(state);
+        drop(guard);
 
         let (files, dirs) = counts();
         if files > 0 {
             // **Restored before returning**: a refusal must leave the mount exactly as it was, or the next open would hang on a gate nobody will reopen.
-            let mut state = self
-                .state
+            let guard = self
+                .wait_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.admission != Admission::Open {
-                state.admission = Admission::Open;
-            }
-            drop(state);
+            self.set_mode(MODE_OPEN);
+            drop(guard);
             self.changed.notify_all();
             return Quiesce::HandlesOpen { files, dirs };
         }

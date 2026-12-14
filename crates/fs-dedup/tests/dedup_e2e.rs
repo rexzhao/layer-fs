@@ -210,11 +210,8 @@ fn import_cross_workspace_dedup_cow_clone_background_dedup_and_gc() {
         .unwrap();
     assert_eq!(cold_sum.deduped_files, 1);
     assert!(
-        !store
-            .overlay()
-            .file_path(bf.ws_id(), f_prefab.file_id)
-            .exists(),
-        "loose overlay file must be deleted after dedup"
+        !store.overlay().exists(bf.ws_id(), f_prefab.file_id),
+        "overlay payload must be deleted after dedup"
     );
     assert_eq!(
         bf.read(f_prefab.file_id, 0, 15).unwrap(),
@@ -226,11 +223,8 @@ fn import_cross_workspace_dedup_cow_clone_background_dedup_and_gc() {
         .create_or_open(&OpsPath::new(b"/Library/ArtifactDB"), Disposition::Open)
         .unwrap();
     assert!(
-        store
-            .overlay()
-            .file_path(bf.ws_id(), f_db_feat.file_id)
-            .exists(),
-        "pinned ArtifactDB must remain a local loose overlay file"
+        store.overlay().exists(bf.ws_id(), f_db_feat.file_id),
+        "pinned ArtifactDB must remain in local overlay"
     );
 
     // Drop `v2` and `feature` so dead bytes accumulate, then run pack GC and verify `v1` stays intact.
@@ -611,7 +605,7 @@ fn cli_auto_discovers_store_from_cwd_and_env() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
 
-    // Inside store dir: omit `<store>` everywhere!
+    // Inside store dir: omit `<store>` everywhere! (`init` auto-creates default `main` workspace.)
     run_in(&store_dir, &["init"], None);
     let out = run_in(
         &store_dir,
@@ -620,23 +614,24 @@ fn cli_auto_discovers_store_from_cwd_and_env() {
     );
     assert!(out.contains("updated `ws1`"));
     let list_out = run_in(&store_dir, &["list"], None);
+    assert!(list_out.contains("main"));
     assert!(list_out.contains("ws1"));
     run_in(&store_dir, &["clone", "ws1", "ws2"], None);
     let stats_out = run_in(&store_dir, &["stats"], None);
-    assert!(stats_out.contains("workspaces     : 2"));
+    assert!(stats_out.contains("workspaces     : 3"));
     run_in(&store_dir, &["dedup"], None);
     run_in(&store_dir, &["gc"], None);
     run_in(&store_dir, &["rm", "ws2"], None);
 
     // Outside store dir: discovered via DEDUPFS_STORE and explicit `--store`!
     let env_stats = run_in(&other_dir, &["stats"], Some(&store_dir));
-    assert!(env_stats.contains("workspaces     : 1"));
+    assert!(env_stats.contains("workspaces     : 2"));
     let flag_stats = run_in(
         &other_dir,
         &["--store", store_dir.to_str().unwrap(), "stats"],
         None,
     );
-    assert!(flag_stats.contains("workspaces     : 1"));
+    assert!(flag_stats.contains("workspaces     : 2"));
 }
 
 #[test]
@@ -705,18 +700,19 @@ fn directory_filters_exclude_on_import_and_skip_dedup_at_runtime() {
     assert_eq!(dsum.deduped_files, 1, "Assets/new.txt should be deduped");
     assert_eq!(dsum.skipped_filtered, 1, "Temp/runtime.tmp must skip dedup");
     assert!(
-        store
-            .overlay()
-            .file_path(backend.ws_id(), f_temp.file_id)
-            .exists(),
-        "Temp/runtime.tmp stays as local loose overlay file"
+        store.overlay().exists(backend.ws_id(), f_temp.file_id),
+        "Temp/runtime.tmp stays in local overlay (staged in slab)"
     );
     assert!(
         !store
             .overlay()
-            .file_path(backend.ws_id(), f_new.file_id)
+            .file_path(backend.ws_id(), f_temp.file_id)
             .exists(),
-        "Assets/new.txt overlay file reclaimed after dedup"
+        "small Temp/runtime.tmp stays in staging slab without creating a loose NTFS file"
+    );
+    assert!(
+        !store.overlay().exists(backend.ws_id(), f_new.file_id),
+        "Assets/new.txt overlay payload reclaimed after dedup"
     );
 
     // 3. `DedupStore::update_config` persists config updates cleanly to `store.json`.
@@ -2190,4 +2186,1301 @@ fn r7_r1_r3_store_wide_unsealed_scrub_and_epoch_scoped_update_recovery() {
     assert_eq!(check.orphan_chunks, 0);
     assert_eq!(check.pack_accounting_fixed, 0);
     assert_eq!(check.corrupt_chunks, 0);
+}
+
+#[test]
+fn concurrent_ro_pool_never_leaks_wal_read_locks_on_windows_local_paths() {
+    let tmp = TempDir::new("wal_shm_lock_no_leak");
+    let store_dir = tmp.0.join("store");
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    store.create_workspace("ws").unwrap();
+
+    #[cfg(windows)]
+    {
+        let meta_str = store.meta_path().to_string_lossy();
+        assert!(
+            !meta_str.starts_with(r"\\?\"),
+            "store meta_path must strip Windows \\\\?\\ prefix so SQLite does not enter buggy UNC winShmLock path: {meta_str}"
+        );
+    }
+
+    let backend = std::sync::Arc::new(DedupWorkspaceBackend::open(store.clone(), "ws").unwrap());
+    let dir_id = backend.mkdir(&OpsPath::new(b"/work")).unwrap();
+
+    // Seed initial files.
+    for i in 0..32u32 {
+        let p = format!("/work/seed_{i}.txt");
+        let f = backend
+            .create_or_open(&OpsPath::new(p.as_bytes()), Disposition::Create)
+            .unwrap();
+        backend.write(f.file_id, 0, b"seed-payload").unwrap();
+    }
+    backend.flush().unwrap();
+
+    // Hammer the WAL concurrently with 8 reader threads (forcing concurrent RoConnPool lock/unlock
+    // cycles on WAL READ1..READ4) + 1 writer thread generating WAL frames + periodic checkpoints.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for tid in 0..8usize {
+        let b = std::sync::Arc::clone(&backend);
+        let s = std::sync::Arc::clone(&store);
+        let stop_r = std::sync::Arc::clone(&stop);
+        readers.push(std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stop_r.load(std::sync::atomic::Ordering::Relaxed) {
+                // Alternate between `lookup_info` (cache misses on absent names hit SQLite RO pool)
+                // and raw RO queries to ensure heavy `winShmLock` shared lock/unlock contention.
+                let miss = format!("/work/absent_{tid}_{n}");
+                let _ = b.lookup_info(&OpsPath::new(miss.as_bytes()));
+                if n % 4 == 0 {
+                    let conn = s.open_readonly_conn().unwrap();
+                    let _: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM inodes", [], |r| r.get(0))
+                        .unwrap();
+                }
+                n += 1;
+            }
+        }));
+    }
+
+    for i in 0..200u32 {
+        let p = format!("/work/tmp_{i}.bin");
+        let dst = format!("/work/final_{i}.bin");
+        let f = backend
+            .create_or_open(&OpsPath::new(p.as_bytes()), Disposition::Create)
+            .unwrap();
+        backend.write(f.file_id, 0, b"hello-wal-stress").unwrap();
+        backend.set_size(f.file_id, 8).unwrap();
+        backend
+            .rename(&OpsPath::new(p.as_bytes()), &OpsPath::new(dst.as_bytes()), true)
+            .unwrap();
+        if i % 25 == 0 {
+            backend.checkpoint_wal().unwrap();
+        }
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+    let _ = dir_id;
+
+    // After all readers finish, NO WAL read-mark lock may remain leaked:
+    // `PRAGMA wal_checkpoint(TRUNCATE)` MUST succeed completely (`busy == 0 && log == checkpointed`)
+    // even while `backend` and its `RoConnPool` are still open!
+    backend.flush().unwrap();
+    let conn = store.open_conn().unwrap();
+    let (busy, log, checkpointed): (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(
+        busy, 0,
+        "WAL checkpoint must not be blocked by leaked read locks (busy={busy}, log={log}, checkpointed={checkpointed})"
+    );
+    assert_eq!(
+        log, checkpointed,
+        "all WAL frames must be checkpointed (log={log}, checkpointed={checkpointed})"
+    );
+}
+
+#[test]
+fn buffered_set_size_merged_set_times_attrs_and_scoped_rename_flush() {
+    let tmp = TempDir::new("fast_set_size_rename_flush");
+    let store_dir = tmp.0.join("store");
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    store.create_workspace("ws").unwrap();
+
+    {
+        let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+
+        // 1. Overlay `set_size` stays buffered in `dirty_inodes` (no redundant SQLite write)
+        //    and `set_times` merges dirty size + new times into one SQLite UPDATE.
+        let f1 = backend
+            .create_or_open(&OpsPath::new(b"/journal.db-journal"), Disposition::Create)
+            .unwrap();
+        backend.write(f1.file_id, 0, b"0123456789abcdef").unwrap();
+        backend.set_size(f1.file_id, 0).unwrap();
+        assert_eq!(backend.get_info(f1.file_id).unwrap().size, 0);
+        assert!(backend.is_dirty(f1.file_id));
+        backend.set_size(f1.file_id, 4096).unwrap();
+        assert_eq!(backend.get_info(f1.file_id).unwrap().size, 4096);
+        assert!(backend.is_dirty(f1.file_id));
+
+        let custom_written = 1_700_000_000_000_000_000i64;
+        backend
+            .set_times(f1.file_id, None, Some(custom_written), None, None)
+            .unwrap();
+        assert!(
+            backend.is_dirty(f1.file_id),
+            "set_times must stay buffered in dirty_inodes (zero synchronous SQLite tx)"
+        );
+        let info1 = backend.get_info(f1.file_id).unwrap();
+        assert_eq!(info1.size, 4096);
+        assert_eq!(info1.times.written, custom_written);
+
+        // 2. `set_attributes` also stays buffered in `dirty_inodes` until batched flush.
+        let f2 = backend
+            .create_or_open(&OpsPath::new(b"/ro_target.txt"), Disposition::Create)
+            .unwrap();
+        backend.write(f2.file_id, 0, b"readonly-body").unwrap();
+        assert!(backend.is_dirty(f2.file_id));
+        backend
+            .set_attributes(f2.file_id, fs_winfsp::Attributes(0x01))
+            .unwrap();
+        assert!(
+            backend.is_dirty(f2.file_id),
+            "set_attributes must stay buffered in dirty_inodes (zero synchronous SQLite tx)"
+        );
+        let info2 = backend.get_info(f2.file_id).unwrap();
+        assert_eq!(info2.size, 13);
+        assert_eq!(info2.attributes.0 & 0x01, 0x01);
+
+        // 3. `rename` persists the renamed file's dirty size inside its own transaction
+        //    WITHOUT flushing unrelated dirty files (`other`).
+        let other = backend
+            .create_or_open(&OpsPath::new(b"/wc.db"), Disposition::Create)
+            .unwrap();
+        backend.write(other.file_id, 0, b"sqlite-page-data").unwrap();
+        assert!(backend.is_dirty(other.file_id));
+
+        let tmp_f = backend
+            .create_or_open(&OpsPath::new(b"/svn-tmp-1"), Disposition::Create)
+            .unwrap();
+        backend.write(tmp_f.file_id, 0, b"checked-out-asset").unwrap();
+        assert!(backend.is_dirty(tmp_f.file_id));
+
+        backend
+            .rename(&OpsPath::new(b"/svn-tmp-1"), &OpsPath::new(b"/asset.cs"), true)
+            .unwrap();
+        assert!(
+            !backend.is_dirty(tmp_f.file_id),
+            "renamed file's dirty size must be committed inside rename txn"
+        );
+        assert!(
+            backend.is_dirty(other.file_id),
+            "rename must NOT flush unrelated dirty files"
+        );
+        assert_eq!(backend.get_info(tmp_f.file_id).unwrap().size, 17);
+    }
+
+    // Reopen and confirm every size, time, attribute, and payload survived cleanly.
+    let reopened = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+    let f1 = reopened
+        .create_or_open(&OpsPath::new(b"/journal.db-journal"), Disposition::Open)
+        .unwrap();
+    assert_eq!(f1.size, 4096);
+    assert_eq!(f1.times.written, 1_700_000_000_000_000_000i64);
+
+    let f2 = reopened
+        .create_or_open(&OpsPath::new(b"/ro_target.txt"), Disposition::Open)
+        .unwrap();
+    assert_eq!(f2.size, 13);
+    assert_eq!(f2.attributes.0 & 0x01, 0x01);
+    assert_eq!(reopened.read(f2.file_id, 0, 13).unwrap(), b"readonly-body");
+
+    let asset = reopened
+        .create_or_open(&OpsPath::new(b"/asset.cs"), Disposition::Open)
+        .unwrap();
+    assert_eq!(asset.size, 17);
+    assert_eq!(
+        reopened.read(asset.file_id, 0, 17).unwrap(),
+        b"checked-out-asset"
+    );
+
+    let wc = reopened
+        .create_or_open(&OpsPath::new(b"/wc.db"), Disposition::Open)
+        .unwrap();
+    assert_eq!(wc.size, 16);
+    assert_eq!(reopened.read(wc.file_id, 0, 16).unwrap(), b"sqlite-page-data");
+}
+
+#[test]
+fn wal_checkpoint_escalates_and_caps_wal_under_active_writes() {
+    let tmp = TempDir::new("wal_cap_active_writes");
+    let store_dir = tmp.0.join("store");
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    store.create_workspace("ws").unwrap();
+    let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+    let ws_id = backend.ws_id();
+
+    // Generate > 16,384 WAL frames (> 64 MiB) via repeated updates without waiting 60s idle.
+    let f = backend
+        .create_or_open(&OpsPath::new(b"/churn.bin"), Disposition::Create)
+        .unwrap();
+    let conn = store.open_conn().unwrap();
+    let _ = conn.execute_batch("PRAGMA wal_autocheckpoint = 0;");
+    let mut big_blob = vec![0xABu8; 512 * 1024]; // ~128 overflow pages per update -> ~140 updates > 17,900 frames
+    for i in 0..140u64 {
+        let tag = i.to_le_bytes();
+        for page in big_blob.chunks_exact_mut(4096) {
+            page[..8].copy_from_slice(&tag);
+        }
+        conn.execute(
+            "UPDATE inodes SET manifest = ?1, changed_ns = ?2 WHERE ws_id = ?3 AND inode_id = ?4",
+            rusqlite::params![big_blob.as_slice(), i as i64, ws_id as i64, f.file_id as i64],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    // Record active foreground write right now so `idle_secs == 0`.
+    backend.write(f.file_id, 0, b"active-write").unwrap();
+
+    let wal_path = store.meta_path().with_extension("sqlite-wal");
+    let before_len = std::fs::metadata(&wal_path).unwrap().len();
+    assert!(
+        before_len >= 64 * 1024 * 1024,
+        "expected WAL >= 64 MiB before checkpoint, got {before_len} bytes"
+    );
+
+    // Even while `idle_secs == 0` and `dirty_count > 0`, `checkpoint_wal()` MUST escalate
+    // from PASSIVE to bounded TRUNCATE once WAL >= 64 MiB and truncate WAL back to 0 bytes.
+    backend.checkpoint_wal().unwrap();
+
+    let after_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(
+        after_len, 0,
+        "checkpoint_wal must truncate WAL once it exceeds 64 MiB even during active writes (before={before_len}, after={after_len})"
+    );
+}
+
+#[test]
+fn immediate_write_tx_prevents_sqlite_busy_during_concurrent_wal_truncate() {
+    let tmp = TempDir::new("immediate_tx_vs_wal_truncate");
+    let store_dir = tmp.0.join("store");
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    store.create_workspace("ws").unwrap();
+    let backend = std::sync::Arc::new(DedupWorkspaceBackend::open(store.clone(), "ws").unwrap());
+
+    // Seed files for dedup and replace-renames.
+    for i in 0..80u32 {
+        let p = format!("/d_{i:03}.bin");
+        let f = backend
+            .create_or_open(&OpsPath::new(p.as_bytes()), Disposition::Create)
+            .unwrap();
+        backend
+            .write(f.file_id, 0, format!("dedup-payload-{i:03}-{}", "Z".repeat(2048)).as_bytes())
+            .unwrap();
+    }
+    let dst = backend
+        .create_or_open(&OpsPath::new(b"/replace_target.bin"), Disposition::Create)
+        .unwrap();
+    backend.write(dst.file_id, 0, b"initial-target").unwrap();
+    backend.flush().unwrap();
+
+    // Aggressively run `PRAGMA wal_checkpoint(TRUNCATE)` in a tight background loop on a separate
+    // connection while simultaneously running `dedup_workspace` AND replacing `rename()` calls.
+    // With `BEGIN IMMEDIATE`, SQLite honors `busy_timeout` instead of failing with `database is locked`!
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ckpt_handle = {
+        let s = std::sync::Arc::clone(&store);
+        let stop_c = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let conn = s.open_conn().unwrap();
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+            while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    r.get::<_, i64>(0)
+                });
+                std::thread::yield_now();
+            }
+        })
+    };
+
+    let rename_handle = {
+        let b = std::sync::Arc::clone(&backend);
+        std::thread::spawn(move || {
+            for i in 0..100u32 {
+                let tmp_p = format!("/tmp_r_{i}.bin");
+                let f = b
+                    .create_or_open(&OpsPath::new(tmp_p.as_bytes()), Disposition::Create)
+                    .unwrap();
+                b.write(f.file_id, 0, b"replacement-body").unwrap();
+                b.rename(
+                    &OpsPath::new(tmp_p.as_bytes()),
+                    &OpsPath::new(b"/replace_target.bin"),
+                    true,
+                )
+                .unwrap();
+            }
+        })
+    };
+
+    let dsum = store
+        .dedup_workspace(Some("ws"), 0, |_, _| false)
+        .expect("dedup_workspace must never fail with `database is locked` during concurrent wal_checkpoint(TRUNCATE)");
+    assert!(dsum.deduped_files >= 80);
+
+    rename_handle.join().unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    ckpt_handle.join().unwrap();
+}
+
+#[test]
+fn default_main_workspace_cli_and_legacy_single_ws_fallback() {
+    use std::process::Command;
+
+    let tmp = TempDir::new("default_main_ws_cli");
+    let store_dir = tmp.0.join("store");
+    let src_dir = tmp.0.join("my_project");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(src_dir.join("a.txt"), b"hello default main").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_dedupfs");
+    let run_ok = |args: &[&str]| {
+        let out = Command::new(bin)
+            .current_dir(&store_dir)
+            .args(args)
+            .env_remove("DEDUPFS_STORE")
+            .output()
+            .expect("run dedupfs");
+        assert!(
+            out.status.success(),
+            "dedupfs {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // 1. `dedupfs init` auto-creates `main`.
+    let init_out = run_ok(&["init"]);
+    assert!(init_out.contains("default_ws=main"));
+    assert!(run_ok(&["list"]).contains("main"));
+
+    // 2. `dedupfs import <src>` without `--name` imports directly into the empty `main` workspace.
+    let imp_out = run_ok(&["import", src_dir.to_str().unwrap()]);
+    assert!(imp_out.contains("imported `main`"));
+
+    // 3. Re-running `import` without `--update` on non-empty `main` fails cleanly.
+    let dup = Command::new(bin)
+        .current_dir(&store_dir)
+        .args(["import", src_dir.to_str().unwrap()])
+        .env_remove("DEDUPFS_STORE")
+        .output()
+        .expect("run dedupfs");
+    assert!(!dup.status.success());
+
+    // 4. `import --update` without `--name` syncs into `main`.
+    std::fs::write(src_dir.join("b.txt"), b"second file").unwrap();
+    let upd_out = run_ok(&["import", src_dir.to_str().unwrap(), "--update"]);
+    assert!(upd_out.contains("updated `main`"));
+
+    // 5. `cp` without `--ws` defaults to `main`, and 1-arg `clone <new_ws>` clones `main`.
+    let cp_out = run_ok(&["cp", "a.txt", "a_copy.txt"]);
+    assert!(cp_out.contains("1 file(s)"));
+    let clone_out = run_ok(&["clone", "snap1"]);
+    assert!(clone_out.contains("cloned `main` -> `snap1`"));
+
+    // 6. Legacy single-workspace store without `main` auto-resolves to that sole workspace,
+    //    and an empty store auto-creates `main` on `ensure_default_workspace()`.
+    let legacy_dir = tmp.0.join("legacy_store");
+    let legacy_store = DedupStore::init(&legacy_dir, StoreConfig::default()).unwrap();
+    assert_eq!(legacy_store.ensure_default_workspace().unwrap(), "main");
+    legacy_store.remove_workspace("main").unwrap();
+    legacy_store.create_workspace("BossLove_Client").unwrap();
+    assert_eq!(
+        legacy_store.resolve_default_workspace().unwrap(),
+        "BossLove_Client"
+    );
+    legacy_store.create_workspace("Other").unwrap();
+    assert!(legacy_store.resolve_default_workspace().is_err());
+}
+
+fn count_loose_overlay_files(ws_dir: &std::path::Path) -> usize {
+    let mut count = 0usize;
+    if let Ok(shards) = std::fs::read_dir(ws_dir) {
+        for shard in shards.flatten() {
+            if shard.path().is_dir() {
+                if let Ok(files) = std::fs::read_dir(shard.path()) {
+                    for f in files.flatten() {
+                        if f.file_name()
+                            .to_str()
+                            .is_some_and(|n| n.starts_with('i') && n.ends_with(".dat"))
+                        {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn slab_small_file_lifecycle_creates_zero_loose_files_and_dedups_cleanly() {
+    let tmp = TempDir::new("slab_lifecycle");
+    let store = DedupStore::init(&tmp.0, StoreConfig::default()).unwrap();
+    store.create_workspace("main").unwrap();
+    let backend = DedupWorkspaceBackend::open(store.clone(), "main").unwrap();
+    let ws_id = backend.ws_id();
+
+    // 1. Multi-chunk 128 KiB file written in 32 x 4 KiB sequential chunks (stays in slab!).
+    let big_small = backend
+        .create_or_open(&OpsPath::new(b"/seq_128k.bin"), Disposition::Create)
+        .unwrap();
+    let mut expected_128k = vec![0u8; 128 * 1024];
+    for (i, byte) in expected_128k.iter_mut().enumerate() {
+        *byte = ((i * 31 + 7) & 0xff) as u8;
+    }
+    for chunk_idx in 0..32 {
+        let off = chunk_idx * 4096;
+        backend
+            .write(big_small.file_id, off as u64, &expected_128k[off..off + 4096])
+            .unwrap();
+    }
+
+    // 2. Small file with random overwrite + shrink + sparse zero-extend.
+    let mut_file = backend
+        .create_or_open(&OpsPath::new(b"/mut.txt"), Disposition::Create)
+        .unwrap();
+    backend.write(mut_file.file_id, 0, b"0123456789abcdef").unwrap();
+    backend.write(mut_file.file_id, 4, b"XXXX").unwrap();
+    backend.set_size(mut_file.file_id, 10).unwrap();
+    backend.set_size(mut_file.file_id, 16).unwrap();
+    let expected_mut = b"0123XXXX89\0\0\0\0\0\0".to_vec();
+
+    // 3. Ephemeral temp file created, written, then immediately removed.
+    let ephemeral = backend
+        .create_or_open(&OpsPath::new(b"/ephemeral.tmp"), Disposition::Create)
+        .unwrap();
+    backend
+        .write(ephemeral.file_id, 0, b"svn-temp-scratch-file")
+        .unwrap();
+    backend
+        .remove_at(ephemeral.binding.0, &ephemeral.binding.1, ephemeral.file_id)
+        .unwrap();
+
+    // 4. Verify ZERO loose `i*.dat` files were created on host NTFS!
+    let ws_dir = store.overlay().workspace_dir(ws_id);
+    assert_eq!(
+        count_loose_overlay_files(&ws_dir),
+        0,
+        "small files must stay inside staging-0.slab with zero loose NTFS files"
+    );
+    assert!(ws_dir.join("staging-0.slab").exists());
+
+    // 5. Verify reads return exact bytes (including coalesced 32-extent read).
+    let got_128k = backend.read(big_small.file_id, 0, expected_128k.len()).unwrap();
+    assert_eq!(got_128k, expected_128k);
+
+    let got_mut = backend.read(mut_file.file_id, 0, expected_mut.len()).unwrap();
+    assert_eq!(got_mut, expected_mut);
+
+    // 6. Dedup workspace: slab-staged files transition cleanly to `STORAGE_CHUNKS` and slab empties.
+    backend.flush().unwrap();
+    let dsum = store.dedup_workspace(Some("main"), 0, |_, _| false).unwrap();
+    assert_eq!(dsum.deduped_files, 2);
+    assert_eq!(store.overlay().slab(ws_id).unwrap().live_count(), 0);
+    assert_eq!(count_loose_overlay_files(&ws_dir), 0);
+
+    // Verify reads from deduped chunks still match byte-for-byte.
+    assert_eq!(
+        backend.read(big_small.file_id, 0, expected_128k.len()).unwrap(),
+        expected_128k
+    );
+    assert_eq!(
+        backend.read(mut_file.file_id, 0, expected_mut.len()).unwrap(),
+        expected_mut
+    );
+}
+
+#[test]
+fn slab_seamless_promotion_on_size_and_extents() {
+    let tmp = TempDir::new("slab_promote");
+    let store = DedupStore::init(&tmp.0, StoreConfig::default()).unwrap();
+    store.create_workspace("main").unwrap();
+    let backend = DedupWorkspaceBackend::open(store.clone(), "main").unwrap();
+    let ws_id = backend.ws_id();
+    let slab = store.overlay().slab(ws_id).unwrap();
+
+    // Case A: promote via write crossing 256 KiB.
+    let fa = backend
+        .create_or_open(&OpsPath::new(b"/grow_write.bin"), Disposition::Create)
+        .unwrap();
+    let part1 = vec![0xA5u8; 200 * 1024];
+    backend.write(fa.file_id, 0, &part1).unwrap();
+    assert!(slab.contains(fa.file_id));
+    assert!(!store.overlay().file_path(ws_id, fa.file_id).exists());
+
+    let part2 = vec![0x5Au8; 20 * 1024];
+    backend.write(fa.file_id, 250 * 1024, &part2).unwrap();
+    assert!(!slab.contains(fa.file_id), "promoted file removed from slab");
+    assert!(
+        store.overlay().file_path(ws_id, fa.file_id).exists(),
+        "promoted file exists as loose NTFS file"
+    );
+
+    let mut expected_a = vec![0u8; 270 * 1024];
+    expected_a[..200 * 1024].copy_from_slice(&part1);
+    expected_a[250 * 1024..270 * 1024].copy_from_slice(&part2);
+    assert_eq!(backend.read(fa.file_id, 0, expected_a.len()).unwrap(), expected_a);
+
+    // Case B: promote via `set_size` crossing 256 KiB.
+    let fb = backend
+        .create_or_open(&OpsPath::new(b"/grow_setlen.bin"), Disposition::Create)
+        .unwrap();
+    let head_b = vec![0x3Cu8; 16 * 1024];
+    backend.write(fb.file_id, 0, &head_b).unwrap();
+    assert!(slab.contains(fb.file_id));
+    backend.set_size(fb.file_id, 300 * 1024).unwrap();
+    assert!(!slab.contains(fb.file_id));
+    assert!(store.overlay().file_path(ws_id, fb.file_id).exists());
+
+    let got_b = backend.read(fb.file_id, 0, 300 * 1024).unwrap();
+    assert_eq!(got_b.len(), 300 * 1024);
+    assert_eq!(&got_b[..16 * 1024], head_b.as_slice());
+    assert!(got_b[16 * 1024..].iter().all(|&b| b == 0));
+
+    // Case C: promote via > 64 fragmented writes while still < 256 KiB.
+    let fc = backend
+        .create_or_open(&OpsPath::new(b"/many_extents.bin"), Disposition::Create)
+        .unwrap();
+    let mut expected_c = vec![0u8; 70 * 1024];
+    for i in 0..70usize {
+        let block = vec![(i as u8).wrapping_add(1); 1024];
+        expected_c[i * 1024..(i + 1) * 1024].copy_from_slice(&block);
+        backend.write(fc.file_id, (i * 1024) as u64, &block).unwrap();
+    }
+    assert!(!slab.contains(fc.file_id), "70 extents must trigger promotion");
+    assert!(store.overlay().file_path(ws_id, fc.file_id).exists());
+    assert_eq!(backend.read(fc.file_id, 0, expected_c.len()).unwrap(), expected_c);
+}
+
+#[test]
+fn slab_crash_recovery_truncates_torn_tail_and_reconciles_sizes() {
+    let tmp = TempDir::new("slab_crash_recovery");
+    let (ws_id, id1, id2, id_mid_promote);
+    {
+        let store = DedupStore::init(&tmp.0, StoreConfig::default()).unwrap();
+        store.create_workspace("main").unwrap();
+        let backend = DedupWorkspaceBackend::open(store.clone(), "main").unwrap();
+        ws_id = backend.ws_id();
+
+        let f1 = backend
+            .create_or_open(&OpsPath::new(b"/one.txt"), Disposition::Create)
+            .unwrap();
+        let f2 = backend
+            .create_or_open(&OpsPath::new(b"/two.txt"), Disposition::Create)
+            .unwrap();
+        let f3 = backend
+            .create_or_open(&OpsPath::new(b"/mid_promote.txt"), Disposition::Create)
+            .unwrap();
+        id1 = f1.file_id;
+        id2 = f2.file_id;
+        id_mid_promote = f3.file_id;
+
+        backend.write(id1, 0, b"hello slab crash recovery").unwrap();
+        backend.write(id2, 0, b"second file with buffered size").unwrap();
+        backend.write(id_mid_promote, 0, b"stale slab payload").unwrap();
+        backend.flush().unwrap();
+    }
+
+    // Simulate unclean crash:
+    // 1. Remove `.clean` marker so `reconcile_overlay_sizes` runs on reopen.
+    // 2. Roll back `id2`'s SQLite size to 0 (simulating buffered write lost from SQLite).
+    // 3. Append a torn/corrupted partial record to `staging-0.slab`.
+    // 4. Write a newer loose file for `id_mid_promote` (simulating crash between loose write and
+    //    `REC_DEL` in slab during promotion).
+    let ws_dir = tmp.0.join("overlay").join(ws_id.to_string());
+    let _ = std::fs::remove_file(ws_dir.join(".clean"));
+
+    {
+        let conn = rusqlite::Connection::open(tmp.0.join("meta.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE inodes SET size = 0 WHERE ws_id = ?1 AND inode_id = ?2",
+            rusqlite::params![ws_id as i64, id2 as i64],
+        )
+        .unwrap();
+    }
+
+    let slab_path = ws_dir.join("staging-0.slab");
+    let valid_len = std::fs::metadata(&slab_path).unwrap().len();
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&slab_path)
+            .unwrap();
+        f.write_all(&[1u8, 0, 0, 0, 99, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef, 0x11, 0x22])
+            .unwrap();
+    }
+
+    let loose_promoted = ws_dir
+        .join(format!("{:02x}", (id_mid_promote & 0xff) as u8))
+        .join(format!("i{id_mid_promote}.dat"));
+    std::fs::create_dir_all(loose_promoted.parent().unwrap()).unwrap();
+    std::fs::write(&loose_promoted, b"newer promoted loose payload!").unwrap();
+
+    // Reopen and verify full recovery!
+    let store = DedupStore::open(&tmp.0).unwrap();
+    let backend = DedupWorkspaceBackend::open(store.clone(), "main").unwrap();
+
+    // Torn tail truncated back to `valid_len` (+ 32-byte `REC_DEL` for `id_mid_promote`).
+    let recovered_slab_len = std::fs::metadata(&slab_path).unwrap().len();
+    assert_eq!(recovered_slab_len, valid_len + 32);
+
+    let mut b1 = vec![0u8; 64];
+    let n1 = backend.read_into(id1, 0, &mut b1).unwrap();
+    assert_eq!(&b1[..n1], b"hello slab crash recovery");
+
+    let info2 = backend.lookup_info(&OpsPath::new(b"/two.txt")).unwrap();
+    assert_eq!(info2.size, b"second file with buffered size".len() as u64);
+    let mut b2 = vec![0u8; 64];
+    let n2 = backend.read_into(id2, 0, &mut b2).unwrap();
+    assert_eq!(&b2[..n2], b"second file with buffered size");
+
+    let info3 = backend
+        .lookup_info(&OpsPath::new(b"/mid_promote.txt"))
+        .unwrap();
+    assert_eq!(info3.size, b"newer promoted loose payload!".len() as u64);
+    let mut b3 = vec![0u8; 64];
+    let n3 = backend.read_into(id_mid_promote, 0, &mut b3).unwrap();
+    assert_eq!(&b3[..n3], b"newer promoted loose payload!");
+}
+
+#[test]
+fn slab_compaction_clone_and_copy_preserve_all_files() {
+    let tmp = TempDir::new("slab_compact_clone_copy");
+    let store = DedupStore::init(&tmp.0, StoreConfig::default()).unwrap();
+    store.create_workspace("main").unwrap();
+    let ws_id;
+    {
+        let backend = DedupWorkspaceBackend::open(store.clone(), "main").unwrap();
+        ws_id = backend.ws_id();
+
+        let keep = backend
+            .create_or_open(&OpsPath::new(b"/keep.txt"), Disposition::Create)
+            .unwrap();
+        backend.write(keep.file_id, 0, b"survives compaction").unwrap();
+
+        let sparse = backend
+            .create_or_open(&OpsPath::new(b"/sparse.bin"), Disposition::Create)
+            .unwrap();
+        backend.set_size(sparse.file_id, 4096).unwrap();
+
+        let gone = backend
+            .create_or_open(&OpsPath::new(b"/gone.txt"), Disposition::Create)
+            .unwrap();
+        backend.write(gone.file_id, 0, &[0xEEu8; 8192]).unwrap();
+        backend
+            .remove_at(gone.binding.0, &gone.binding.1, gone.file_id)
+            .unwrap();
+
+        backend.flush().unwrap();
+
+        // Force generation compaction: staging-0.slab -> staging-1.slab.
+        let slab = store.overlay().slab(ws_id).unwrap();
+        assert_eq!(slab.active_gen(), 0);
+        slab.force_compact().unwrap();
+        assert_eq!(slab.active_gen(), 1);
+        let ws_dir = store.overlay().workspace_dir(ws_id);
+        assert!(ws_dir.join("staging-1.slab").exists());
+        assert!(!ws_dir.join("staging-0.slab").exists());
+
+        // Copy slab-backed overlay file via `backend.copy_tree`.
+        let cp_sum = backend
+            .copy_tree("keep.txt", "keep_copy.txt", fs_dedup::CopyOptions::default())
+            .unwrap();
+        assert_eq!(cp_sum.files, 1);
+    }
+
+    // Clone workspace with slab-backed overlay files.
+    let cloned_ws_id = store.clone_workspace("main", "cloned").unwrap();
+
+    // Zero loose files in either original or cloned workspace!
+    assert_eq!(
+        count_loose_overlay_files(&store.overlay().workspace_dir(ws_id)),
+        0
+    );
+    assert_eq!(
+        count_loose_overlay_files(&store.overlay().workspace_dir(cloned_ws_id)),
+        0
+    );
+
+    // Reopen fresh store to verify persisted generation-1 slab + cloned slab + copied file.
+    drop(store);
+    let store2 = DedupStore::open(&tmp.0).unwrap();
+    {
+        let main_b = DedupWorkspaceBackend::open(store2.clone(), "main").unwrap();
+        let keep_id = main_b
+            .lookup_info(&OpsPath::new(b"/keep.txt"))
+            .unwrap()
+            .file_id;
+        let copy_id = main_b
+            .lookup_info(&OpsPath::new(b"/keep_copy.txt"))
+            .unwrap()
+            .file_id;
+        let sparse_id = main_b
+            .lookup_info(&OpsPath::new(b"/sparse.bin"))
+            .unwrap()
+            .file_id;
+        let mut buf = vec![0u8; 64];
+        let n = main_b.read_into(keep_id, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"survives compaction");
+        let n = main_b.read_into(copy_id, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"survives compaction");
+        let mut sbuf = vec![1u8; 4096];
+        let sn = main_b.read_into(sparse_id, 0, &mut sbuf).unwrap();
+        assert_eq!(sn, 4096);
+        assert!(sbuf.iter().all(|&b| b == 0));
+
+        let clone_b = DedupWorkspaceBackend::open(store2.clone(), "cloned").unwrap();
+        let c_keep = clone_b
+            .lookup_info(&OpsPath::new(b"/keep.txt"))
+            .unwrap()
+            .file_id;
+        let n = clone_b.read_into(c_keep, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"survives compaction");
+    }
+
+    // Verify `remove_workspace` closes the open staging slab handle cleanly on Windows!
+    store2.remove_workspace("cloned").unwrap();
+    assert!(!store2.overlay().workspace_dir(cloned_ws_id).exists());
+}
+
+#[test]
+fn import_dir_to_target_subpath_requires_nonexistent_and_supports_update() {
+    let tmp = TempDir::new("import_target_subpath");
+    let store_dir = tmp.0.join("store");
+    let base_src = tmp.0.join("base_src");
+    let lib_src = tmp.0.join("lib_src");
+    std::fs::create_dir_all(&base_src).unwrap();
+    std::fs::create_dir_all(lib_src.join("sub")).unwrap();
+
+    std::fs::write(base_src.join("root.txt"), b"existing-root-file").unwrap();
+    let big_blob: Vec<u8> = (0..400_000usize).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
+    std::fs::write(lib_src.join("bundle.bin"), &big_blob).unwrap();
+    std::fs::write(lib_src.join("sub").join("manifest.json"), b"{\"v\":1}").unwrap();
+    std::fs::write(lib_src.join("sub").join("old.txt"), b"to-be-removed").unwrap();
+
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    store.import_dir(&base_src, "BossLove_Client", 2, None).unwrap();
+
+    // 1. Fresh import into a nested non-existent target subpath inside an existing non-empty workspace.
+    let s1 = store
+        .import_dir_to_path(
+            &lib_src,
+            "BossLove_Client",
+            Some("evol_release_261204/Library"),
+            4,
+            &[],
+            false,
+            None,
+        )
+        .unwrap();
+    assert_eq!(s1.files, 3);
+    assert!(s1.new_unique_bytes >= big_blob.len() as u64);
+
+    // 2. Re-importing into the SAME existing target path without `--update` must fail with AlreadyExists!
+    let dup_err = store
+        .import_dir_to_path(
+            &lib_src,
+            "BossLove_Client",
+            Some("evol_release_261204/Library"),
+            4,
+            &[],
+            false,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(dup_err, fs_dedup::Error::AlreadyExists(_)),
+        "expected AlreadyExists, got {dup_err:?}"
+    );
+
+    // 3. Rejects OS drive path or `..` as target path.
+    assert!(store
+        .import_dir_to_path(&lib_src, "BossLove_Client", Some(r"D:\abs\path"), 2, &[], false, None)
+        .is_err());
+    assert!(store
+        .import_dir_to_path(&lib_src, "BossLove_Client", Some("a/../b"), 2, &[], false, None)
+        .is_err());
+
+    // 4. Importing the same directory into a second target path achieves 100% dedup (0 new unique bytes).
+    let s2 = store
+        .import_dir_to_path(
+            &lib_src,
+            "BossLove_Client",
+            Some("evol_release_261204/Library_v2"),
+            4,
+            &[],
+            false,
+            None,
+        )
+        .unwrap();
+    assert_eq!(s2.files, 3);
+    assert_eq!(s2.new_unique_bytes, 0);
+    assert_eq!(s2.stored_bytes, 0);
+
+    // Verify existing workspace root file AND newly imported subpath files all read back identically.
+    {
+        let backend = DedupWorkspaceBackend::open(store.clone(), "BossLove_Client").unwrap();
+        let root_f = backend.lookup_info(&OpsPath::new(b"/root.txt")).unwrap();
+        assert_eq!(
+            backend.read(root_f.file_id, 0, root_f.size as usize).unwrap(),
+            b"existing-root-file"
+        );
+        let big_f = backend
+            .lookup_info(&OpsPath::new(b"/evol_release_261204/Library/bundle.bin"))
+            .unwrap();
+        assert_eq!(backend.read(big_f.file_id, 0, big_blob.len()).unwrap(), big_blob);
+        let man_f = backend
+            .lookup_info(&OpsPath::new(
+                b"/evol_release_261204/Library/sub/manifest.json",
+            ))
+            .unwrap();
+        assert_eq!(backend.read(man_f.file_id, 0, 7).unwrap(), b"{\"v\":1}");
+    }
+
+    // 5. `--update` on the target subpath skips unchanged files, updates modified, removes deleted.
+    std::fs::write(lib_src.join("sub").join("manifest.json"), b"{\"v\":2,\"ok\":true}").unwrap();
+    std::fs::remove_file(lib_src.join("sub").join("old.txt")).unwrap();
+    std::fs::write(lib_src.join("sub").join("added.txt"), b"new-entry").unwrap();
+
+    let s3 = store
+        .import_dir_to_path(
+            &lib_src,
+            "BossLove_Client",
+            Some("evol_release_261204/Library"),
+            4,
+            &[],
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(s3.unchanged_files, 1, "bundle.bin must be skipped as unchanged");
+    assert_eq!(s3.updated_files, 1, "manifest.json must be updated");
+    assert_eq!(s3.removed_entries, 1, "old.txt must be removed");
+
+    let backend = DedupWorkspaceBackend::open(store.clone(), "BossLove_Client").unwrap();
+    let man2 = backend
+        .lookup_info(&OpsPath::new(
+            b"/evol_release_261204/Library/sub/manifest.json",
+        ))
+        .unwrap();
+    assert_eq!(
+        backend.read(man2.file_id, 0, man2.size as usize).unwrap(),
+        b"{\"v\":2,\"ok\":true}"
+    );
+    let added = backend
+        .lookup_info(&OpsPath::new(
+            b"/evol_release_261204/Library/sub/added.txt",
+        ))
+        .unwrap();
+    assert_eq!(backend.read(added.file_id, 0, 9).unwrap(), b"new-entry");
+    assert!(backend
+        .lookup_info(&OpsPath::new(b"/evol_release_261204/Library/sub/old.txt"))
+        .is_err());
+
+    let fsck = store.fsck(false).unwrap();
+    assert_eq!(fsck.missing_chunks, 0);
+    assert_eq!(fsck.mismatched_refcounts, 0);
+}
+
+#[test]
+fn import_subpath_cli_auto_resolves_workspace_and_supports_at_syntax() {
+    use std::process::Command;
+
+    let tmp = TempDir::new("import_subpath_cli");
+    let store_dir = tmp.0.join("store");
+    let src_dir = tmp.0.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(src_dir.join("data.bin"), b"subpath-cli-payload").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_dedupfs");
+    let run_ok = |args: &[&str]| {
+        let out = Command::new(bin)
+            .args(args)
+            .env_remove("DEDUPFS_STORE")
+            .output()
+            .expect("run dedupfs");
+        assert!(
+            out.status.success(),
+            "dedupfs {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // Init store, remove `main`, and create a legacy single workspace `BossLove_Client`.
+    run_ok(&["init", store_dir.to_str().unwrap()]);
+    run_ok(&["--store", store_dir.to_str().unwrap(), "rm", "main"]);
+    run_ok(&["--store", store_dir.to_str().unwrap(), "create", "BossLove_Client"]);
+
+    // 1. Positional `target_path` auto-resolves sole workspace `BossLove_Client`.
+    let out1 = run_ok(&[
+        "--store",
+        store_dir.to_str().unwrap(),
+        "import",
+        src_dir.to_str().unwrap(),
+        "evol_release_261204/Library",
+    ]);
+    assert!(
+        out1.contains("imported `BossLove_Client:evol_release_261204/Library`"),
+        "unexpected output: {out1}"
+    );
+
+    // 2. Repeating without `--update` fails cleanly (target already exists).
+    let dup = Command::new(bin)
+        .args([
+            "--store",
+            store_dir.to_str().unwrap(),
+            "import",
+            src_dir.to_str().unwrap(),
+            "evol_release_261204/Library",
+        ])
+        .env_remove("DEDUPFS_STORE")
+        .output()
+        .unwrap();
+    assert!(!dup.status.success());
+
+    // 3. `@ws:subpath` syntax works explicitly.
+    let out2 = run_ok(&[
+        "--store",
+        store_dir.to_str().unwrap(),
+        "import",
+        src_dir.to_str().unwrap(),
+        "@BossLove_Client:v2/Library",
+    ]);
+    assert!(
+        out2.contains("imported `BossLove_Client:v2/Library`"),
+        "unexpected output: {out2}"
+    );
+
+    // Verify both imported subpaths read identically.
+    let store = DedupStore::open(&store_dir).unwrap();
+    let backend = DedupWorkspaceBackend::open(store, "BossLove_Client").unwrap();
+    for p in [
+        b"/evol_release_261204/Library/data.bin".as_slice(),
+        b"/v2/Library/data.bin".as_slice(),
+    ] {
+        let info = backend.lookup_info(&OpsPath::new(p)).unwrap();
+        assert_eq!(
+            backend.read(info.file_id, 0, info.size as usize).unwrap(),
+            b"subpath-cli-payload"
+        );
+    }
+}
+
+#[test]
+fn parent_dir_mtime_updates_on_all_directory_mutations_and_survives_flush_and_reopen() {
+    use fs_dedup::copy::CopyOptions;
+
+    let tmp = TempDir::new("parent_dir_mtime");
+    let store_dir = tmp.0.join("store");
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    store.create_workspace("ws").unwrap();
+
+    let old_ts: i64 = 1_700_000_000_000_000_000;
+    let final_parent_mtime;
+    let final_other_mtime;
+
+    {
+        let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+        let parent_id = backend.mkdir(&OpsPath::new(b"/parent")).unwrap();
+        let other_id = backend.mkdir(&OpsPath::new(b"/other")).unwrap();
+        let src = backend
+            .create_or_open(&OpsPath::new(b"/src.txt"), Disposition::Create)
+            .unwrap();
+        backend.write(src.file_id, 0, b"hello").unwrap();
+        backend.flush().unwrap();
+
+        // Warm grandparent listing cache (`/`) so we also verify `read_dir_utf16_cached`
+        // reflects child directory mtime bumps immediately.
+        let _ = backend.read_dir_utf16_cached(fs_dedup::meta::ROOT_INODE).unwrap();
+
+        // 1. Set buffered (unflushed) old mtime on `parent`, then create a file inside it:
+        //    `parent` mtime must advance AND a subsequent `flush()` must NOT roll it back!
+        backend
+            .set_times(parent_id, None, Some(old_ts), Some(old_ts), None)
+            .unwrap();
+        assert_eq!(backend.get_info(parent_id).unwrap().times.written, old_ts);
+
+        let created = backend
+            .create_or_open(&OpsPath::new(b"/parent/a.txt"), Disposition::Create)
+            .unwrap();
+        let after_create = backend.get_info(parent_id).unwrap().times;
+        assert!(
+            after_create.written > old_ts && after_create.changed > old_ts,
+            "create must advance parent dir mtime/ctime: {after_create:?}"
+        );
+        // Verify cached grandparent listing sees the bumped mtime immediately.
+        let root_listing = backend
+            .read_dir_utf16_cached(fs_dedup::meta::ROOT_INODE)
+            .unwrap();
+        let listed_parent = root_listing
+            .iter()
+            .find(|(_, info)| info.file_id == parent_id)
+            .expect("parent in root listing");
+        assert_eq!(listed_parent.1.times.written, after_create.written);
+
+        // Flush buffered dirty metadata and ensure `parent` did not revert to `old_ts`.
+        backend.flush().unwrap();
+        assert_eq!(
+            backend.get_info(parent_id).unwrap().times.written,
+            after_create.written,
+            "flush must not overwrite parent dir mtime with stale buffered set_times"
+        );
+
+        // 2. `mkdir` inside `parent` advances `parent` mtime.
+        backend
+            .set_times(parent_id, None, Some(old_ts), Some(old_ts), None)
+            .unwrap();
+        backend.flush().unwrap();
+        let _sub = backend.mkdir(&OpsPath::new(b"/parent/sub")).unwrap();
+        let after_mkdir = backend.get_info(parent_id).unwrap().times;
+        assert!(
+            after_mkdir.written > old_ts && after_mkdir.changed > old_ts,
+            "mkdir must advance parent dir mtime/ctime: {after_mkdir:?}"
+        );
+
+        // 3. Case-only rename inside `parent` advances `parent` mtime.
+        backend
+            .set_times(parent_id, None, Some(old_ts), Some(old_ts), None)
+            .unwrap();
+        backend.flush().unwrap();
+        backend
+            .rename(&OpsPath::new(b"/parent/a.txt"), &OpsPath::new(b"/parent/A.txt"), false)
+            .unwrap();
+        let after_case_rename = backend.get_info(parent_id).unwrap().times;
+        assert!(
+            after_case_rename.written > old_ts && after_case_rename.changed > old_ts,
+            "case-only rename must advance parent dir mtime/ctime: {after_case_rename:?}"
+        );
+
+        // 4. Cross-directory rename advances BOTH `src_parent` and `dst_parent` mtimes.
+        backend
+            .set_times(parent_id, None, Some(old_ts), Some(old_ts), None)
+            .unwrap();
+        backend
+            .set_times(other_id, None, Some(old_ts), Some(old_ts), None)
+            .unwrap();
+        backend.flush().unwrap();
+        backend
+            .rename(&OpsPath::new(b"/parent/A.txt"), &OpsPath::new(b"/other/A.txt"), false)
+            .unwrap();
+        let after_move_src = backend.get_info(parent_id).unwrap().times;
+        let after_move_dst = backend.get_info(other_id).unwrap().times;
+        assert!(
+            after_move_src.written > old_ts && after_move_src.changed > old_ts,
+            "cross-dir rename must advance src parent mtime/ctime: {after_move_src:?}"
+        );
+        assert!(
+            after_move_dst.written > old_ts && after_move_dst.changed > old_ts,
+            "cross-dir rename must advance dst parent mtime/ctime: {after_move_dst:?}"
+        );
+
+        // 5. `remove_at` advances `other` mtime.
+        backend
+            .set_times(other_id, None, Some(old_ts), Some(old_ts), None)
+            .unwrap();
+        backend.flush().unwrap();
+        backend.remove_at(other_id, b"A.txt", created.file_id).unwrap();
+        let after_remove = backend.get_info(other_id).unwrap().times;
+        assert!(
+            after_remove.written > old_ts && after_remove.changed > old_ts,
+            "remove_at must advance parent dir mtime/ctime: {after_remove:?}"
+        );
+
+        // 6. Store-level `copy_tree` into `other` advances `other` mtime.
+        backend
+            .set_times(other_id, None, Some(old_ts), Some(old_ts), None)
+            .unwrap();
+        backend.flush().unwrap();
+        backend
+            .copy_tree("src.txt", "other/copied.txt", CopyOptions::default())
+            .unwrap();
+        let after_copy = backend.get_info(other_id).unwrap().times;
+        assert!(
+            after_copy.written > old_ts && after_copy.changed > old_ts,
+            "copy_tree must advance destination parent dir mtime/ctime: {after_copy:?}"
+        );
+
+        final_parent_mtime = backend.get_info(parent_id).unwrap().times.written;
+        final_other_mtime = backend.get_info(other_id).unwrap().times.written;
+    }
+
+    // 7. Reopen cleanly and verify the updated directory mtimes persisted in SQLite.
+    drop(store);
+    let reopened = DedupStore::open(&store_dir).unwrap();
+    let backend = DedupWorkspaceBackend::open(reopened, "ws").unwrap();
+    assert_eq!(
+        backend.lookup_info(&OpsPath::new(b"/parent")).unwrap().times.written,
+        final_parent_mtime
+    );
+    assert_eq!(
+        backend.lookup_info(&OpsPath::new(b"/other")).unwrap().times.written,
+        final_other_mtime
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn live_mount_git_untracked_cache_sees_deleted_and_created_files() {
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+
+    let dll = fs_winfsp::loader::default_library();
+    if fs_winfsp::handshake::read_version(&dll).is_err() {
+        eprintln!("SKIP: WinFsp DLL not loadable at {}", dll.display());
+        return;
+    }
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("SKIP: git not available in PATH");
+        return;
+    }
+
+    struct KillOnDrop(Option<Child>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    let tmp = TempDir::new("live_git_uc");
+    let store_dir = tmp.0.join("store");
+    let mount_point = tmp.0.join("mnt");
+
+    let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
+    store.create_workspace("ws").unwrap();
+    drop(store);
+
+    let bin = env!("CARGO_BIN_EXE_dedupfs");
+    let mut child_guard = KillOnDrop(Some(
+        Command::new(bin)
+            .args([
+                "--store",
+                store_dir.to_str().unwrap(),
+                "mount",
+                "ws",
+                mount_point.to_str().unwrap(),
+                "--cache",
+                "16M",
+                "--dedup-interval",
+                "0",
+            ])
+            .spawn()
+            .expect("spawn dedupfs mount"),
+    ));
+
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < ready_deadline {
+        if std::fs::read_dir(&mount_point).is_ok()
+            && fs_dedup::mount::active_mount_info_for_store(&store_dir).is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        std::fs::read_dir(&mount_point).is_ok(),
+        "mount point did not become readable"
+    );
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&mount_point)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    run_git(&["init"]);
+    run_git(&["config", "user.name", "DedupFS Tester"]);
+    run_git(&["config", "user.email", "tester@dedupfs.local"]);
+    run_git(&["config", "core.untrackedCache", "true"]);
+
+    // Verify Git's own untracked-cache mtime probe passes on a live dedupfs mount!
+    run_git(&["update-index", "--test-untracked-cache"]);
+
+    let tool_dir = mount_point.join("Design").join("server_tool_exe");
+    std::fs::create_dir_all(&tool_dir).unwrap();
+    std::fs::write(tool_dir.join("tracked.txt"), b"tracked").unwrap();
+    run_git(&["add", "Design/server_tool_exe/tracked.txt"]);
+    run_git(&["commit", "-m", "initial"]);
+
+    // Create untracked files and populate Git's untracked cache via `git status`.
+    let tmp_md5 = tool_dir.join("tmp_tables_md5.txt");
+    let need_export = tool_dir.join("need_export_tables.txt");
+    std::fs::write(&tmp_md5, b"md5-1").unwrap();
+    std::fs::write(&need_export, b"export-1").unwrap();
+    let st1 = run_git(&["status", "--short"]);
+    assert!(
+        st1.contains("Design/server_tool_exe/tmp_tables_md5.txt")
+            && st1.contains("Design/server_tool_exe/need_export_tables.txt"),
+        "expected untracked files in first git status: {st1:?}"
+    );
+
+    // Delete both files and immediately check `git status`: neither may linger in the cache!
+    std::fs::remove_file(&tmp_md5).unwrap();
+    std::fs::remove_file(&need_export).unwrap();
+    let st2 = run_git(&["status", "--short"]);
+    assert!(
+        !st2.contains("tmp_tables_md5.txt") && !st2.contains("need_export_tables.txt"),
+        "deleted files leaked from git untracked cache: {st2:?}"
+    );
+
+    // Create, rename, and delete another untracked file inside the same directory.
+    let a_path = tool_dir.join("ephemeral_a.txt");
+    let b_path = tool_dir.join("ephemeral_b.txt");
+    std::fs::write(&a_path, b"a").unwrap();
+    let st3 = run_git(&["status", "--short"]);
+    assert!(st3.contains("Design/server_tool_exe/ephemeral_a.txt"), "st3={st3:?}");
+
+    std::fs::rename(&a_path, &b_path).unwrap();
+    let st4 = run_git(&["status", "--short"]);
+    assert!(
+        !st4.contains("ephemeral_a.txt") && st4.contains("Design/server_tool_exe/ephemeral_b.txt"),
+        "rename not observed by git untracked cache: {st4:?}"
+    );
+
+    std::fs::remove_file(&b_path).unwrap();
+    let st5 = run_git(&["status", "--short"]);
+    assert!(
+        st5.trim().is_empty(),
+        "working tree should be clean after deleting renamed file: {st5:?}"
+    );
+
+    let umount_out = Command::new(bin)
+        .args(["umount", mount_point.to_str().unwrap()])
+        .output()
+        .expect("run dedupfs umount");
+    assert!(
+        umount_out.status.success(),
+        "umount failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&umount_out.stdout),
+        String::from_utf8_lossy(&umount_out.stderr)
+    );
+    let mut child = child_guard.0.take().unwrap();
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "mount exited with {status:?}");
+            break;
+        }
+        if Instant::now() >= wait_deadline {
+            let _ = child.kill();
+            panic!("mount process did not exit after umount");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

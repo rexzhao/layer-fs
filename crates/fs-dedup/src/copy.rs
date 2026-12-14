@@ -34,19 +34,16 @@
 //! workspace's batch-reserved `next_inode` window stays authoritative, and apply the returned
 //! [`CopyInvalidations`] afterwards.
 
+use crate::chunker::Hash32;
 use crate::error::{Error, Result};
 use crate::meta::{
     decode_manifest, is_hot_db_name, load_inode, now_ns, KIND_DIR, KIND_FILE, ROOT_INODE,
     STORAGE_CHUNKS, STORAGE_OVERLAY,
 };
-use crate::chunker::Hash32;
 use crate::store::DedupStore;
 use fs_semantics::name::fold_bytes;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::HashMap;
-
-/// Overlay payload copies are streamed in blocks of this size.
-const OVERLAY_COPY_BLOCK: usize = 4 * 1024 * 1024;
 
 /// What the caller asked to copy.
 #[derive(Clone, Copy, Debug, Default)]
@@ -80,11 +77,16 @@ pub struct CopySummary {
 /// In-memory caches that must be invalidated after the transaction commits.
 #[derive(Debug, Default)]
 pub struct CopyInvalidations {
+    /// Destination workspace id that received the copied entries.
+    pub dst_ws_id: u64,
     /// `(parent_id, folded_name)` dentries the copy created, so a cached negative entry for that
     /// name (and the parent's `complete` flag) is dropped and the new entry becomes visible.
     pub dentries: Vec<(u64, Vec<u8>)>,
     /// Inodes that were created.
     pub inodes: Vec<u64>,
+    /// `(dir_id, ts)` existing or newly-created parent directories whose `written_ns` /
+    /// `changed_ns` were bumped when entries were inserted into them.
+    pub touched_dirs: Vec<(u64, i64)>,
 }
 
 /// Inode allocation, injected so the mount backend can keep its batch-reserved id window.
@@ -470,27 +472,21 @@ fn copy_file(
         ctx.summary.chunk_files += 1;
         ctx.summary.shared_chunks += counts.values().sum::<u64>();
     } else {
-        // Overlay payload: copy the bytes. `dirty_since_ns = now` keeps a background sweep from
-        // touching the destination while it is still being written.
-        let src_path = store.overlay().file_path(src_ws, src.inode_id);
-        let dst_file = store.overlay().create_empty(dst_ws, inode_id)?;
-        let mut written = 0u64;
-        if src_path.exists() {
-            let mut input = std::fs::File::open(&src_path)?;
-            let mut buf = vec![0u8; OVERLAY_COPY_BLOCK];
-            let mut offset = 0u64;
-            loop {
-                let n = std::io::Read::read(&mut input, &mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                dst_file.write_all_at(offset, &buf[..n])?;
-                offset += n as u64;
+        // Overlay payload: copy the bytes (small payloads land directly in the destination slab).
+        // `dirty_since_ns = now` keeps a background sweep from touching the destination while it
+        // is still being written.
+        let written = match store
+            .overlay()
+            .copy_file(src_ws, src.inode_id, dst_ws, inode_id)?
+        {
+            Some(n) => n,
+            None => {
+                store.overlay().create_empty_new(dst_ws, inode_id)?;
+                0
             }
-            written = offset;
-        }
+        };
         if written != src.size {
-            dst_file.set_len(src.size)?;
+            store.overlay().set_len(dst_ws, inode_id, src.size)?;
         }
         conn.execute(
             "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
@@ -679,7 +675,10 @@ fn copy_resolved(
         opts,
         alloc,
         summary: CopySummary::default(),
-        inv: CopyInvalidations::default(),
+        inv: CopyInvalidations {
+            dst_ws_id: dst_path.ws_id,
+            ..CopyInvalidations::default()
+        },
     };
     let src = describe(&src_path);
     let dst = describe(&dst_path);
@@ -784,6 +783,20 @@ fn copy_resolved(
             return Err(Error::Corrupt(format!(
                 "inode {src_id} has unknown kind {other}"
             )))
+        }
+    }
+
+    if !ctx.inv.dentries.is_empty() {
+        let touch_ts = now_ns();
+        let mut seen = std::collections::HashSet::new();
+        let mut stmt = tx.prepare_cached(
+            "UPDATE inodes SET written_ns = ?1, changed_ns = ?1 WHERE ws_id = ?2 AND inode_id = ?3",
+        )?;
+        for &(dir_id, _) in &ctx.inv.dentries {
+            if seen.insert(dir_id) {
+                stmt.execute(params![touch_ts, dst_path.ws_id as i64, dir_id as i64])?;
+                ctx.inv.touched_dirs.push((dir_id, touch_ts));
+            }
         }
     }
 

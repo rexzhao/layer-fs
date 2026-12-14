@@ -26,6 +26,13 @@ pub const TICKS_PER_SECOND: i64 = 10_000_000;
 ///
 /// [`Failure::InvalidParameter`] when the instant is before 1601 or does not fit in 64 bits.
 pub fn unix_ns_to_filetime(ns: i64) -> Result<u64, Failure> {
+    if ns >= 0 {
+        // Fast 64-bit path for all post-1970 timestamps: avoids `__divti3` 128-bit software
+        // division on hot directory-enumeration and stat paths while remaining bit-exact.
+        const EPOCH_OFFSET_TICKS: u64 =
+            (FILETIME_EPOCH_OFFSET_SECS as u64) * (TICKS_PER_SECOND as u64);
+        return Ok(EPOCH_OFFSET_TICKS + (ns as u64) / 100);
+    }
     // The 1601→1970 offset is 1.16e19 nanoseconds, which does **not** fit in i64 (max 9.2e18) — the reference
     // implementation that computed the offset in `i64` failed on every input. Do the arithmetic in `i128`,
     // where both the offset and the sum are exact, and only then check the u64 result.

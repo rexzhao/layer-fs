@@ -283,3 +283,34 @@ fn null_and_forged_contexts_are_refused_rather_than_dereferenced() {
         "cell forged: no mount means no marking"
     );
 }
+
+#[test]
+fn cleanup_on_last_user_handle_deletes_before_close_and_close_does_not_double_delete() {
+    let (adapter, removed, ids) = fixture();
+    let only = adapter
+        .open_handle(3, Some((0, b"victim".to_vec())), false)
+        .expect("single handle");
+    let a = alloc(context(3, only));
+
+    // Per WinFsp contract (`winfsp.h:365-374`), deleting on the last user handle must unlink
+    // synchronously in `Cleanup` — before Windows Cache Manager's asynchronous `Close` arrives —
+    // so an immediate `RemoveDirectory` on the parent never sees `STATUS_DIRECTORY_NOT_EMPTY`.
+    assert_eq!(
+        unsafe { cleanup_shell(Some(&adapter), a, FSP_CLEANUP_DELETE) },
+        0
+    );
+    assert_eq!(
+        removed.load(Ordering::Relaxed),
+        1,
+        "last-user-handle Cleanup(DELETE) must remove immediately before Close"
+    );
+    assert_eq!(ids.lock().expect("ids").as_slice(), &[3]);
+
+    // Subsequent asynchronous `Close` must free the handle cleanly without calling `remove_at` again.
+    unsafe { close_shell(Some(&adapter), a) };
+    assert_eq!(
+        removed.load(Ordering::Relaxed),
+        1,
+        "Close after Cleanup deletion must not double-delete"
+    );
+}

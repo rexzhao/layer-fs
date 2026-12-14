@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::store::DedupStore;
 use fs_winfsp::abi::VolumeInfo;
 use fs_winfsp::loader::default_library;
-use fs_winfsp::mounted::mount_serving_with_timeout;
+use fs_winfsp::mounted::{mount_serving_with_options, MountOptions as WinFspMountOptions};
 use fs_winfsp::ops::DynOps;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -23,8 +23,81 @@ pub struct MountOptions {
     pub dedup_interval_secs: u64,
     /// Minimum idle time in seconds before a closed overlay file is eligible for background dedup.
     pub dedup_idle_secs: u64,
-    /// WinFsp kernel `FileInfoTimeout` in milliseconds (`5000` default for fast Unity / `git status` / IDE stat sweeps).
+    /// WinFsp kernel `FileInfoTimeout` in milliseconds (`5000` default for read-write workspaces so
+    /// delayed cache writes do not outlive deleted temp files; use `u32::MAX` (`infinite`) / `--fast-read`
+    /// for read-heavy mounts to enable persistent NTOS Cache Manager caching).
     pub info_timeout_ms: u32,
+    /// When `true`, enables WinFsp `PostCleanupWhenModifiedOnly` to eliminate synchronous
+    /// `IRP_MJ_CLEANUP` user-mode round trips on read-only handles (ideal for read-heavy / pack mounts).
+    pub post_cleanup_when_modified_only: bool,
+    /// Mount via `WinFsp.Net` (UNC/MUP provider) so Win32 `GetFinalPathNameByHandleW(VOLUME_NAME_DOS)`
+    /// — used by `git-lfs`, C++ `std::filesystem::relative`, Go `filepath.EvalSymlinks`, Rust
+    /// `std::fs::canonicalize`, etc. — succeeds without `ERROR_UNRECOGNIZED_VOLUME` (1005).
+    pub net: bool,
+    /// Explicit UNC prefix (e.g. `\dedupfs\BossLove_Client` or `\\dedupfs\BossLove_Client`). Implies `net = true`.
+    pub unc_prefix: Option<String>,
+}
+
+fn sanitize_unc_component(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "main".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn is_drive_letter_mount(p: &Path) -> Option<String> {
+    let raw = p.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+fn is_unc_mount(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    (s.starts_with(r"\\") || s.starts_with("//"))
+        && !s.starts_with(r"\\.\")
+        && !s.starts_with(r"\\?\")
+}
+
+fn normalize_unc_prefix(raw: &str) -> Result<String> {
+    let norm = raw.replace('/', "\\");
+    let stripped = norm.trim_matches('\\');
+    let parts: Vec<&str> = stripped.split('\\').filter(|s| !s.is_empty()).collect();
+    if parts.len() != 2 {
+        return Err(Error::Other(format!(
+            "invalid UNC prefix {raw:?}: expected `\\server\\share` or `\\\\server\\share`"
+        )));
+    }
+    Ok(format!(r"\{}\{}", parts[0], parts[1]))
+}
+
+fn default_unc_prefix(ws_name: &str, mount_point: &Path) -> String {
+    let share = if ws_name != "main" {
+        sanitize_unc_component(ws_name)
+    } else if let Some(drv) = is_drive_letter_mount(mount_point) {
+        format!("main_{}", drv.chars().next().unwrap_or('x'))
+    } else if let Some(leaf) = mount_point.file_name().and_then(|s| s.to_str()) {
+        sanitize_unc_component(leaf)
+    } else {
+        "main".to_owned()
+    };
+    format!(r"\dedupfs\{share}")
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -241,9 +314,256 @@ fn volume_info(total_size: u64) -> VolumeInfo {
     }
 }
 
+/// Environment variable set by `spawn_daemon_mount` so the detached child process can atomically
+/// report either `OK\n<banner>` (once WinFsp and the control pipe are live) or `ERR\n<message>`.
+const READY_FILE_ENV: &str = "DEDUPFS_MOUNT_READY_FILE";
+
+fn write_ready_signal(payload: &str) {
+    let Some(path) = std::env::var_os(READY_FILE_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, payload.as_bytes()).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
+/// Spawns `dedupfs mount` as a detached background process (Windows `DETACHED_PROCESS |
+/// CREATE_NEW_PROCESS_GROUP`), waits until the mount and its control pipe are live (or fail),
+/// and returns the ready status summary.
+#[cfg(windows)]
+pub fn spawn_daemon_mount(
+    store_dir: &Path,
+    ws_name: &str,
+    mount_point: &Path,
+    opts: &MountOptions,
+) -> Result<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const FILE_SHARE_ALL: u32 = 0x0000_0007;
+
+    // Fast-fail if this mount point already has a live mount responding on its pipe.
+    let rec_path = record_path(mount_point);
+    if let Ok(raw) = fs::read_to_string(&rec_path) {
+        if let Ok(rec) = serde_json::from_str::<MountRecord>(&raw) {
+            if win_pipe::send_command(&rec.pipe_name, "ping").is_ok() {
+                return Err(Error::Other(format!(
+                    "mount point {} is already mounted (pid={})",
+                    mount_point.display(),
+                    rec.pid
+                )));
+            }
+        }
+    }
+
+    let mounts_log_dir = store_dir.join("mounts");
+    fs::create_dir_all(&mounts_log_dir)?;
+    let key = mount_key(mount_point);
+    let log_path = mounts_log_dir.join(format!("mount-{key}.log"));
+    // Preserve the previous mount's log (including any crash/panic backtrace) before truncating
+    // so remounting after an unexpected exit never wipes the forensic evidence.
+    if fs::metadata(&log_path).is_ok_and(|m| m.len() > 0) {
+        let prev_log = mounts_log_dir.join(format!("mount-{key}.prev.log"));
+        let _ = fs::remove_file(&prev_log);
+        let _ = fs::rename(&log_path, &prev_log);
+    }
+    let log_file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .share_mode(FILE_SHARE_ALL)
+        .open(&log_path)
+        .map_err(|e| Error::Other(format!("open daemon log {}: {e}", log_path.display())))?;
+    let log_file_err = log_file
+        .try_clone()
+        .map_err(|e| Error::Other(format!("clone daemon log handle: {e}")))?;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let ready_path = std::env::temp_dir().join(format!(
+        "dedupfs-ready-{}-{nanos}.txt",
+        std::process::id()
+    ));
+    struct ReadyCleanup(PathBuf);
+    impl Drop for ReadyCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+            let _ = fs::remove_file(self.0.with_extension("tmp"));
+        }
+    }
+    let _ready_cleanup = ReadyCleanup(ready_path.clone());
+
+    let exe = std::env::current_exe()
+        .map_err(|e| Error::Other(format!("locate current dedupfs binary: {e}")))?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--store")
+        .arg(store_dir)
+        .arg("mount")
+        .arg(ws_name)
+        .arg(mount_point)
+        .arg("--cache")
+        .arg(opts.cache_bytes.to_string())
+        .arg("--dedup-interval")
+        .arg(opts.dedup_interval_secs.to_string())
+        .arg("--dedup-idle")
+        .arg(opts.dedup_idle_secs.to_string())
+        .arg("--info-timeout")
+        .arg(if opts.info_timeout_ms == u32::MAX {
+            "infinite".to_owned()
+        } else {
+            opts.info_timeout_ms.to_string()
+        });
+    if opts.net {
+        cmd.arg("--net");
+    }
+    if opts.post_cleanup_when_modified_only {
+        cmd.arg("--post-cleanup-modified-only");
+    }
+    if let Some(ref unc) = opts.unc_prefix {
+        cmd.arg("--unc").arg(unc);
+    }
+    cmd.env(READY_FILE_ENV, &ready_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_file_err))
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+
+    // Clear `HANDLE_FLAG_INHERIT` on the parent's own std handles before `CreateProcessW`
+    // (`bInheritHandles = TRUE` for `log_file` redirection would otherwise leak piped
+    // stdout/stderr handles into the detached child and stall PowerShell/CI callers on EOF).
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(std_handle: u32) -> *mut std::ffi::c_void;
+        fn SetHandleInformation(
+            object: *mut std::ffi::c_void,
+            mask: u32,
+            flags: u32,
+        ) -> i32;
+    }
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    unsafe {
+        for std_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let h = GetStdHandle(std_id);
+            if !h.is_null() && h as isize != -1 {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Error::Other(format!("spawn background mount process: {e}")))?;
+    let child_pid = child.id();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(content) = fs::read_to_string(&ready_path) {
+            if let Some(ok_msg) = content.strip_prefix("OK\n") {
+                return Ok(format!(
+                    "{} (pid={child_pid}, log={})",
+                    ok_msg.trim(),
+                    log_path.display()
+                ));
+            }
+            if let Some(err_msg) = content.strip_prefix("ERR\n") {
+                let _ = child.wait();
+                return Err(Error::Other(err_msg.trim().to_owned()));
+            }
+        }
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| Error::Other(format!("poll background mount process: {e}")))?
+        {
+            // One final check in case the child wrote ready_path right before exiting.
+            if let Ok(content) = fs::read_to_string(&ready_path) {
+                if let Some(err_msg) = content.strip_prefix("ERR\n") {
+                    return Err(Error::Other(err_msg.trim().to_owned()));
+                }
+            }
+            let log_tail = fs::read_to_string(&log_path)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            return Err(Error::Other(match log_tail {
+                Some(detail) => format!("background mount exited ({status}):\n{detail}"),
+                None => format!(
+                    "background mount exited unexpectedly ({status}); see {}",
+                    log_path.display()
+                ),
+            }));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::Other(format!(
+                "timed out waiting for background mount to become ready (pid={child_pid}, log={})",
+                log_path.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Non-Windows stub for `spawn_daemon_mount`.
+#[cfg(not(windows))]
+pub fn spawn_daemon_mount(
+    _store_dir: &Path,
+    _ws_name: &str,
+    _mount_point: &Path,
+    _opts: &MountOptions,
+) -> Result<String> {
+    Err(Error::Other("background WinFsp mount is Windows-only".into()))
+}
+
+fn install_mount_panic_hook() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let thread = std::thread::current();
+            let tname = thread.name().unwrap_or("<unnamed>");
+            let bt = std::backtrace::Backtrace::force_capture();
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(
+                stderr,
+                "[mount panic ts={secs} pid={} thread={tname}] {info}\n{bt}",
+                std::process::id()
+            );
+            let _ = stderr.flush();
+            drop(stderr);
+            prev(info);
+        }));
+    });
+}
+
 /// Mounts `ws_name` from `store_dir` at `mount_point`, running a background cold-file dedup thread
 /// and a named-pipe control server so `dedupfs umount <mount_point> [--force]` can stop it cleanly.
 pub fn run_mount(
+    store_dir: &Path,
+    ws_name: &str,
+    mount_point: &Path,
+    opts: MountOptions,
+) -> Result<()> {
+    install_mount_panic_hook();
+    let res = run_mount_inner(store_dir, ws_name, mount_point, opts);
+    if let Err(ref e) = res {
+        write_ready_signal(&format!("ERR\n{e}\n"));
+    }
+    res
+}
+
+fn run_mount_inner(
     store_dir: &Path,
     ws_name: &str,
     mount_point: &Path,
@@ -297,27 +617,157 @@ pub fn run_mount(
     let stop_pair = Arc::new((Mutex::new(false), Condvar::new()));
     let stop_flag = Arc::new(AtomicBool::new(false));
 
+    let use_net = opts.net || opts.unc_prefix.is_some() || is_unc_mount(mount_point);
+    let (winfsp_mount_point, winfsp_opts, symlink_target): (PathBuf, WinFspMountOptions, Option<PathBuf>) =
+        if use_net {
+            let prefix = if let Some(explicit) = opts.unc_prefix.as_deref() {
+                normalize_unc_prefix(explicit)?
+            } else if is_unc_mount(mount_point) {
+                normalize_unc_prefix(&mount_point.to_string_lossy())?
+            } else {
+                default_unc_prefix(ws_name, mount_point)
+            };
+            let unc_path = PathBuf::from(format!(r"\{prefix}"));
+            if let Some(drv) = is_drive_letter_mount(mount_point) {
+                (
+                    PathBuf::from(drv),
+                    WinFspMountOptions {
+                        file_info_timeout_ms: opts.info_timeout_ms,
+                        unc_prefix: Some(prefix),
+                        no_mount_point: false,
+                        post_cleanup_when_modified_only: opts.post_cleanup_when_modified_only,
+                    },
+                    None,
+                )
+            } else if is_unc_mount(mount_point) {
+                (
+                    unc_path,
+                    WinFspMountOptions {
+                        file_info_timeout_ms: opts.info_timeout_ms,
+                        unc_prefix: Some(prefix),
+                        no_mount_point: true,
+                        post_cleanup_when_modified_only: opts.post_cleanup_when_modified_only,
+                    },
+                    None,
+                )
+            } else {
+                // Local directory path under `--net`: expose via `WinFsp.Net` UNC and link `mount_point` -> `\\server\share`.
+                if fs::symlink_metadata(mount_point).is_ok() {
+                    return Err(Error::Other(format!(
+                        "mount point {} already exists; remove it or unmount first",
+                        mount_point.display()
+                    )));
+                }
+                (
+                    mount_point.to_path_buf(),
+                    WinFspMountOptions {
+                        file_info_timeout_ms: opts.info_timeout_ms,
+                        unc_prefix: Some(prefix),
+                        no_mount_point: true,
+                        post_cleanup_when_modified_only: opts.post_cleanup_when_modified_only,
+                    },
+                    Some(unc_path),
+                )
+            }
+        } else {
+            (
+                mount_point.to_path_buf(),
+                WinFspMountOptions {
+                    file_info_timeout_ms: opts.info_timeout_ms,
+                    unc_prefix: None,
+                    no_mount_point: false,
+                    post_cleanup_when_modified_only: opts.post_cleanup_when_modified_only,
+                },
+                None,
+            )
+        };
+
+    let unc_display = winfsp_opts
+        .unc_prefix
+        .as_ref()
+        .map(|p| format!(r"\{p}"));
+    let serve_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let serve_error_inner = Arc::clone(&serve_error);
+
     let dyn_backend: DynOps = Box::new(backend);
 
-    let report = mount_serving_with_timeout(
+    let report = mount_serving_with_options(
         &library,
-        mount_point,
+        &winfsp_mount_point,
         dyn_backend,
         volume_info(total_size),
         Some(capacity),
-        opts.info_timeout_ms,
+        &winfsp_opts,
         move |mounted| {
+            struct SymlinkCleanup(Option<PathBuf>);
+            impl Drop for SymlinkCleanup {
+                fn drop(&mut self) {
+                    if let Some(ref link) = self.0 {
+                        let _ = fs::remove_dir(link);
+                    }
+                }
+            }
+            let _symlink_guard = if let Some(ref target) = symlink_target {
+                #[cfg(windows)]
+                {
+                    if let Err(e) = std::os::windows::fs::symlink_dir(target, &mp_clone) {
+                        let msg = if e.raw_os_error() == Some(1314) {
+                            format!(
+                                "cannot create directory symlink {} -> {} (os error 1314: privilege not held).\n\
+                                 Options:\n  \
+                                 1. Enable Windows Developer Mode (Settings -> System -> For developers) and retry (no Admin needed afterwards), OR\n  \
+                                 2. Run `dedupfs mount` from an Administrator terminal, OR\n  \
+                                 3. Mount as a drive letter without Admin: `dedupfs mount {} Z: --net`",
+                                mp_clone.display(),
+                                target.display(),
+                                ws_name_owned,
+                            )
+                        } else {
+                            format!(
+                                "cannot create directory symlink {} -> {}: {e}",
+                                mp_clone.display(),
+                                target.display()
+                            )
+                        };
+                        *serve_error_inner.lock().unwrap() = Some(msg.clone());
+                        return Err(msg);
+                    }
+                    SymlinkCleanup(Some(mp_clone.clone()))
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = target;
+                    SymlinkCleanup(None)
+                }
+            } else {
+                SymlinkCleanup(None)
+            };
+
             let adapter = mounted.adapter();
 
-            eprintln!(
-                "mounted workspace `{}` at {} (store={}, cache={} MiB, dedup={}s/{}s)",
-                ws_name_owned,
-                mp_clone.display(),
-                store_path_str,
-                opts.cache_bytes / (1024 * 1024),
-                opts.dedup_interval_secs,
-                opts.dedup_idle_secs,
-            );
+            let mounted_banner = if let Some(ref unc) = unc_display {
+                format!(
+                    "mounted workspace `{}` at {} (net {}, store={}, cache={} MiB, dedup={}s/{}s)",
+                    ws_name_owned,
+                    mp_clone.display(),
+                    unc,
+                    store_path_str,
+                    opts.cache_bytes / (1024 * 1024),
+                    opts.dedup_interval_secs,
+                    opts.dedup_idle_secs,
+                )
+            } else {
+                format!(
+                    "mounted workspace `{}` at {} (store={}, cache={} MiB, dedup={}s/{}s)",
+                    ws_name_owned,
+                    mp_clone.display(),
+                    store_path_str,
+                    opts.cache_bytes / (1024 * 1024),
+                    opts.dedup_interval_secs,
+                    opts.dedup_idle_secs,
+                )
+            };
+            eprintln!("{mounted_banner}");
 
             // M7: Shared atomic guard preventing pipe-triggered `dedup` and periodic background
             // maintenance `dedup_workspace` from colliding on `pack.lock` (5s stall -> error).
@@ -336,28 +786,16 @@ pub fn run_mount(
             }
             let dedup_in_progress = Arc::new(AtomicBool::new(false));
 
-            // Spawn background maintenance thread:
-            // - Periodically flushes buffered dirty overlay metadata every 2s (caps crash-loss window).
-            // - Periodically runs cold-file deduplication when `dedup_interval_secs > 0`.
+            // Spawn dedicated lightweight flush + WAL checkpoint thread so long-running
+            // `dedup_workspace` sweeps never starve dirty-metadata flushes or WAL checkpoints.
             let maint_handle = {
-                let d_store = Arc::clone(&store);
-                let d_adapter = Arc::clone(&adapter);
-                let d_stop = Arc::clone(&stop_pair);
-                let d_ws = ws_name_owned.clone();
-                let d_busy = Arc::clone(&dedup_in_progress);
-                let dedup_interval = if opts.dedup_interval_secs > 0 {
-                    Some(Duration::from_secs(opts.dedup_interval_secs))
-                } else {
-                    None
-                };
-                let flush_tick =
-                    dedup_interval.map_or(Duration::from_secs(2), |d| d.min(Duration::from_secs(2)));
-                let idle = opts.dedup_idle_secs;
+                let m_adapter = Arc::clone(&adapter);
+                let m_stop = Arc::clone(&stop_pair);
+                let flush_tick = Duration::from_secs(2);
+                let checkpoint_interval = Duration::from_secs(5);
                 std::thread::spawn(move || {
-                    let (lock, cvar) = &*d_stop;
-                    let mut last_dedup = std::time::Instant::now();
+                    let (lock, cvar) = &*m_stop;
                     let mut last_checkpoint = std::time::Instant::now();
-                    let checkpoint_interval = Duration::from_secs(30);
                     loop {
                         let guard = lock.lock().unwrap();
                         let (guard, _) = cvar.wait_timeout(guard, flush_tick).unwrap();
@@ -367,50 +805,71 @@ pub fn run_mount(
                         drop(guard);
 
                         // Persist any buffered foreground overlay size/mtime updates promptly.
-                        let _ = d_adapter.backend().flush();
+                        let _ = m_adapter.backend().flush();
 
-                        // Run non-blocking PASSIVE WAL checkpoint off the foreground dispatcher
-                        // threads so write commits never stall on auto-checkpoint fsyncs.
+                        // Keep WAL bounded off the foreground dispatcher threads.
                         if last_checkpoint.elapsed() >= checkpoint_interval {
                             last_checkpoint = std::time::Instant::now();
-                            let _ = d_adapter.backend().checkpoint_wal();
-                        }
-
-                        if let Some(interval) = dedup_interval {
-                            if last_dedup.elapsed() >= interval {
-                                last_dedup = std::time::Instant::now();
-                                let Some(_dedup_guard) = DedupBusyGuard::try_acquire(&d_busy) else {
-                                    continue;
-                                };
-                                match d_store.dedup_workspace(Some(&d_ws), idle, |w, inode| {
-                                    w == ws_id
-                                        && (d_adapter.has_open_handles(inode)
-                                            || d_adapter.backend().is_file_dirty(inode))
-                                }) {
-                                    Ok(sum) => {
-                                        if sum.deduped_files > 0 {
-                                            eprintln!(
-                                                "[dedup] `{}`: {} files -> {:.1} MiB reclaimed ({:.1} MiB new stored)",
-                                                d_ws,
-                                                sum.deduped_files,
-                                                sum.reclaimed_overlay_bytes as f64 / (1024.0 * 1024.0),
-                                                sum.stored_bytes as f64 / (1024.0 * 1024.0),
-                                            );
-                                        }
-                                    }
-                                    Err(err) => {
-                                        eprintln!("[dedup] `{d_ws}` error: {err}");
-                                    }
-                                }
-                            }
+                            let _ = m_adapter.backend().checkpoint_wal();
                         }
                     }
                 })
             };
 
+            // Spawn separate background cold-file deduplication thread when enabled.
+            let dedup_handle = if opts.dedup_interval_secs > 0 {
+                let d_store = Arc::clone(&store);
+                let d_adapter = Arc::clone(&adapter);
+                let d_stop = Arc::clone(&stop_pair);
+                let d_stop_flag = Arc::clone(&stop_flag);
+                let d_ws = ws_name_owned.clone();
+                let d_busy = Arc::clone(&dedup_in_progress);
+                let dedup_interval = Duration::from_secs(opts.dedup_interval_secs);
+                let idle = opts.dedup_idle_secs;
+                Some(std::thread::spawn(move || {
+                    let (lock, cvar) = &*d_stop;
+                    loop {
+                        let guard = lock.lock().unwrap();
+                        let (guard, _) = cvar.wait_timeout(guard, dedup_interval).unwrap();
+                        if *guard {
+                            break;
+                        }
+                        drop(guard);
+
+                        let Some(_dedup_guard) = DedupBusyGuard::try_acquire(&d_busy) else {
+                            continue;
+                        };
+                        match d_store.dedup_workspace(Some(&d_ws), idle, |w, inode| {
+                            d_stop_flag.load(Ordering::Relaxed)
+                                || (w == ws_id
+                                    && (d_adapter.has_open_handles(inode)
+                                        || d_adapter.backend().is_file_dirty(inode)))
+                        }) {
+                            Ok(sum) => {
+                                if sum.deduped_files > 0 {
+                                    eprintln!(
+                                        "[dedup] `{}`: {} files -> {:.1} MiB reclaimed ({:.1} MiB new stored)",
+                                        d_ws,
+                                        sum.deduped_files,
+                                        sum.reclaimed_overlay_bytes as f64 / (1024.0 * 1024.0),
+                                        sum.stored_bytes as f64 / (1024.0 * 1024.0),
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("[dedup] `{d_ws}` error: {err}");
+                            }
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
+
             // Start Windows named-pipe control server on a background thread.
             #[cfg(windows)]
-            let pipe_handle = {
+            let (pipe_handle, pipe_ready_rx) = {
+                let (tx, rx) = std::sync::mpsc::channel();
                 let p_name = pipe_name.clone();
                 let p_adapter = Arc::clone(&adapter);
                 let p_store = Arc::clone(&store);
@@ -418,7 +877,7 @@ pub fn run_mount(
                 let p_stop = Arc::clone(&stop_pair);
                 let p_flag = Arc::clone(&stop_flag);
                 let p_busy = Arc::clone(&dedup_in_progress);
-                std::thread::spawn(move || {
+                let handle = std::thread::spawn(move || {
                     win_pipe::serve_pipe(
                         &p_name,
                         ws_id,
@@ -428,9 +887,17 @@ pub fn run_mount(
                         &p_stop,
                         &p_flag,
                         &p_busy,
+                        Some(tx),
                     );
-                })
+                });
+                (handle, rx)
             };
+
+            #[cfg(windows)]
+            {
+                let _ = pipe_ready_rx.recv_timeout(Duration::from_secs(5));
+            }
+            write_ready_signal(&format!("OK\n{mounted_banner}\n"));
 
             // Wait until signaled to stop (via `umount` pipe command or Ctrl-C).
             {
@@ -445,6 +912,9 @@ pub fn run_mount(
             let _ = adapter.backend().flush();
             let _ = fs::remove_file(&rec_path);
             let _ = maint_handle.join();
+            if let Some(h) = dedup_handle {
+                let _ = h.join();
+            }
             #[cfg(windows)]
             {
                 // Wake blocked ConnectNamedPipe if needed and join cleanly.
@@ -456,6 +926,27 @@ pub fn run_mount(
     )
     .map_err(|e| Error::Other(format!("WinFsp mount failed: {e:?}")))?;
 
+    if let Some(msg) = serve_error.lock().unwrap().take() {
+        return Err(Error::Other(msg));
+    }
+    if report.create != 0 {
+        return Err(Error::Other(format!(
+            "WinFsp FspFileSystemCreate failed with NTSTATUS 0x{:08x}",
+            report.create as u32
+        )));
+    }
+    if report.mount != 0 {
+        return Err(Error::Other(format!(
+            "WinFsp FspFileSystemSetMountPoint failed with NTSTATUS 0x{:08x}",
+            report.mount as u32
+        )));
+    }
+    if report.start != 0 {
+        return Err(Error::Other(format!(
+            "WinFsp FspFileSystemStartDispatcher failed with NTSTATUS 0x{:08x}",
+            report.start as u32
+        )));
+    }
     if report.dispatcher_result != 0 {
         return Err(Error::Other(format!(
             "WinFsp dispatcher exited with NTSTATUS 0x{:08x}",
@@ -500,13 +991,19 @@ pub(crate) mod win_pipe {
     use std::ffi::c_void;
     use std::fs::OpenOptions;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::time::Instant;
 
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
     const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
     const PIPE_WAIT: u32 = 0x0000_0000;
+    const PIPE_UNLIMITED_INSTANCES: u32 = 255;
     const INVALID_HANDLE_VALUE: isize = -1;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PIPE_BUSY: u32 = 231;
     const ERROR_PIPE_CONNECTED: u32 = 535;
+    const PIPE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+    const PIPE_NOT_FOUND_RETRY: Duration = Duration::from_millis(500);
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -521,9 +1018,52 @@ pub(crate) mod win_pipe {
             security_attrs: *const c_void,
         ) -> *mut c_void;
         fn ConnectNamedPipe(handle: *mut c_void, overlapped: *mut c_void) -> i32;
+        fn WaitNamedPipeW(name: *const u16, timeout_ms: u32) -> i32;
         fn FlushFileBuffers(handle: *mut c_void) -> i32;
         fn DisconnectNamedPipe(handle: *mut c_void) -> i32;
         fn GetLastError() -> u32;
+    }
+
+    fn create_pipe_instance(wide: &[u16]) -> Option<fs::File> {
+        let raw = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                4096,
+                4096,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if raw as isize == INVALID_HANDLE_VALUE || raw.is_null() {
+            None
+        } else {
+            // Wrap handle in File so it always closes cleanly on drop.
+            Some(unsafe { fs::File::from_raw_handle(raw) })
+        }
+    }
+
+    fn reply_and_disconnect(pipe_file: &mut fs::File, response: &str) {
+        let _ = pipe_file.write_all(response.as_bytes());
+        let _ = pipe_file.flush();
+        let raw = pipe_file.as_raw_handle();
+        unsafe {
+            FlushFileBuffers(raw);
+            DisconnectNamedPipe(raw);
+        }
+    }
+
+    fn reap_finished(handles: &mut Vec<std::thread::JoinHandle<()>>) {
+        let mut i = 0;
+        while i < handles.len() {
+            if handles[i].is_finished() {
+                let _ = handles.swap_remove(i).join();
+            } else {
+                i += 1;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -536,35 +1076,41 @@ pub(crate) mod win_pipe {
         stop_pair: &Arc<(Mutex<bool>, Condvar)>,
         stop_flag: &Arc<AtomicBool>,
         dedup_in_progress: &Arc<AtomicBool>,
+        mut pipe_ready: Option<std::sync::mpsc::Sender<()>>,
     ) {
         let wide: Vec<u16> = std::ffi::OsStr::new(pipe_name)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
         let mut active_dedup_handle: Option<std::thread::JoinHandle<()>> = None;
+        let mut cp_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+        let cp_lock = Arc::new(Mutex::new(()));
+        let mut next_pipe: Option<fs::File> = None;
 
         while !stop_flag.load(Ordering::Relaxed) {
-            let raw = unsafe {
-                CreateNamedPipeW(
-                    wide.as_ptr(),
-                    PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_BYTE | PIPE_WAIT,
-                    4,
-                    4096,
-                    4096,
-                    0,
-                    std::ptr::null(),
-                )
+            reap_finished(&mut cp_handles);
+
+            let mut pipe_file = match next_pipe.take().or_else(|| create_pipe_instance(&wide)) {
+                Some(f) => f,
+                None => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
             };
-            if raw as isize == INVALID_HANDLE_VALUE || raw.is_null() {
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
+            if let Some(tx) = pipe_ready.take() {
+                let _ = tx.send(());
             }
+            let raw = pipe_file.as_raw_handle();
             let connected = unsafe { ConnectNamedPipe(raw, std::ptr::null_mut()) } != 0
                 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
 
-            // Wrap handle in File so it always closes cleanly on drop.
-            let mut pipe_file = unsafe { fs::File::from_raw_handle(raw) };
+            // Keep a listening instance open at all times before serving or closing this one so
+            // back-to-back callers (such as `ping` immediately followed by `cp`) never see zero
+            // pipe instances (`ERROR_FILE_NOT_FOUND`) or a single busy instance (`ERROR_PIPE_BUSY`).
+            if !stop_flag.load(Ordering::Relaxed) {
+                next_pipe = create_pipe_instance(&wide);
+            }
+
             if !connected {
                 continue;
             }
@@ -583,12 +1129,7 @@ pub(crate) mod win_pipe {
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_err()
                 {
-                    let _ = pipe_file.write_all(b"ERR busy: dedup already in progress\n");
-                    let _ = pipe_file.flush();
-                    unsafe {
-                        FlushFileBuffers(raw);
-                        DisconnectNamedPipe(raw);
-                    }
+                    reply_and_disconnect(&mut pipe_file, "ERR busy: dedup already in progress\n");
                     continue;
                 }
                 if let Some(prev) = active_dedup_handle.take() {
@@ -610,7 +1151,6 @@ pub(crate) mod win_pipe {
                 let d_store = Arc::clone(store);
                 let d_adapter = Arc::clone(adapter);
                 let d_ws = ws_name.to_owned();
-                let raw_usize = raw as usize;
                 active_dedup_handle = Some(std::thread::spawn(move || {
                     let _busy_guard = busy_reset;
                     let _ = d_adapter.backend().flush();
@@ -629,13 +1169,24 @@ pub(crate) mod win_pipe {
                         ),
                         Err(e) => format!("ERR {e}\n"),
                     };
-                    let _ = pipe_file.write_all(response.as_bytes());
-                    let _ = pipe_file.flush();
-                    unsafe {
-                        let h = raw_usize as *mut c_void;
-                        FlushFileBuffers(h);
-                        DisconnectNamedPipe(h);
-                    }
+                    reply_and_disconnect(&mut pipe_file, &response);
+                }));
+                continue;
+            }
+
+            // `cp` runs INSIDE the mount process on purpose: only that process owns this
+            // workspace's dentry/inode caches and its batch-reserved `next_inode` window, so a
+            // copy performed here is immediately visible through the mount instead of hiding
+            // behind a negative dentry cache until eviction. Run it on a worker thread (serialized
+            // by `cp_lock`) so slow copies never stall `ping` / `status` / queued commands.
+            if cmd.starts_with("cp\t") {
+                let req = cmd.to_owned();
+                let c_adapter = Arc::clone(adapter);
+                let c_lock = Arc::clone(&cp_lock);
+                cp_handles.push(std::thread::spawn(move || {
+                    let _guard = c_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let response = cp_via_pipe(&c_adapter, &req);
+                    reply_and_disconnect(&mut pipe_file, &response);
                 }));
                 continue;
             }
@@ -646,11 +1197,6 @@ pub(crate) mod win_pipe {
                     let (files, dirs) = adapter.open_handle_kinds();
                     format!("OK workspace={ws_name} open_files={files} open_dirs={dirs}\n")
                 }
-                // `cp` runs INSIDE the mount process on purpose: only that process owns this
-                // workspace's dentry/inode caches and its batch-reserved `next_inode` window, so a
-                // copy performed here is immediately visible through the mount instead of hiding
-                // behind a negative dentry cache until eviction.
-                other if other.starts_with("cp\t") => cp_via_pipe(adapter, other),
                 "umount" | "umount-force" => {
                     let force = cmd == "umount-force";
                     let (open_files, _) = adapter.open_handle_kinds();
@@ -669,17 +1215,18 @@ pub(crate) mod win_pipe {
                 other => format!("ERR unknown command {other:?}\n"),
             };
 
-            let _ = pipe_file.write_all(response.as_bytes());
-            let _ = pipe_file.flush();
-            unsafe {
-                FlushFileBuffers(raw);
-                DisconnectNamedPipe(raw);
-            }
+            reply_and_disconnect(&mut pipe_file, &response);
         }
 
-        // M7: Wait for any in-flight pipe-triggered `dedup` thread to finish cleanly before
-        // `run_mount` completes unmount and drops `DedupWorkspaceBackend`.
+        // Stop accepting new clients immediately before waiting on in-flight workers.
+        drop(next_pipe);
+
+        // M7: Wait for any in-flight pipe-triggered `dedup` or `cp` threads to finish cleanly
+        // before `run_mount` completes unmount and drops `DedupWorkspaceBackend`.
         if let Some(handle) = active_dedup_handle.take() {
+            let _ = handle.join();
+        }
+        for handle in cp_handles {
             let _ = handle.join();
         }
     }
@@ -720,12 +1267,77 @@ pub(crate) mod win_pipe {
         }
     }
 
+    fn open_pipe(pipe_name: &str, retry_not_found: Duration) -> Result<fs::File> {
+        let wide: Vec<u16> = std::ffi::OsStr::new(pipe_name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let start = Instant::now();
+        let busy_deadline = start + PIPE_BUSY_TIMEOUT;
+        let not_found_deadline = start + retry_not_found;
+
+        loop {
+            match OpenOptions::new().read(true).write(true).open(pipe_name) {
+                Ok(pipe) => return Ok(pipe),
+                Err(e) => match e.raw_os_error().map(|code| code as u32) {
+                    Some(ERROR_PIPE_BUSY) => {
+                        let now = Instant::now();
+                        if now >= busy_deadline {
+                            return Err(Error::Other(format!(
+                                "connect mount pipe {pipe_name}: {e}"
+                            )));
+                        }
+                        let wait_ms = busy_deadline
+                            .saturating_duration_since(now)
+                            .as_millis()
+                            .clamp(1, 5_000) as u32;
+                        let waited = unsafe { WaitNamedPipeW(wide.as_ptr(), wait_ms) };
+                        if waited == 0 {
+                            let wait_err = unsafe { GetLastError() };
+                            if wait_err == ERROR_FILE_NOT_FOUND {
+                                if !retry_not_found.is_zero() && Instant::now() < not_found_deadline
+                                {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                    continue;
+                                }
+                                return Err(Error::Other(format!(
+                                    "connect mount pipe {pipe_name}: {e}"
+                                )));
+                            }
+                            if Instant::now() >= busy_deadline {
+                                return Err(Error::Other(format!(
+                                    "connect mount pipe {pipe_name}: {e}"
+                                )));
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    Some(ERROR_FILE_NOT_FOUND)
+                        if !retry_not_found.is_zero() && Instant::now() < not_found_deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    _ => {
+                        return Err(Error::Other(format!(
+                            "connect mount pipe {pipe_name}: {e}"
+                        )));
+                    }
+                },
+            }
+        }
+    }
+
     pub fn send_command(pipe_name: &str, cmd: &str) -> Result<String> {
-        let mut pipe = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(pipe_name)
-            .map_err(|e| Error::Other(format!("connect mount pipe {pipe_name}: {e}")))?;
+        // `ping` probes potentially stale mount records (and wakes the accept loop on shutdown),
+        // so fail immediately on ERROR_FILE_NOT_FOUND while still waiting on ERROR_PIPE_BUSY.
+        // Control commands (`dedup`, `umount`, `status`) tolerate a brief gap (e.g. against an
+        // older running mount daemon that closes its pipe between requests).
+        let retry_not_found = if cmd == "ping" {
+            Duration::ZERO
+        } else {
+            PIPE_NOT_FOUND_RETRY
+        };
+        let mut pipe = open_pipe(pipe_name, retry_not_found)?;
         pipe.write_all(format!("{cmd}\n").as_bytes())?;
         pipe.flush()?;
         let mut resp = String::new();
@@ -737,11 +1349,7 @@ pub(crate) mod win_pipe {
     /// Sends a request whose reply spans several lines and reads up to the server's `end`
     /// terminator, so a truncated reply can never be mistaken for a complete one.
     pub fn send_all_command(pipe_name: &str, cmd: &str) -> Result<String> {
-        let mut pipe = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(pipe_name)
-            .map_err(|e| Error::Other(format!("connect mount pipe {pipe_name}: {e}")))?;
+        let mut pipe = open_pipe(pipe_name, PIPE_NOT_FOUND_RETRY)?;
         pipe.write_all(format!("{cmd}\n").as_bytes())?;
         pipe.flush()?;
         let mut out = String::new();
@@ -919,6 +1527,154 @@ pub(crate) mod win_pipe {
                 )
                 .unwrap();
             assert_eq!(kept.size, 300_000);
+        }
+
+        /// Reproduces the back-to-back `ping` -> `cp` sequence from `dedupfs cp` in a tight loop
+        /// and under concurrency to verify the pipe never drops to zero instances (os error 2) or
+        /// fails with busy (os error 231).
+        #[test]
+        fn serve_pipe_handles_back_to_back_ping_and_cp_without_races() {
+            static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
+            let store_dir = temp_store("pipe_race");
+            let store = DedupStore::open(&store_dir).unwrap();
+            let backend = crate::DedupWorkspaceBackend::open(Arc::clone(&store), "ws").unwrap();
+            let ws_id = backend.ws_id();
+            let adapter: Arc<fs_winfsp::DynAdapter> =
+                Arc::new(fs_winfsp::DynAdapter::new(Box::new(backend)));
+            let stop_pair = Arc::new((Mutex::new(false), Condvar::new()));
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let dedup_in_progress = Arc::new(AtomicBool::new(false));
+            let pipe_name = format!(
+                r"\\.\pipe\dedupfs-test-race-{}-{}",
+                std::process::id(),
+                PIPE_SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+
+            let s_pipe = pipe_name.clone();
+            let s_store = Arc::clone(&store);
+            let s_adapter = Arc::clone(&adapter);
+            let s_stop_pair = Arc::clone(&stop_pair);
+            let s_stop_flag = Arc::clone(&stop_flag);
+            let s_dedup = Arc::clone(&dedup_in_progress);
+            let server = std::thread::spawn(move || {
+                serve_pipe(
+                    &s_pipe,
+                    ws_id,
+                    "ws",
+                    &s_store,
+                    &s_adapter,
+                    &s_stop_pair,
+                    &s_stop_flag,
+                    &s_dedup,
+                    Some(ready_tx),
+                );
+            });
+            ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("pipe server failed to become ready");
+
+            // 1. Tight back-to-back `ping` immediately followed by `cp` (same pattern as `dedupfs cp`).
+            for i in 0..40 {
+                let pong = send_command(&pipe_name, "ping")
+                    .unwrap_or_else(|e| panic!("ping #{i} failed: {e}"));
+                assert_eq!(pong.trim(), "OK pong");
+                let dst = format!("Copy-{i}.bin");
+                let (summary, details) =
+                    live_cp(&pipe_name, "Big.bin", &dst, crate::CopyOptions::default())
+                        .unwrap_or_else(|e| panic!("live_cp #{i} failed: {e}"));
+                assert!(summary.contains("files=1"), "copy #{i}: {summary}");
+                assert!(details.is_empty(), "copy #{i} details: {details:?}");
+            }
+
+            // 2. Concurrent callers hitting `ping`, `status`, and `live_cp` simultaneously.
+            let mut workers = Vec::new();
+            for t in 0..6 {
+                let p = pipe_name.clone();
+                workers.push(std::thread::spawn(move || {
+                    for j in 0..5 {
+                        let pong = send_command(&p, "ping")
+                            .unwrap_or_else(|e| panic!("thread {t} ping #{j} failed: {e}"));
+                        assert_eq!(pong.trim(), "OK pong");
+                        let status = send_command(&p, "status")
+                            .unwrap_or_else(|e| panic!("thread {t} status #{j} failed: {e}"));
+                        assert!(status.starts_with("OK workspace=ws "), "{status:?}");
+                        let dst = format!("Conc-{t}-{j}.bin");
+                        let (summary, _) =
+                            live_cp(&p, "Big.bin", &dst, crate::CopyOptions::default())
+                                .unwrap_or_else(|e| panic!("thread {t} cp #{j} failed: {e}"));
+                        assert!(summary.contains("files=1"), "{summary}");
+                    }
+                }));
+            }
+            for w in workers {
+                w.join().unwrap();
+            }
+
+            // Clean unmount through the pipe.
+            let reply = send_command(&pipe_name, "umount").unwrap();
+            assert_eq!(reply.trim(), "OK unmounting");
+            server.join().unwrap();
+
+            // After shutdown, `ping` fails immediately without hanging.
+            let t0 = Instant::now();
+            assert!(send_command(&pipe_name, "ping").is_err());
+            assert!(
+                t0.elapsed() < Duration::from_millis(200),
+                "ping against closed pipe took too long: {:?}",
+                t0.elapsed()
+            );
+        }
+
+        /// Client retries across a brief close-and-recreate gap (compatible with an older
+        /// already-running mount daemon that drops its sole pipe instance between requests).
+        #[test]
+        fn client_recovers_from_brief_pipe_recreate_gap() {
+            static GAP_SEQ: AtomicU64 = AtomicU64::new(1);
+            let pipe_name = format!(
+                r"\\.\pipe\dedupfs-test-gap-{}-{}",
+                std::process::id(),
+                GAP_SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let wide: Vec<u16> = std::ffi::OsStr::new(&pipe_name)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+
+            let server = std::thread::spawn(move || {
+                // First request (`ping`), then deliberately close the sole handle and sleep 25ms
+                // before recreating — guaranteeing the next client initially sees os error 2.
+                let mut first = create_pipe_instance(&wide).unwrap();
+                let _ = ready_tx.send(());
+                let raw = first.as_raw_handle();
+                assert!(
+                    unsafe { ConnectNamedPipe(raw, std::ptr::null_mut()) } != 0
+                        || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED
+                );
+                let mut line = String::new();
+                let _ = BufReader::new(&first).read_line(&mut line);
+                reply_and_disconnect(&mut first, "OK pong\n");
+                drop(first);
+
+                std::thread::sleep(Duration::from_millis(25));
+
+                let mut second = create_pipe_instance(&wide).unwrap();
+                let raw = second.as_raw_handle();
+                assert!(
+                    unsafe { ConnectNamedPipe(raw, std::ptr::null_mut()) } != 0
+                        || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED
+                );
+                line.clear();
+                let _ = BufReader::new(&second).read_line(&mut line);
+                reply_and_disconnect(&mut second, "OK files=1\nend\n");
+            });
+
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(send_command(&pipe_name, "ping").unwrap().trim(), "OK pong");
+            let reply = send_all_command(&pipe_name, "cp\t\ta\tb").unwrap();
+            assert_eq!(reply.trim(), "OK files=1");
+            server.join().unwrap();
         }
     }
 }

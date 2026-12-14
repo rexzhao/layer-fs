@@ -12,7 +12,24 @@ use std::path::Path;
 use crate::loader::{resolve_library, LoadError};
 
 /// The device name this frontend creates (`fsctl.h:52`: `winfsp` + `.Disk`), shared with the lifecycle experiment.
-pub use crate::mount::DISK_DEVICE;
+pub use crate::mount::{DISK_DEVICE, NET_DEVICE};
+
+/// Options controlling how a WinFsp volume is created and attached.
+#[derive(Clone, Debug, Default)]
+pub struct MountOptions {
+    /// WinFsp kernel metadata cache timeout in milliseconds (`0` disables caching; `u32::MAX`
+    /// (`INFINITE`) enables persistent Windows NTOS Cache Manager file data caching).
+    pub file_info_timeout_ms: u32,
+    /// Optional UNC prefix (`\server\share`). When set, the volume uses [`NET_DEVICE`] (`WinFsp.Net`)
+    /// so Windows MUP resolves `GetFinalPathNameByHandleW(VOLUME_NAME_DOS)` to `\\?\UNC\server\share\...`.
+    pub unc_prefix: Option<String>,
+    /// When `true`, skips `FspFileSystemSetMountPoint` (for pure UNC `\\server\share` mounts or
+    /// mounts exposed through a separate directory symbolic link).
+    pub no_mount_point: bool,
+    /// When `true`, sets WinFsp `PostCleanupWhenModifiedOnly` so read-only `stat`/`open`/`close`
+    /// operations skip the synchronous `IRP_MJ_CLEANUP` kernel↔user-mode IPC round trip.
+    pub post_cleanup_when_modified_only: bool,
+}
 
 /// What a read-only mount reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +173,35 @@ pub fn mount_serving_with_timeout(
     file_info_timeout_ms: u32,
     serve: impl FnOnce(&Mounted) -> Result<(), String>,
 ) -> Result<MountReport, LoadError> {
+    mount_serving_with_options(
+        library,
+        mount_point,
+        backend,
+        volume,
+        capacity,
+        &MountOptions {
+            file_info_timeout_ms,
+            ..MountOptions::default()
+        },
+        serve,
+    )
+}
+
+/// Same as [`mount_serving`], with explicit [`MountOptions`] (metadata timeout, optional `WinFsp.Net`
+/// UNC prefix, optional `FspFsctlMakeMountdev`, or mountpoint-less UNC serving).
+///
+/// # Errors
+///
+/// [`LoadError`] from the loader or a missing export.
+pub fn mount_serving_with_options(
+    library: &Path,
+    mount_point: &Path,
+    backend: crate::ops::DynOps,
+    volume: crate::abi::VolumeInfo,
+    capacity: Option<crate::callbacks::CapacitySource>,
+    options: &MountOptions,
+    serve: impl FnOnce(&Mounted) -> Result<(), String>,
+) -> Result<MountReport, LoadError> {
     // **Fail before anything is created** when the DLL cannot be resolved: a version problem must not look like a mount problem.
     resolve_library(library)?;
     platform::mount_serving(
@@ -164,7 +210,7 @@ pub fn mount_serving_with_timeout(
         backend,
         volume,
         capacity,
-        file_info_timeout_ms,
+        options,
         serve,
     )
 }
@@ -189,6 +235,7 @@ mod platform {
     type StopFn = extern "system" fn(*mut c_void);
     type DeleteFn = extern "system" fn(*mut c_void);
     type DispatcherResultFn = extern "system" fn(*mut c_void, *mut i32);
+    type RemoveMountPointFn = extern "system" fn(*mut c_void);
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -331,6 +378,7 @@ mod platform {
 
     /// `Open`: `(FSP_FILE_SYSTEM*, PWSTR FileName, UINT32 CreateOptions, UINT32 GrantedAccess, PVOID *PFileContext,
     /// FSP_FSCTL_FILE_INFO *FileInfo)` — `winfsp.h:322`.
+    /// `FileInfo` is actually `FSP_FSCTL_OPEN_FILE_INFO*` (`winfsp.h:1500`).
     unsafe extern "system" fn open_trampoline(
         file_system: *mut c_void,
         file_name: *const u16,
@@ -340,14 +388,20 @@ mod platform {
         info_out: *mut crate::abi::FileInfo,
     ) -> i32 {
         let adapter = crate::registry::mounts().get(file_system as usize);
-        // SAFETY: WinFsp's contract — a NUL-terminated name and two valid out-pointers.
+        // SAFETY: WinFsp passes an `FSP_FSCTL_OPEN_FILE_INFO*` typed as `FSP_FSCTL_FILE_INFO*` (`winfsp.h:1500`).
         unsafe {
-            crate::callbacks::open_shell(adapter.as_deref(), file_name, context_out, info_out)
+            crate::callbacks::open_shell_open_info(
+                adapter.as_deref(),
+                file_name,
+                context_out,
+                info_out.cast::<crate::abi::OpenFileInfo>(),
+            )
         }
     }
 
     /// `Create`: `(FSP_FILE_SYSTEM*, PWSTR FileName, UINT32 CreateOptions, UINT32 GrantedAccess, UINT32 FileAttributes,
     /// PSECURITY_DESCRIPTOR, UINT64 AllocationSize, PVOID *PFileContext, FSP_FSCTL_FILE_INFO*)` — `winfsp.h:291`, slot **3**.
+    /// `FileInfo` is actually `FSP_FSCTL_OPEN_FILE_INFO*` (`winfsp.h:1500`).
     unsafe extern "system" fn create_trampoline(
         file_system: *mut c_void,
         file_name: *const u16,
@@ -360,14 +414,14 @@ mod platform {
         info_out: *mut crate::abi::FileInfo,
     ) -> i32 {
         let adapter = crate::registry::mounts().get(file_system as usize);
-        // SAFETY: WinFsp's contract for this callback.
+        // SAFETY: WinFsp passes an `FSP_FSCTL_OPEN_FILE_INFO*` typed as `FSP_FSCTL_FILE_INFO*` (`winfsp.h:1500`).
         unsafe {
-            crate::callbacks::create_shell(
+            crate::callbacks::create_shell_open_info(
                 adapter.as_deref(),
                 file_name,
                 create_options,
                 context_out,
-                info_out,
+                info_out.cast::<crate::abi::OpenFileInfo>(),
             )
         }
     }
@@ -575,7 +629,13 @@ mod platform {
     ) -> i32 {
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: WinFsp's contract for this callback.
-        unsafe { crate::callbacks::cleanup_shell(adapter.as_deref(), file_context, flags) }
+        unsafe {
+            crate::callbacks::cleanup_shell_immediate_delete(
+                adapter.as_deref(),
+                file_context,
+                flags,
+            )
+        }
     }
 
     /// `GetSecurityByName`: `(FSP_FILE_SYSTEM*, PWSTR FileName, PUINT32 Attributes, PSECURITY_DESCRIPTOR,
@@ -901,9 +961,10 @@ mod platform {
         backend: crate::ops::DynOps,
         volume: crate::abi::VolumeInfo,
         capacity: Option<crate::callbacks::CapacitySource>,
-        file_info_timeout_ms: u32,
+        options: &super::MountOptions,
         serve: impl FnOnce(&super::Mounted) -> Result<(), String>,
     ) -> Result<super::MountReport, LoadError> {
+        let file_info_timeout_ms = options.file_info_timeout_ms;
         let module_path = wide(library.as_os_str());
         // SAFETY: `module_path` is NUL-terminated and outlives the call.
         let module = unsafe { LoadLibraryW(module_path.as_ptr()) };
@@ -938,6 +999,7 @@ mod platform {
             // Optional on purpose: a build without this export must still be able to mount, so its absence only costs us the
             // observation, not the function.
             let dispatcher_result_address = resolve("FspFileSystemGetDispatcherResultF").ok();
+            let remove_mount_address = resolve("FspFileSystemRemoveMountPoint").ok();
 
             // SAFETY: each address came from this module's export table and the signatures are the SDK's.
             let (create, set_mount_point, start, stop, delete) = unsafe {
@@ -956,9 +1018,23 @@ mod platform {
             params.set_sectors_per_allocation_unit(1);
             params.set_max_component_length(255);
             params.set_name_flags();
+            if options.post_cleanup_when_modified_only {
+                // Skip synchronous `IRP_MJ_CLEANUP` user-mode round trips on read-only handles
+                // (high-throughput read/pack mounts). Note: read-only handles stay tracked until
+                // `IRP_MJ_CLOSE` (or `umount --force`).
+                params.set_post_cleanup_when_modified_only();
+            }
             params.set_pass_query_directory_file_name();
+            params.set_supports_posix_unlink_rename();
             params.set_file_info_timeout(file_info_timeout_ms);
-            if file_info_timeout_ms > 0 {
+            if file_info_timeout_ms == u32::MAX {
+                // `FileInfoTimeout == INFINITE (-1)` enables full Windows NTOS Cache Manager
+                // persistent file-data caching. Keep `DirInfoTimeout` / `VolumeInfoTimeout`
+                // finite (5s) so store-level `dedupfs cp` entries remain visible promptly.
+                params.set_dir_info_timeout(5_000);
+                params.set_volume_info_timeout(5_000);
+                params.set_security_timeout(60_000);
+            } else if file_info_timeout_ms > 0 {
                 // V1 per-class kernel timeouts (`Version == 504`): enable kernel DirInfo caching,
                 // VolumeInfo caching, and long-lived Security caching (our volume SDDL is static).
                 params.set_dir_info_timeout(file_info_timeout_ms);
@@ -977,10 +1053,18 @@ mod platform {
             //
             // Leaked deliberately: this mount's lifetime is the process's (one adapter per process, see `callbacks`), and a
             // `Box::leak` is the honest way to say "this table is not owned by a scope".
+            if let Some(prefix) = options.unc_prefix.as_deref() {
+                params.set_prefix(prefix);
+            }
             let interface: &'static FileSystemInterface =
                 Box::leak(Box::new(interface_with_callbacks()));
 
-            let device = wide(std::ffi::OsStr::new(super::DISK_DEVICE));
+            let device_name = if options.unc_prefix.is_some() {
+                super::NET_DEVICE
+            } else {
+                super::DISK_DEVICE
+            };
+            let device = wide(std::ffi::OsStr::new(device_name));
             let mut file_system: *mut c_void = std::ptr::null_mut();
             // The log handle is process-wide, so it is set up **before** create or the first traces are lost.
             let debug_log = std::env::var_os("LAYER_FS_DEBUG_LOG")
@@ -1024,8 +1108,12 @@ mod platform {
             let key = file_system as usize;
             crate::registry::mounts().insert(key, std::sync::Arc::clone(&mounted_adapter));
 
-            let mount_path = wide(mount_point.as_os_str());
-            let mount_status = set_mount_point(file_system, mount_path.as_ptr());
+            let mount_status = if options.no_mount_point {
+                0
+            } else {
+                let mount_path = wide(mount_point.as_os_str());
+                set_mount_point(file_system, mount_path.as_ptr())
+            };
             // Explicit multi-thread dispatcher count (4..=16 based on CPU cores) so concurrent
             // VS Code / Unity / Explorer I/O does not queue behind 2 threads.
             let dispatcher_threads = std::thread::available_parallelism()
@@ -1050,7 +1138,16 @@ mod platform {
                 0
             };
 
-            let unmount_status = set_mount_point(file_system, std::ptr::null());
+            let unmount_status = if options.no_mount_point {
+                0
+            } else if let Some(address) = remove_mount_address {
+                // SAFETY: `FspFileSystemRemoveMountPoint` cleanly detaches drive letters and directory mounts.
+                let remove_mount: RemoveMountPointFn = unsafe { std::mem::transmute(address) };
+                remove_mount(file_system);
+                0
+            } else {
+                set_mount_point(file_system, std::ptr::null())
+            };
             stop(file_system);
             // Unregister **after `stop` and before `delete`**: a callback arriving after the stop must find no mount, and the
             // assertion below is what makes "cannot dangle" checkable rather than a comment (351).

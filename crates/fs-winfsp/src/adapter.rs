@@ -55,12 +55,25 @@ impl std::fmt::Debug for AdapterConfig {
 /// One directory entry as the callbacks see it.
 pub type ListEntry = (std::sync::Arc<[u16]>, NodeInfo);
 
+/// Number of independent handle-table shards (power of two).
+/// Every `file_id` hashes to `file_id & (HANDLE_SHARDS - 1)`, and each shard issues `HandleId`s
+/// congruent to its shard index mod `HANDLE_SHARDS`, so `open_handle`, `cleanup`, `close`,
+/// `set_delete`, and `has_open_handles` touch ONLY 1 of 32 shard mutexes in O(1).
+const HANDLE_SHARDS: usize = 32;
+const HANDLE_SHARD_MASK: usize = HANDLE_SHARDS - 1;
+
+fn new_handle_shards() -> [std::sync::Mutex<HandleTable>; HANDLE_SHARDS] {
+    std::array::from_fn(|idx| {
+        std::sync::Mutex::new(HandleTable::with_stride(idx as u64, HANDLE_SHARDS as u64))
+    })
+}
+
 /// A backend plus the handle table that gives its operations Windows handle semantics.
 pub struct Adapter<B: WorkspaceOps> {
     ops: B,
-    /// Behind a `Mutex` so every adapter method can take `    handles: HandleTable,self`: the registry holds `Arc<Adapter>` and the callbacks arrive on
-    /// several dispatcher threads at once. A `RefCell` here would be a data race with a tidy-looking API.
-    handles: std::sync::Mutex<HandleTable>,
+    /// Sharded handle tables so concurrent WinFsp dispatcher threads serving different files
+    /// never serialize behind a single global `Mutex<HandleTable>` on `Open`/`Cleanup`/`Close`.
+    handles: [std::sync::Mutex<HandleTable>; HANDLE_SHARDS],
     config: AdapterConfig,
     /// The admission gate (S3 card §3): `restore` / `switch` close it, and the three path-entering callbacks hold a ticket for their whole run.
     ///
@@ -82,7 +95,7 @@ impl<B: WorkspaceOps> std::fmt::Debug for Adapter<B> {
             .field(
                 "handles",
                 &self
-                    .handles
+                    .shard_for_file(0)
                     .lock()
                     .expect("handle table")
                     .handles_of(0)
@@ -93,11 +106,21 @@ impl<B: WorkspaceOps> std::fmt::Debug for Adapter<B> {
 }
 
 impl<B: WorkspaceOps> Adapter<B> {
+    #[inline]
+    fn shard_for_file(&self, file_id: u64) -> &std::sync::Mutex<HandleTable> {
+        &self.handles[(file_id as usize) & HANDLE_SHARD_MASK]
+    }
+
+    #[inline]
+    fn shard_for_handle(&self, handle: HandleId) -> &std::sync::Mutex<HandleTable> {
+        &self.handles[(handle.get() as usize) & HANDLE_SHARD_MASK]
+    }
+
     /// Wraps a backend. One adapter per mounted volume.
     pub fn new(ops: B) -> Self {
         Self {
             ops,
-            handles: std::sync::Mutex::new(HandleTable::new()),
+            handles: new_handle_shards(),
             config: AdapterConfig::default(),
             admission: crate::admission::Gatekeeper::new(),
             contexts: (
@@ -111,7 +134,7 @@ impl<B: WorkspaceOps> Adapter<B> {
     pub fn with_config(ops: B, config: AdapterConfig) -> Self {
         Self {
             ops,
-            handles: std::sync::Mutex::new(HandleTable::new()),
+            handles: new_handle_shards(),
             config,
             admission: crate::admission::Gatekeeper::new(),
             contexts: (
@@ -150,7 +173,10 @@ impl<B: WorkspaceOps> Adapter<B> {
     /// this answers "is a file open right now", which is the question `status.handles` reports and the one a remote `umount` refuses on (ADR-010 §7.2).
     #[must_use]
     pub fn open_handles(&self) -> usize {
-        self.handles.lock().expect("handle table").len()
+        self.handles
+            .iter()
+            .map(|shard| shard.lock().expect("handle table").len())
+            .sum()
     }
 
     /// **File** handles open on this adapter, and directory handles (S3 card §3.2).
@@ -159,13 +185,18 @@ impl<B: WorkspaceOps> Adapter<B> {
     /// would be free to forget the other half of the rule.
     #[must_use]
     pub fn open_handle_kinds(&self) -> (usize, usize) {
-        self.handles.lock().expect("handle table").handle_kinds()
+        self.handles
+            .iter()
+            .fold((0, 0), |(files, dirs), shard| {
+                let (f, d) = shard.lock().expect("handle table").handle_kinds();
+                (files + f, dirs + d)
+            })
     }
 
     /// True when at least one handle is currently open on `file_id` (O(1)).
     #[must_use]
     pub fn has_open_handles(&self, file_id: u64) -> bool {
-        self.handles
+        self.shard_for_file(file_id)
             .lock()
             .expect("handle table")
             .has_open_handles(file_id)
@@ -246,7 +277,7 @@ impl<B: WorkspaceOps> Adapter<B> {
             fs_semantics::disposition::Disposition::Open,
         ) {
             if self
-                .handles
+                .shard_for_file(existing.file_id)
                 .lock()
                 .expect("handle table")
                 .is_pending(existing.file_id)
@@ -258,12 +289,16 @@ impl<B: WorkspaceOps> Adapter<B> {
         let outcome = self
             .ops
             .create_or_open(&crate::ops::Path::new(path), disposition)?;
-        self.handles.lock().expect("handle table").remember_binding(
+        let mut table = self
+            .shard_for_file(outcome.file_id)
+            .lock()
+            .expect("handle table");
+        table.remember_binding(
             outcome.file_id,
             outcome.binding.0,
             outcome.binding.1.clone(),
         );
-        let handle = self.handles.lock().expect("handle table").open(
+        let handle = table.open(
             outcome.file_id,
             desired,
             share,
@@ -293,7 +328,7 @@ impl<B: WorkspaceOps> Adapter<B> {
         binding: Option<(u64, Vec<u8>)>,
         is_dir: bool,
     ) -> OpsResult<HandleId> {
-        let mut table = self.handles.lock().expect("handle table");
+        let mut table = self.shard_for_file(file_id).lock().expect("handle table");
         if table.is_pending(file_id) {
             return Err(OpsError::DeletePending);
         }
@@ -327,7 +362,7 @@ impl<B: WorkspaceOps> Adapter<B> {
     /// [`OpsError::NotFound`] for an unknown handle, [`OpsError::AccessDenied`] without write access.
     pub fn write(&self, handle: HandleId, offset: u64, bytes: &[u8]) -> OpsResult<usize> {
         let file_id = {
-            let table = self.handles.lock().expect("handle table");
+            let table = self.shard_for_handle(handle).lock().expect("handle table");
             let bound = table.get(handle).ok_or(OpsError::NotFound)?;
             if !bound.desired.has(fs_windows::share::Term::Write) {
                 return Err(OpsError::AccessDenied);
@@ -365,13 +400,52 @@ impl<B: WorkspaceOps> Adapter<B> {
         self.ops.set_attributes(self.file_of(handle)?, attributes)
     }
 
-    /// Marks the handle's entry delete-pending (phase one of two-phase deletion).
-    ///
-    /// # Errors
-    ///
-    /// [`OpsError::AccessDenied`] without `DELETE` access, [`OpsError::NotFound`] for an unknown handle.
-    pub fn cleanup(&self, handle: HandleId) {
-        self.handles.lock().expect("handle table").cleanup(handle);
+    /// Handles `IRP_MJ_CLEANUP` for one user handle. When this was the **last user handle** of a
+    /// delete-pending entry, performs `remove_at` synchronously (outside the table lock) and
+    /// returns `true` so subsequent `RemoveDirectory` on the parent sees the entry gone immediately.
+    pub fn cleanup(&self, handle: HandleId) -> bool {
+        let removal = {
+            let mut table = self.shard_for_handle(handle).lock().expect("handle table");
+            match table.cleanup(handle) {
+                CloseEffect::Nothing => None,
+                CloseEffect::Remove(file_id) => table
+                    .take_binding(file_id)
+                    .map(|(parent, name)| (parent, name, file_id)),
+            }
+        };
+        match removal {
+            None => false,
+            Some((parent, name, file_id)) => {
+                // Outside the table lock, matching `close()`.
+                let _ = self.ops.remove_at(parent, &name, file_id);
+                true
+            }
+        }
+    }
+
+    /// Handles `IRP_MJ_CLEANUP` with `FspCleanupDelete` from real WinFsp (`SupportsPosixUnlinkRename`):
+    /// unlinks the entry synchronously right away (even if another handle is still open, matching
+    /// `winfsp.h:370-375` and `memfs.cpp:1422`), clearing `pending` and `binding` atomically so
+    /// subsequent `Cleanup`/`Close` calls on remaining handles never double-delete.
+    pub fn cleanup_delete_now(&self, handle: HandleId) -> bool {
+        let removal = {
+            let mut table = self.shard_for_handle(handle).lock().expect("handle table");
+            let Some(file_id) = table.get(handle).map(|h| h.file_id) else {
+                return false;
+            };
+            let _ = table.cleanup(handle);
+            let binding = table.take_binding(file_id);
+            table.removed(file_id);
+            binding.map(|(parent, name)| (parent, name, file_id))
+        };
+        match removal {
+            None => false,
+            Some((parent, name, file_id)) => {
+                // Outside the table lock, matching `close()`.
+                let _ = self.ops.remove_at(parent, &name, file_id);
+                true
+            }
+        }
     }
 
     /// Marks the handle's entry delete-pending (phase one of two-phase deletion).
@@ -380,7 +454,7 @@ impl<B: WorkspaceOps> Adapter<B> {
     ///
     /// [`OpsError::AccessDenied`] without `DELETE` access, [`OpsError::NotFound`] for an unknown handle.
     pub fn set_delete(&self, handle: HandleId) -> OpsResult<()> {
-        self.handles
+        self.shard_for_handle(handle)
             .lock()
             .expect("handle table")
             .set_delete(handle)
@@ -400,7 +474,7 @@ impl<B: WorkspaceOps> Adapter<B> {
     /// [`OpsError::NotFound`] for an unknown handle or a missing binding, or whatever the backend reports.
     pub fn close(&self, handle: HandleId) -> OpsResult<()> {
         let removal = {
-            let mut table = self.handles.lock().expect("handle table");
+            let mut table = self.shard_for_handle(handle).lock().expect("handle table");
             match table.close(handle)? {
                 CloseEffect::Nothing => None,
                 CloseEffect::Remove(file_id) => {
@@ -416,7 +490,10 @@ impl<B: WorkspaceOps> Adapter<B> {
             Some((parent, name, file_id)) => {
                 // Outside the lock, deliberately.
                 self.ops.remove_at(parent, &name, file_id)?;
-                self.handles.lock().expect("handle table").removed(file_id);
+                self.shard_for_file(file_id)
+                    .lock()
+                    .expect("handle table")
+                    .removed(file_id);
                 Ok(())
             }
         }
@@ -436,17 +513,20 @@ impl<B: WorkspaceOps> Adapter<B> {
         )?;
         // The backend reports which id moved (P3-4 added that field): deriving it from the path would be guessing, and a wrong guess
         // means the binding keeps the old name, so the eventual deletion is refused by the guard.
-        self.handles.lock().expect("handle table").rebind(
-            outcome.file_id,
-            outcome.binding.0,
-            outcome.binding.1.clone(),
-        );
+        self.shard_for_file(outcome.file_id)
+            .lock()
+            .expect("handle table")
+            .rebind(
+                outcome.file_id,
+                outcome.binding.0,
+                outcome.binding.1.clone(),
+            );
         Ok(outcome)
     }
 
     fn file_of(&self, handle: HandleId) -> OpsResult<u64> {
         Ok(self
-            .handles
+            .shard_for_handle(handle)
             .lock()
             .expect("handle table")
             .get(handle)

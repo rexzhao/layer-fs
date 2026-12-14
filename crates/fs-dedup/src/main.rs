@@ -6,9 +6,9 @@
 //!   3. `DEDUPFS_STORE` environment variable
 
 use fs_dedup::{
-    request_umount, run_mount, Codec, DedupStore, ImportProgress, MountOptions, StoreConfig,
-    DEFAULT_CACHE_BYTES, DEFAULT_PACK_TARGET_BYTES, UNITY_IMPORT_EXCLUDE_PRESET,
-    UNITY_NO_DEDUP_PRESET,
+    request_umount, run_mount, spawn_daemon_mount, Codec, DedupStore, ImportProgress, MountOptions, StoreConfig,
+    DEFAULT_CACHE_BYTES, DEFAULT_PACK_TARGET_BYTES, DEFAULT_WORKSPACE,
+    UNITY_IMPORT_EXCLUDE_PRESET, UNITY_NO_DEDUP_PRESET,
 };
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -85,17 +85,17 @@ fn print_help() {
          COMMANDS:\n  \
            dedupfs init [dir] [--codec zstd1|lz4|none] [--pack-size 128M] [--exclude <pat>] [--no-dedup <pat>] [--unity-preset]\n  \
            dedupfs config [--add-exclude <pat>] [--rm-exclude <pat>] [--add-no-dedup <pat>] [--rm-no-dedup <pat>] [--unity-preset]\n  \
-           dedupfs import <source_dir> [--name <ws>] [--update] [--exclude <pat>] [--threads N]\n  \
-           dedupfs cp <src> <dst> [--ws <name>] [--into] [-k] [--allow-self]  (destination must not exist)\n  \
+           dedupfs import <source_dir> [target_path] [--name <ws>] [--to <target_path>] [--update] [--exclude <pat>] [--threads N]  (default ws: `main`)\n  \
+           dedupfs cp <src> <dst> [--ws <name>] [--into] [-k] [--allow-self]  (store-internal zero-copy; destination must not exist; default ws: `main`)\n  \
            dedupfs create <ws>\n  \
-           dedupfs clone <src_ws> <new_ws>\n  \
+           dedupfs clone [src_ws] <new_ws>  (default src_ws: `main`)\n  \
            dedupfs rm <ws>\n  \
            dedupfs list\n  \
            dedupfs stats\n  \
            dedupfs dedup [ws] [--idle 0]\n  \
            dedupfs gc [--threshold 30]\n  \
            dedupfs fsck [--fix]\n  \
-           dedupfs mount <ws> <mount_point> [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000]\n  \
+           dedupfs mount [ws] <mount_point> [-d|--daemon] [--net] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--fast-read]  (default ws: `main`)\n  \
            dedupfs umount <mount_point> [--force]"
     );
 }
@@ -191,9 +191,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .or(explicit_store)
                 .unwrap_or_else(|| PathBuf::from("."));
             let store = DedupStore::init(&store_dir, cfg)?;
+            store.create_workspace(DEFAULT_WORKSPACE)?;
             println!(
-                "initialized dedup store at {} (codec={}, pack_size={}, import_exclude={}, no_dedup={})",
+                "initialized dedup store at {} (default_ws={}, codec={}, pack_size={}, import_exclude={}, no_dedup={})",
                 store.root().display(),
+                DEFAULT_WORKSPACE,
                 store.config().codec.as_str(),
                 fmt_bytes(store.config().pack_target_bytes),
                 store.config().import_exclude.len(),
@@ -319,6 +321,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         "import" => {
             let mut ws_name: Option<String> = None;
+            let mut target_path: Option<String> = None;
             let mut update = false;
             let mut extra_excludes: Vec<String> = Vec::new();
             let mut threads = std::thread::available_parallelism()
@@ -330,6 +333,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 match args[i].as_str() {
                     "--name" => {
                         ws_name = Some(args.get(i + 1).ok_or("--name requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--to" => {
+                        target_path =
+                            Some(args.get(i + 1).ok_or("--to requires a target path")?.clone());
                         i += 2;
                     }
                     "--update" | "-u" => {
@@ -344,7 +352,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         i += 2;
                     }
-                    "--threads" => {
+                    "--threads" | "-j" => {
                         let raw = args.get(i + 1).ok_or("--threads requires a value")?;
                         threads = raw.parse::<usize>()?.max(1);
                         i += 2;
@@ -358,21 +366,57 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            if pos.len() != 1 {
+            if pos.is_empty() || pos.len() > 2 || (pos.len() == 2 && target_path.is_some()) {
                 return Err(
-                    "usage: dedupfs [--store <dir>] import <source_dir> [--name <ws>] [--update] [--exclude <pat>] [--threads N]"
+                    "usage: dedupfs [--store <dir>] import <source_dir> [target_path] [--name <ws>] [--to <target_path>] [--update] [--exclude <pat>] [--threads N]"
                         .into(),
                 );
             }
+            if pos.len() == 2 {
+                target_path = Some(pos[1].clone());
+            }
+            // Support `@<ws>:<subpath>` shorthand in `target_path`.
+            if let Some(raw_target) = target_path.clone() {
+                if let Some(rest) = raw_target.strip_prefix('@') {
+                    let Some((w, sub)) = rest.split_once(':') else {
+                        return Err(format!(
+                            "target path {raw_target:?}: `@` must be followed by `<workspace>:<path>`"
+                        )
+                        .into());
+                    };
+                    if w.is_empty() {
+                        return Err(
+                            format!("target path {raw_target:?}: workspace name is empty").into(),
+                        );
+                    }
+                    if let Some(ref explicit_ws) = ws_name {
+                        if explicit_ws != w {
+                            return Err(format!(
+                                "conflicting workspace names: --name {explicit_ws:?} vs @{w}:..."
+                            )
+                            .into());
+                        }
+                    } else {
+                        ws_name = Some(w.to_owned());
+                    }
+                    target_path = if sub.is_empty() {
+                        None
+                    } else {
+                        Some(sub.to_owned())
+                    };
+                }
+            }
+
             let store_dir = discover_store(explicit_store.as_deref())?;
             let src_path = PathBuf::from(&pos[0]);
-            let ws = ws_name.unwrap_or_else(|| {
-                src_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "default".to_owned())
-            });
             let store = DedupStore::open(&store_dir)?;
+            let ws = match ws_name {
+                Some(w) => w,
+                None if target_path.is_some() || update => store
+                    .resolve_default_workspace()
+                    .unwrap_or_else(|_| DEFAULT_WORKSPACE.to_owned()),
+                None => DEFAULT_WORKSPACE.to_owned(),
+            };
             let start = Instant::now();
             let cb = Box::new(move |p: ImportProgress| {
                 let secs = start.elapsed().as_secs_f64().max(0.001);
@@ -404,18 +448,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             });
-            let sum = store.import_dir_with_options(
+            let sum = store.import_dir_to_path(
                 &src_path,
                 &ws,
+                target_path.as_deref(),
                 threads,
                 &extra_excludes,
                 update,
                 Some(cb),
             )?;
+            let target_label = match target_path.as_deref() {
+                Some(sub) => format!("`{}:{sub}`", sum.workspace),
+                None => format!("`{}`", sum.workspace),
+            };
             if update {
                 println!(
-                    "updated `{}` (ws_id={}): {} files (unchanged={}, updated={}, added={}, removed={}, excluded={}), {} dirs, {} logical -> {} new unique ({} stored, {} hot-DB pinned, {} errors) in {:.1}s",
-                    sum.workspace,
+                    "updated {target_label} (ws_id={}): {} files (unchanged={}, updated={}, added={}, removed={}, excluded={}), {} dirs, {} logical -> {} new unique ({} stored, {} hot-DB pinned, {} errors) in {:.1}s",
                     sum.ws_id,
                     sum.files,
                     sum.unchanged_files,
@@ -433,8 +481,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
             } else {
                 println!(
-                    "imported `{}` (ws_id={}): {} files (excluded={}), {} dirs, {} logical -> {} new unique ({} stored, {} hot-DB pinned, {} errors) in {:.1}s ({:.0} MB/s)",
-                    sum.workspace,
+                    "imported {target_label} (ws_id={}): {} files (excluded={}), {} dirs, {} logical -> {} new unique ({} stored, {} hot-DB pinned, {} errors) in {:.1}s ({:.0} MB/s)",
                     sum.ws_id,
                     sum.files,
                     sum.excluded_entries,
@@ -450,14 +497,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "clone" => {
-            if args.len() != 3 {
-                return Err("usage: dedupfs [--store <dir>] clone <src_ws> <new_ws>".into());
+            if args.len() != 2 && args.len() != 3 {
+                return Err("usage: dedupfs [--store <dir>] clone [src_ws] <new_ws>".into());
             }
             let store_dir = discover_store(explicit_store.as_deref())?;
-            let (src_ws, new_ws) = (args[1].as_str(), args[2].as_str());
             let store = DedupStore::open(&store_dir)?;
+            let (src_ws, new_ws) = if args.len() == 2 {
+                (store.resolve_default_workspace()?, args[1].clone())
+            } else {
+                (args[1].clone(), args[2].clone())
+            };
             let t0 = Instant::now();
-            let ws_id = store.clone_workspace(src_ws, new_ws)?;
+            let ws_id = store.clone_workspace(&src_ws, &new_ws)?;
             println!(
                 "cloned `{src_ws}` -> `{new_ws}` (ws_id={ws_id}) in {:.2}s (0 bytes copied)",
                 t0.elapsed().as_secs_f64()
@@ -519,7 +570,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             if pos.len() != 2 {
-                return Err("usage: dedupfs [--store <dir>] cp [--ws <name>] [-n|--no-clobber] [--into] \
+                return Err("usage: dedupfs [--store <dir>] cp [--ws <name>] [--into] \
                      [-k|--keep-going] [--allow-self] <src> <dst>"
                     .into());
             }
@@ -532,9 +583,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .filter_map(|p| p.strip_prefix('@'))
                 .filter_map(|rest| rest.split_once(':').map(|(ws, _)| ws))
                 .collect();
-            if let Some((mount_point, mounted_ws, pipe)) =
-                fs_dedup::mount::active_mount_info_for_store(&store_dir)
-            {
+            let mut active_pipe = fs_dedup::mount::active_mount_info_for_store(&store_dir);
+            if active_pipe.is_none() {
+                if let Some(mp) = fs_dedup::mount::has_active_mount_lock(&store_dir) {
+                    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+                    while Instant::now() < deadline {
+                        if let Some(info) =
+                            fs_dedup::mount::active_mount_info_for_store(&store_dir)
+                        {
+                            active_pipe = Some(info);
+                            break;
+                        }
+                        if fs_dedup::mount::has_active_mount_lock(&store_dir).is_none() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    if active_pipe.is_none()
+                        && fs_dedup::mount::has_active_mount_lock(&store_dir).is_some()
+                    {
+                        return Err(format!(
+                            "mount at {mp} is active but its control pipe did not respond; retry `cp` shortly"
+                        )
+                        .into());
+                    }
+                }
+            }
+            if let Some((mount_point, mounted_ws, pipe)) = active_pipe {
                 if named.iter().all(|w| *w == mounted_ws.as_str()) {
                     let t0 = Instant::now();
                     let (summary, details) = fs_dedup::mount::live_cp(
@@ -557,9 +632,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let store = DedupStore::open(&store_dir)?;
-            let backend = fs_dedup::DedupWorkspaceBackend::open(store, &ws.ok_or(
-                "no workspace given; pass `--ws <name>` or write `@<ws>:<path>` for each path",
-            )?)?;
+            let resolved_ws = match ws {
+                Some(w) => w,
+                None => match named.first() {
+                    Some(w) => (*w).to_owned(),
+                    None => store.resolve_default_workspace()?,
+                },
+            };
+            let backend = fs_dedup::DedupWorkspaceBackend::open(store, &resolved_ws)?;
             let t0 = Instant::now();
             let summary = backend.copy_tree(pos[0].as_str(), pos[1].as_str(), opts)?;
             println!(
@@ -810,11 +890,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 dedup_interval_secs: 60,
                 dedup_idle_secs: 30,
                 info_timeout_ms: 5000,
+                post_cleanup_when_modified_only: false,
+                net: false,
+                unc_prefix: None,
             };
+            let mut daemon = false;
             let mut pos: Vec<String> = Vec::new();
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "-d" | "--daemon" | "--detach" => {
+                        daemon = true;
+                        i += 1;
+                    }
+                    "--net" => {
+                        opts.net = true;
+                        i += 1;
+                    }
+                    "--fast-read" => {
+                        opts.info_timeout_ms = u32::MAX;
+                        opts.post_cleanup_when_modified_only = true;
+                        i += 1;
+                    }
+                    "--post-cleanup-modified-only" => {
+                        opts.post_cleanup_when_modified_only = true;
+                        i += 1;
+                    }
+                    "--unc" => {
+                        let raw = args.get(i + 1).ok_or("--unc requires \\server\\share")?;
+                        opts.net = true;
+                        opts.unc_prefix = Some(raw.clone());
+                        i += 2;
+                    }
                     "--cache" => {
                         let raw = args.get(i + 1).ok_or("--cache requires a size")?;
                         opts.cache_bytes = parse_size(raw)? as usize;
@@ -831,10 +938,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         i += 2;
                     }
                     "--info-timeout" => {
-                        opts.info_timeout_ms = args
+                        let raw = args
                             .get(i + 1)
-                            .ok_or("--info-timeout requires milliseconds")?
-                            .parse()?;
+                            .ok_or("--info-timeout requires milliseconds or `infinite`")?;
+                        opts.info_timeout_ms = if raw.eq_ignore_ascii_case("infinite")
+                            || raw.eq_ignore_ascii_case("inf")
+                            || raw == "-1"
+                        {
+                            u32::MAX
+                        } else {
+                            raw.parse()?
+                        };
                         i += 2;
                     }
                     other if other.starts_with('-') => {
@@ -846,16 +960,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            if pos.len() != 2 {
+            if pos.len() != 1 && pos.len() != 2 {
                 return Err(
-                    "usage: dedupfs [--store <dir>] mount <ws> <mount_point> [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000]"
+                    "usage: dedupfs [--store <dir>] mount [ws] <mount_point> [-d|--daemon] [--net] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--fast-read] [--post-cleanup-modified-only]"
                         .into(),
                 );
             }
             let store_dir = discover_store(explicit_store.as_deref())?;
-            let (ws, mount_point) = (pos[0].as_str(), PathBuf::from(&pos[1]));
+            let (ws, mount_point) = if pos.len() == 1 {
+                let resolved = {
+                    let store = DedupStore::open(&store_dir)?;
+                    store.ensure_default_workspace()?
+                };
+                (resolved, PathBuf::from(&pos[0]))
+            } else {
+                (pos[0].clone(), PathBuf::from(&pos[1]))
+            };
             let _ = DEFAULT_PACK_TARGET_BYTES;
-            run_mount(&store_dir, ws, &mount_point, opts)?;
+            if daemon {
+                let summary = spawn_daemon_mount(&store_dir, &ws, &mount_point, &opts)?;
+                println!("{summary}");
+            } else {
+                run_mount(&store_dir, &ws, &mount_point, opts)?;
+            }
         }
         "umount" => {
             let mount_point = args

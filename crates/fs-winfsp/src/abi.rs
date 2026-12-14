@@ -46,6 +46,22 @@ impl FileInfo {
     }
 }
 
+/// `FSP_FSCTL_OPEN_FILE_INFO` — `fsctl.h:293-298`.
+///
+/// The real buffer type WinFsp passes to `Open` and `Create` (`winfsp.h:1500-1541`): a leading
+/// [`FileInfo`] followed by a caller-allocated UTF-16 `normalized_name` buffer and its byte
+/// capacity/length `normalized_name_size` (without trailing NUL).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OpenFileInfo {
+    /// `fsctl.h:295`
+    pub file_info: FileInfo,
+    /// `fsctl.h:296` — pointer to WinFsp's UTF-16 output buffer (may be null).
+    pub normalized_name: *mut u16,
+    /// `fsctl.h:297` — buffer capacity on entry, written byte length (no NUL) on return.
+    pub normalized_name_size: u16,
+}
+
 /// `FSP_FSCTL_VOLUME_INFO` — `fsctl.h:270-275`, SDK assertion at `fsctl.h:276` (`88 == sizeof(...)`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -277,12 +293,31 @@ impl VolumeParams {
         self.or_u32(36, flags);
     }
 
+    /// `PostCleanupWhenModifiedOnly:1` (`fsctl.h:219`, bit 10 at offset 36): tells the WinFsp
+    /// kernel FSD to skip posting `IRP_MJ_CLEANUP` to user mode unless the handle modified or
+    /// marked the entry for deletion, avoiding a kernel↔user-mode round trip on every read-only
+    /// directory enumeration, file read, and metadata lookup.
+    pub fn set_post_cleanup_when_modified_only(&mut self) {
+        const POST_CLEANUP_WHEN_MODIFIED_ONLY: u32 = 1 << 10;
+        self.or_u32(36, POST_CLEANUP_WHEN_MODIFIED_ONLY);
+    }
+
     /// `PassQueryDirectoryFileName:1` (`fsctl.h:220`, bit 13 at offset 36): tells WinFsp to call
     /// `GetDirInfoByName` (slot 24) for single-file `FindFirstFile` lookups instead of enumerating
     /// the entire parent directory via `ReadDirectory`.
     pub fn set_pass_query_directory_file_name(&mut self) {
         const PASS_QUERY_DIRECTORY_FILE_NAME: u32 = 1 << 13;
         self.or_u32(36, PASS_QUERY_DIRECTORY_FILE_NAME);
+    }
+
+    /// `SupportsPosixUnlinkRename:1` (`fsctl.h:234`, bit 29 at offset 36): enables Windows 10/11
+    /// `FILE_DISPOSITION_POSIX_SEMANTICS` so deleting a file or empty subdirectory unlinks it
+    /// immediately during `Cleanup(FspCleanupDelete)` even when another handle (e.g. a concurrent
+    /// enumerator or antivirus/DLP scanner) is still open, matching native NTFS behavior so
+    /// recursive `Remove-Item` / `rmdir /s` succeeds in a single pass.
+    pub fn set_supports_posix_unlink_rename(&mut self) {
+        const SUPPORTS_POSIX_UNLINK_RENAME: u32 = 1 << 29;
+        self.or_u32(36, SUPPORTS_POSIX_UNLINK_RENAME);
     }
 
     /// `UINT32 FileInfoTimeout` — `fsctl.h:204`. Zero disables metadata caching, which is what a workspace wants: the overlay is the only source

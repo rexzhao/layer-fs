@@ -89,31 +89,66 @@ pub unsafe fn read_directory_shell(
         return NOT_IMPLEMENTED;
     };
     let context_id = context as usize as u64;
-    // Cache the sorted directory snapshot on the open directory handle (`Shared::dir_snapshot`):
-    // - On the first page (`marker.is_null()`), compute a fresh snapshot once and cache it.
-    // - On pages 2..N (`!marker.is_null()`), reuse the cached `Arc<Vec<ListEntry>>` in O(1)
-    //   instead of re-scanning and re-sorting the entire directory on every 16 KiB WinFsp page!
-    let entries: std::sync::Arc<Vec<ListEntry>> = match adapter {
-        Some(adapter) => {
-            if !marker.is_null() {
-                if let Some(cached) = cached_dir_snapshot(context_id) {
-                    cached
-                } else {
-                    let fresh = list_entries(adapter, entry.file_id);
-                    store_dir_snapshot(context_id, std::sync::Arc::clone(&fresh));
-                    fresh
-                }
-            } else {
-                let fresh = list_entries(adapter, entry.file_id);
-                store_dir_snapshot(context_id, std::sync::Arc::clone(&fresh));
-                fresh
-            }
-        }
+    let Some(adapter) = adapter else {
         // No mount: an empty page. A miss must never fall back to another mount's listing (352).
-        None => std::sync::Arc::new(Vec::new()),
+        if !bytes_transferred.is_null() {
+            // SAFETY: writable out-pointer per WinFsp's contract.
+            unsafe { std::ptr::write(bytes_transferred, 0) };
+        }
+        return 0;
     };
+
+    // Zero-allocation fast path for first page (`marker.is_null()`): stream directly from the
+    // backend's warm directory cache into WinFsp's output buffer with EOF sentinel, avoiding
+    // intermediate `Vec`/`Arc` allocations and `dir_snapshot` shard write locks.
+    if marker.is_null() {
+        // SAFETY: `buffer` is valid for `length` bytes per the caller's contract.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), length as usize) };
+        let mut out = crate::dir_buffer::DirBuffer::new(bytes);
+        if let Ok(Some(_)) = adapter
+            .backend()
+            .try_fill_dir_first_page(entry.file_id, &mut out)
+        {
+            if !bytes_transferred.is_null() {
+                // SAFETY: writable out-pointer per WinFsp's contract.
+                unsafe {
+                    std::ptr::write(
+                        bytes_transferred,
+                        u32::try_from(out.written()).unwrap_or(u32::MAX),
+                    )
+                };
+            }
+            return 0;
+        }
+    }
+
+    // Cache the sorted directory snapshot on the open directory handle (`Shared::dir_snapshot`):
+    // - On the first page (`marker.is_null()`), only store the snapshot if the listing did not
+    //   finish with an EOF sentinel on page 1 (single-page directories never need a page 2).
+    // - On pages 2..N (`!marker.is_null()`), reuse the cached `Arc<Vec<ListEntry>>` in O(1)
+    //   instead of re-scanning and re-sorting the entire directory on every WinFsp page!
+    if !marker.is_null() {
+        let entries = if let Some(cached) = cached_dir_snapshot(context_id) {
+            cached
+        } else {
+            let fresh = list_entries(adapter, entry.file_id);
+            store_dir_snapshot(context_id, std::sync::Arc::clone(&fresh));
+            fresh
+        };
+        // SAFETY: the caller's contract covers every pointer handed through.
+        let (status, _) =
+            unsafe { read_directory_from_inner(&entries, buffer, marker, length, bytes_transferred) };
+        return status;
+    }
+
+    let fresh = list_entries(adapter, entry.file_id);
     // SAFETY: the caller's contract covers every pointer handed through.
-    unsafe { read_directory_from(&entries, buffer, marker, length, bytes_transferred) }
+    let (status, eof_written) =
+        unsafe { read_directory_from_inner(&fresh, buffer, marker, length, bytes_transferred) };
+    if !eof_written {
+        store_dir_snapshot(context_id, fresh);
+    }
+    status
 }
 
 /// One directory as `Arc<Vec<ListEntry>>`, fetched via the backend's cached UTF-16 listing (N7).
@@ -204,6 +239,24 @@ pub unsafe fn read_directory_from(
     length: u32,
     bytes_transferred: *mut u32,
 ) -> i32 {
+    // SAFETY: caller upholds the pointer contract of `read_directory_from_inner`.
+    let (status, _) =
+        unsafe { read_directory_from_inner(entries, buffer, marker, length, bytes_transferred) };
+    status
+}
+
+/// Core `ReadDirectory` packer returning `(status, finished_with_eof)`.
+///
+/// # Safety
+///
+/// Same contract as [`read_directory_from`].
+unsafe fn read_directory_from_inner(
+    entries: &[ListEntry],
+    buffer: *mut c_void,
+    marker: *const u16,
+    length: u32,
+    bytes_transferred: *mut u32,
+) -> (i32, bool) {
     // A non-null marker means the caller wants to resume after that name; we index by position, so translate it.
     // If the marker entry was deleted mid-enumeration, advance to the first real child strictly greater than it
     // (skipping synthesized leading `.` and `..` so names like `!foo` < `.` never loop back to `.`).
@@ -239,11 +292,13 @@ pub unsafe fn read_directory_from(
     // SAFETY: `buffer` is valid for `length` bytes per the caller's contract.
     let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), length as usize) };
     let mut out = crate::dir_buffer::DirBuffer::new(bytes);
+    let mut completed_all = true;
     for (name, info) in entries.iter().skip(start) {
         match crate::file_info::file_info(info) {
             Ok(record) => {
                 if !out.push(name, &record) {
                     // The next record does not fit: stop with the complete ones, which is what WinFsp expects.
+                    completed_all = false;
                     break;
                 }
             }
@@ -251,6 +306,13 @@ pub unsafe fn read_directory_from(
             Err(_) => continue,
         }
     }
+    // Append WinFsp's 2-byte EOF sentinel (`Size == 0`) when all remaining entries fit on this page
+    // so the kernel FSD returns `STATUS_NO_MORE_FILES` directly without a redundant second callback.
+    let eof_written = if completed_all && out.written() > 0 {
+        out.push_eof()
+    } else {
+        completed_all
+    };
     // The count is the **only** way the OS learns that entries were produced: without it a perfectly filled buffer reads as an
     // empty directory (which is exactly what `dir Z:` showed while the chain itself was green).
     if !bytes_transferred.is_null() {
@@ -262,7 +324,7 @@ pub unsafe fn read_directory_from(
             )
         };
     }
-    0
+    (0, eof_written)
 }
 /// The `GetVolumeInfo` body: writes the configured `VolumeInfo` into the caller's buffer.
 ///
@@ -1109,7 +1171,74 @@ pub unsafe fn open_shell(
             false,
             context_out,
             info_out,
+            None,
         )
+    }
+}
+
+/// Same as [`open_shell`], for real WinFsp `Open` trampolines where `info_out` points to a full
+/// [`crate::abi::OpenFileInfo`] so `NormalizedName` is populated with exact original case.
+///
+/// # Safety
+///
+/// `file_name` must be NUL-terminated; `context_out` and `open_info_out` must be valid for writes
+/// of a pointer and an [`crate::abi::OpenFileInfo`] (with `normalized_name` valid for
+/// `normalized_name_size` bytes when non-null).
+pub unsafe fn open_shell_open_info(
+    adapter: Option<&crate::DynAdapter>,
+    file_name: *const u16,
+    context_out: *mut *mut c_void,
+    open_info_out: *mut crate::abi::OpenFileInfo,
+) -> i32 {
+    if open_info_out.is_null() {
+        return OURS_INVALID_PARAMETER;
+    }
+    // SAFETY: `FileInfo` is the first field at offset 0 of `OpenFileInfo`.
+    unsafe {
+        open_like(
+            adapter,
+            file_name,
+            fs_semantics::disposition::Disposition::Open,
+            false,
+            false,
+            context_out,
+            std::ptr::addr_of_mut!((*open_info_out).file_info),
+            Some(open_info_out),
+        )
+    }
+}
+
+/// Writes `normalized` (a Windows backslash path such as `\` or `\.git\worktrees\foo`) into
+/// WinFsp's `FSP_FSCTL_OPEN_FILE_INFO::NormalizedName` buffer without a trailing NUL
+/// (`winfsp.h:1522-1527`).
+///
+/// # Safety
+///
+/// `open_info_out` must point to a valid WinFsp `FSP_FSCTL_OPEN_FILE_INFO` whose `normalized_name`
+/// pointer (when non-null) is writable for `normalized_name_size` bytes.
+unsafe fn write_normalized_name(
+    open_info_out: *mut crate::abi::OpenFileInfo,
+    normalized: &str,
+) {
+    // SAFETY: caller guarantees `open_info_out` is a valid WinFsp `OpenFileInfo`.
+    let (buf_ptr, cap_bytes) = unsafe {
+        (
+            (*open_info_out).normalized_name,
+            usize::from((*open_info_out).normalized_name_size),
+        )
+    };
+    if buf_ptr.is_null() || cap_bytes == 0 {
+        return;
+    }
+    let units: Vec<u16> = normalized.encode_utf16().collect();
+    let byte_len = units.len().saturating_mul(2);
+    if byte_len == 0 || byte_len > cap_bytes || byte_len > usize::from(u16::MAX) {
+        return;
+    }
+    // SAFETY: `buf_ptr` is valid for `cap_bytes >= units.len() * 2` bytes; WinFsp expects no NUL.
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), buf_ptr, units.len());
+        (*open_info_out).normalized_name_size = byte_len as u16;
     }
 }
 
@@ -1122,6 +1251,7 @@ pub unsafe fn open_shell(
 /// # Safety
 ///
 /// `file_name` must be NUL-terminated; `context_out` and `info_out` must be valid for writes of a pointer and a `FileInfo`.
+#[allow(clippy::too_many_arguments)]
 unsafe fn open_like(
     adapter: Option<&crate::DynAdapter>,
     file_name: *const u16,
@@ -1130,6 +1260,7 @@ unsafe fn open_like(
     expects_file: bool,
     context_out: *mut *mut c_void,
     info_out: *mut FileInfo,
+    open_info_out: Option<*mut crate::abi::OpenFileInfo>,
 ) -> i32 {
     OPEN_ENTRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if file_name.is_null() || context_out.is_null() || info_out.is_null() {
@@ -1160,14 +1291,28 @@ unsafe fn open_like(
         (false, true) => crate::ops::OpenTarget::FileOnly,
         (false, false) => crate::ops::OpenTarget::Any,
     };
-    let outcome = match adapter
-        .backend()
-        .open_entry(&crate::ops::Path::new(path.as_bytes()), disposition, target)
-    {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            OPEN_EXITS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return crate::error::to_status_of(&err).code() as i32;
+    let (outcome, normalized_name) = if open_info_out.is_some() {
+        match adapter.backend().open_entry_normalized(
+            &crate::ops::Path::new(path.as_bytes()),
+            disposition,
+            target,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                OPEN_EXITS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return crate::error::to_status_of(&err).code() as i32;
+            }
+        }
+    } else {
+        match adapter
+            .backend()
+            .open_entry(&crate::ops::Path::new(path.as_bytes()), disposition, target)
+        {
+            Ok(outcome) => (outcome, None),
+            Err(err) => {
+                OPEN_EXITS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return crate::error::to_status_of(&err).code() as i32;
+            }
         }
     };
     let file_id = outcome.file_id;
@@ -1204,6 +1349,9 @@ unsafe fn open_like(
     unsafe {
         std::ptr::write(context_out, context.cast::<c_void>());
         std::ptr::write(info_out, record);
+        if let (Some(open_info), Some(ref norm)) = (open_info_out, normalized_name) {
+            write_normalized_name(open_info, norm);
+        }
     }
     0
 }
@@ -1249,6 +1397,45 @@ pub unsafe fn create_shell(
             expects_file,
             context_out,
             info_out,
+            None,
+        )
+    }
+}
+
+/// Same as [`create_shell`], for real WinFsp `Create` trampolines where `open_info_out` points to
+/// a full [`crate::abi::OpenFileInfo`] so `NormalizedName` is populated with exact original case.
+///
+/// # Safety
+///
+/// Same contract as [`open_shell_open_info`].
+pub unsafe fn create_shell_open_info(
+    adapter: Option<&crate::DynAdapter>,
+    file_name: *const u16,
+    create_options: u32,
+    context_out: *mut *mut c_void,
+    open_info_out: *mut crate::abi::OpenFileInfo,
+) -> i32 {
+    CREATE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if open_info_out.is_null() {
+        return OURS_INVALID_PARAMETER;
+    }
+    let parts = split_create_options(create_options);
+    let Some(disposition) = parts.disposition else {
+        return NOT_IMPLEMENTED;
+    };
+    let wants_directory = parts.options & FILE_DIRECTORY_FILE != 0;
+    let expects_file = parts.options & FILE_NON_DIRECTORY_FILE != 0;
+    // SAFETY: `FileInfo` is at offset 0 of `OpenFileInfo`.
+    unsafe {
+        open_like(
+            adapter,
+            file_name,
+            disposition,
+            wants_directory,
+            expects_file,
+            context_out,
+            std::ptr::addr_of_mut!((*open_info_out).file_info),
+            Some(open_info_out),
         )
     }
 }
@@ -1548,11 +1735,52 @@ pub unsafe fn cleanup_shell(
     } else {
         0
     };
-    adapter.cleanup(entry.handle);
-    if flags & FSP_CLEANUP_DELETE == 0 {
+    let removed = adapter.cleanup(entry.handle);
+    if !removed && flags & FSP_CLEANUP_DELETE == 0 {
         let _ = adapter.backend().on_cleanup(entry.file_id);
     }
     status
+}
+
+/// Real-WinFsp `Cleanup` shell (`mounted.rs::cleanup_trampoline`): under `SupportsPosixUnlinkRename`
+/// (`fsctl.h:234`, `winfsp.h:370-375`), `FSP_CLEANUP_DELETE` unlinks the entry synchronously in
+/// `Cleanup` even when another handle (such as an enumerator or AV/DLP filter) is still open.
+///
+/// # Safety
+///
+/// Same contract as [`cleanup_shell`].
+pub unsafe fn cleanup_shell_immediate_delete(
+    adapter: Option<&crate::DynAdapter>,
+    context: *const c_void,
+    flags: u32,
+) -> i32 {
+    CLEANUP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if context.is_null() {
+        return OURS_INVALID_PARAMETER;
+    }
+    let Some(entry) = entry_of(context) else {
+        return if flags & FSP_CLEANUP_DELETE == 0 {
+            0
+        } else {
+            NOT_IMPLEMENTED
+        };
+    };
+    let Some(adapter) = adapter else {
+        return if flags & FSP_CLEANUP_DELETE == 0 {
+            0
+        } else {
+            NOT_IMPLEMENTED
+        };
+    };
+    if flags & FSP_CLEANUP_DELETE != 0 {
+        let _ = adapter.cleanup_delete_now(entry.handle);
+        return 0;
+    }
+    let removed = adapter.cleanup(entry.handle);
+    if !removed {
+        let _ = adapter.backend().on_cleanup(entry.file_id);
+    }
+    0
 }
 
 /// How many times `Cleanup` was entered.

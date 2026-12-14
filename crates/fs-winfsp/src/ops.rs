@@ -729,6 +729,70 @@ pub trait WorkspaceOps {
             Err(err) => Err(err),
         }
     }
+
+    /// Same as [`open_entry`], also returning the canonical stored path (leading `\`,
+    /// backslash-separated, preserving each component's exact original case) for WinFsp's
+    /// `FSP_FSCTL_OPEN_FILE_INFO::NormalizedName`.
+    ///
+    /// Default implementation delegates to [`open_entry`] and builds a backslash path preserving
+    /// the requested parent components and replacing the leaf with `outcome.binding.1` when
+    /// non-empty. Backends with a full dentry cache override this to normalize every path segment
+    /// in one walk.
+    ///
+    /// # Errors
+    ///
+    /// Same error mapping as [`open_entry`].
+    fn open_entry_normalized(
+        &self,
+        path: &Path<'_>,
+        disposition: Disposition,
+        target: OpenTarget,
+    ) -> OpsResult<(OpenOutcome, Option<String>)> {
+        let outcome = self.open_entry(path, disposition, target)?;
+        let norm = default_normalized_windows_path(path, &outcome.binding.1);
+        Ok((outcome, Some(norm)))
+    }
+
+    /// Optional zero-allocation fast path for the first page (`marker == NULL`) of `ReadDirectory`:
+    /// streams a warm cached directory directly into `out` (appending WinFsp's 2-byte EOF sentinel
+    /// when all entries fit) without allocating an intermediate `DirListingUtf16`.
+    ///
+    /// Returns:
+    /// - `Ok(Some(true))` if the full directory (plus EOF sentinel when non-empty) was written,
+    /// - `Ok(Some(false))` if page 1 filled `out` cleanly and more entries remain for page 2,
+    /// - `Ok(None)` if the backend has no warm fast-path listing (caller falls back to
+    ///   [`Self::read_dir_utf16_cached`]; `out` must be left reset to 0 bytes written).
+    fn try_fill_dir_first_page(
+        &self,
+        _dir_id: u64,
+        _out: &mut crate::dir_buffer::DirBuffer<'_>,
+    ) -> OpsResult<Option<bool>> {
+        Ok(None)
+    }
+}
+
+/// Builds a canonical Windows backslash path (`\` for root, `\a\b\leaf` otherwise) from the
+/// requested [`Path`] and the backend's stored leaf name bytes.
+#[must_use]
+pub fn default_normalized_windows_path(path: &Path<'_>, leaf_stored: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(path.display());
+    let parts: Vec<&str> = raw
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return "\\".to_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    for (idx, part) in parts.iter().enumerate() {
+        out.push('\\');
+        if idx + 1 == parts.len() && !leaf_stored.is_empty() {
+            out.push_str(&String::from_utf8_lossy(leaf_stored));
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
 }
 
 /// A boxed backend is a backend: the mount entry point does not know which concrete type it was given, and saying so once here
@@ -865,8 +929,143 @@ impl WorkspaceOps for Box<dyn WorkspaceOps + Send + Sync> {
         (**self).lookup_child_info(parent_id, name)
     }
 
+    fn open_entry_normalized(
+        &self,
+        path: &Path<'_>,
+        disposition: Disposition,
+        target: OpenTarget,
+    ) -> OpsResult<(OpenOutcome, Option<String>)> {
+        (**self).open_entry_normalized(path, disposition, target)
+    }
+
     fn read_dir_utf16_cached(&self, dir_id: u64) -> OpsResult<DirListingUtf16> {
         (**self).read_dir_utf16_cached(dir_id)
+    }
+
+    fn try_fill_dir_first_page(
+        &self,
+        dir_id: u64,
+        out: &mut crate::dir_buffer::DirBuffer<'_>,
+    ) -> OpsResult<Option<bool>> {
+        (**self).try_fill_dir_first_page(dir_id, out)
+    }
+}
+
+impl<T: WorkspaceOps + Send + Sync + ?Sized> WorkspaceOps for std::sync::Arc<T> {
+    fn create_or_open(&self, path: &Path<'_>, disposition: Disposition) -> OpsResult<OpenOutcome> {
+        (**self).create_or_open(path, disposition)
+    }
+    fn mkdir(&self, path: &Path<'_>) -> OpsResult<u64> {
+        (**self).mkdir(path)
+    }
+    fn open_dir(&self, path: &Path<'_>) -> OpsResult<u64> {
+        (**self).open_dir(path)
+    }
+    fn dir_binding(&self, path: &Path<'_>) -> Option<DirOutcome> {
+        (**self).dir_binding(path)
+    }
+    fn read(&self, file_id: u64, offset: u64, len: usize) -> OpsResult<Vec<u8>> {
+        (**self).read(file_id, offset, len)
+    }
+    fn write(&self, file_id: u64, offset: u64, bytes: &[u8]) -> OpsResult<usize> {
+        (**self).write(file_id, offset, bytes)
+    }
+    fn set_size(&self, file_id: u64, len: u64) -> OpsResult<()> {
+        (**self).set_size(file_id, len)
+    }
+    fn read_dir(&self, dir_id: u64) -> OpsResult<Vec<DirEntry>> {
+        (**self).read_dir(dir_id)
+    }
+    fn get_info(&self, file_id: u64) -> OpsResult<NodeInfo> {
+        (**self).get_info(file_id)
+    }
+    fn set_times(
+        &self,
+        file_id: u64,
+        accessed: Option<i64>,
+        written: Option<i64>,
+        changed: Option<i64>,
+        created: Option<i64>,
+    ) -> OpsResult<()> {
+        (**self).set_times(file_id, accessed, written, changed, created)
+    }
+    fn set_attributes(&self, file_id: u64, attributes: Attributes) -> OpsResult<()> {
+        (**self).set_attributes(file_id, attributes)
+    }
+    fn rename(&self, from: &Path<'_>, to: &Path<'_>, replace: bool) -> OpsResult<RenameOutcome> {
+        (**self).rename(from, to, replace)
+    }
+    fn remove_at(&self, parent: u64, name: &[u8], expected_id: u64) -> OpsResult<()> {
+        (**self).remove_at(parent, name, expected_id)
+    }
+    fn flush(&self) -> OpsResult<()> {
+        (**self).flush()
+    }
+    fn flush_file(&self, file_id: u64) -> OpsResult<()> {
+        (**self).flush_file(file_id)
+    }
+    fn read_into(&self, file_id: u64, offset: u64, dst: &mut [u8]) -> OpsResult<usize> {
+        (**self).read_into(file_id, offset, dst)
+    }
+    fn read_dir_with_info(&self, dir_id: u64) -> OpsResult<Vec<(Vec<u8>, NodeInfo)>> {
+        (**self).read_dir_with_info(dir_id)
+    }
+    fn is_dir_empty(&self, dir_id: u64) -> OpsResult<bool> {
+        (**self).is_dir_empty(dir_id)
+    }
+    fn is_file_dirty(&self, file_id: u64) -> bool {
+        (**self).is_file_dirty(file_id)
+    }
+    fn on_cleanup(&self, file_id: u64) -> OpsResult<()> {
+        (**self).on_cleanup(file_id)
+    }
+    fn write_append(&self, file_id: u64, bytes: &[u8]) -> OpsResult<(u64, usize)> {
+        (**self).write_append(file_id, bytes)
+    }
+    fn checkpoint_wal(&self) -> OpsResult<()> {
+        (**self).checkpoint_wal()
+    }
+    fn copy_in_place(
+        &self,
+        src: &Path<'_>,
+        dst: &Path<'_>,
+        policy: CopyPolicy,
+    ) -> OpsResult<CopyOutcome> {
+        (**self).copy_in_place(src, dst, policy)
+    }
+    fn open_entry(
+        &self,
+        path: &Path<'_>,
+        disposition: Disposition,
+        target: OpenTarget,
+    ) -> OpsResult<OpenOutcome> {
+        (**self).open_entry(path, disposition, target)
+    }
+    fn lookup_info(&self, path: &Path<'_>) -> OpsResult<NodeInfo> {
+        (**self).lookup_info(path)
+    }
+    fn lookup_child_info(&self, parent_id: u64, name: &[u8]) -> OpsResult<(Vec<u8>, NodeInfo)> {
+        (**self).lookup_child_info(parent_id, name)
+    }
+    fn open_entry_normalized(
+        &self,
+        path: &Path<'_>,
+        disposition: Disposition,
+        target: OpenTarget,
+    ) -> OpsResult<(OpenOutcome, Option<String>)> {
+        (**self).open_entry_normalized(path, disposition, target)
+    }
+
+    fn read_dir_utf16_cached(&self, dir_id: u64) -> OpsResult<DirListingUtf16> {
+        (**self).read_dir_utf16_cached(dir_id)
+    }
+
+    fn try_fill_dir_first_page(
+        &self,
+        dir_id: u64,
+        out: &mut crate::dir_buffer::DirBuffer<'_>,
+    ) -> OpsResult<Option<bool>> {
+        (**self).try_fill_dir_first_page(dir_id, out)
     }
 }
 

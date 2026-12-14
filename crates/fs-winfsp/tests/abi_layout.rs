@@ -220,6 +220,16 @@ fn volume_params_v1_timeout_offsets_match_sdk() {
     ]);
     assert_ne!(flags & (1 << 13), 0);
     assert_eq!(fs_winfsp::abi::slot::GET_DIR_INFO_BY_NAME, 24);
+
+    let mut p = fs_winfsp::abi::VolumeParams::zeroed();
+    p.set_post_cleanup_when_modified_only();
+    let p_flags = u32::from_ne_bytes([
+        p.as_bytes()[36],
+        p.as_bytes()[37],
+        p.as_bytes()[38],
+        p.as_bytes()[39],
+    ]);
+    assert_eq!(p_flags, 1 << 10, "PostCleanupWhenModifiedOnly is bit 10 (fsctl.h:219)");
 }
 
 /// The `FSP_FSCTL_DIR_INFO` record: fixed header, 8-alignment, and the name at the end.

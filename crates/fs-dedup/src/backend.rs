@@ -15,8 +15,8 @@
 
 use crate::error::Error;
 use crate::meta::{
-    find_workspace_id, is_hot_db_name, load_inode, now_ns, release_manifest_chunks, InodeRow,
-    KIND_DIR, KIND_FILE, ROOT_INODE, STORAGE_CHUNKS, STORAGE_OVERLAY,
+    begin_write_tx, find_workspace_id, is_hot_db_name, load_inode, now_ns, release_manifest_chunks,
+    InodeRow, KIND_DIR, KIND_FILE, ROOT_INODE, STORAGE_CHUNKS, STORAGE_OVERLAY,
 };
 use crate::store::{CachedInode, DedupStore};
 use fs_semantics::attributes::{report as report_attributes, validate as validate_attributes};
@@ -84,6 +84,37 @@ impl RoConnPool {
             pool: self,
             conn: Some(conn),
         })
+    }
+}
+
+/// Either an already-held SQLite connection or a lazily-acquired read-only pool connection.
+/// Hot read paths (`lookup_info`, `open_entry_normalized`, `open_entry`, `read_into`) pass
+/// `DbConn::lazy(&self.ro_pool)` so warm RAM cache hits never touch `RoConnPool::idle`'s mutex.
+enum DbConn<'a> {
+    Borrowed(&'a Connection),
+    Lazy {
+        pool: &'a RoConnPool,
+        guard: Option<RoConnGuard<'a>>,
+    },
+}
+
+impl<'a> DbConn<'a> {
+    #[inline]
+    fn lazy(pool: &'a RoConnPool) -> Self {
+        Self::Lazy { pool, guard: None }
+    }
+
+    #[inline]
+    fn get(&mut self) -> OpsResult<&Connection> {
+        match self {
+            Self::Borrowed(conn) => Ok(conn),
+            Self::Lazy { pool, guard } => {
+                if guard.is_none() {
+                    *guard = Some(pool.get()?);
+                }
+                Ok(guard.as_ref().unwrap())
+            }
+        }
     }
 }
 
@@ -196,6 +227,71 @@ type DentryShard = RwLock<DentryShardMap>;
 const DIRTY_FLUSH_THRESHOLD: usize = 256;
 const INODE_ALLOC_BATCH: u64 = 256;
 
+/// Buffered per-inode metadata mutations (`write`, `set_size`, `set_times`, `set_attributes`)
+/// batched in RAM and flushed together in one SQLite write transaction every 2s (or at
+/// `DIRTY_FLUSH_THRESHOLD` / `flush` / `rename` / unmount).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct DirtyInode {
+    /// Buffered `(size, dirty_since_ns)` for `STORAGE_OVERLAY` files.
+    overlay_size: Option<(u64, i64)>,
+    attributes: Option<u32>,
+    created_ns: Option<i64>,
+    accessed_ns: Option<i64>,
+    written_ns: Option<i64>,
+    changed_ns: Option<i64>,
+}
+
+impl DirtyInode {
+    fn apply_to_cached(&self, c: &mut CachedInode) {
+        if let Some((sz, dts)) = self.overlay_size {
+            c.size = sz;
+            c.written_ns = dts;
+            c.changed_ns = dts;
+            c.storage_mode = STORAGE_OVERLAY;
+        }
+        if let Some(a) = self.attributes {
+            c.attributes = a;
+        }
+        if let Some(t) = self.created_ns {
+            c.created_ns = t;
+        }
+        if let Some(t) = self.accessed_ns {
+            c.accessed_ns = t;
+        }
+        if let Some(t) = self.written_ns {
+            c.written_ns = t;
+        }
+        if let Some(t) = self.changed_ns {
+            c.changed_ns = t;
+        }
+        c.dirty = true;
+    }
+
+    fn apply_to_row(&self, r: &mut InodeRow) {
+        if let Some((sz, dts)) = self.overlay_size {
+            r.size = sz;
+            r.written_ns = dts;
+            r.changed_ns = dts;
+            r.storage_mode = STORAGE_OVERLAY;
+        }
+        if let Some(a) = self.attributes {
+            r.attributes = a;
+        }
+        if let Some(t) = self.created_ns {
+            r.created_ns = t;
+        }
+        if let Some(t) = self.accessed_ns {
+            r.accessed_ns = t;
+        }
+        if let Some(t) = self.written_ns {
+            r.written_ns = t;
+        }
+        if let Some(t) = self.changed_ns {
+            r.changed_ns = t;
+        }
+    }
+}
+
 /// WinFsp `WorkspaceOps` backend serving one workspace of a `DedupStore`.
 ///
 /// All metadata writes share `DedupStore`'s single SQLite write connection (`store.lock_meta()`)
@@ -218,8 +314,8 @@ pub struct DedupWorkspaceBackend {
     last_write_secs: AtomicU64,
     /// Sharded positive & negative `(parent_id -> {folded_name -> DentryVal, complete, generation})` cache.
     dentry_cache: Vec<DentryShard>,
-    /// Authoritative buffered overlay `(size, written_ns)` updates not yet persisted to SQLite.
-    dirty_inodes: Mutex<HashMap<u64, (u64, i64)>>,
+    /// Authoritative buffered metadata (`size`, `attributes`, timestamps) not yet persisted to SQLite.
+    dirty_inodes: Mutex<HashMap<u64, DirtyInode>>,
     /// Lock-free count of entries in `dirty_inodes` so clean read paths avoid locking the mutex.
     dirty_count: AtomicUsize,
     next_inode: AtomicU64,
@@ -263,6 +359,9 @@ impl Drop for DedupWorkspaceBackend {
         if !checkpoint_ok {
             return;
         }
+        if self.store.overlay().sync_slab(self.ws_id).is_err() {
+            return;
+        }
         let marker = self.store.overlay().clean_marker_path(self.ws_id);
         if let Some(parent) = marker.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -299,7 +398,7 @@ fn reconcile_overlay_sizes(conn: &mut Connection, store: &DedupStore, ws_id: u64
         }
     }
     if !mismatched.is_empty() {
-        let tx = conn.transaction()?;
+        let tx = begin_write_tx(conn)?;
         {
             let mut upd = tx.prepare_cached(
                 "UPDATE inodes SET size = ?1 WHERE ws_id = ?2 AND inode_id = ?3 AND storage_mode = ?4",
@@ -510,10 +609,10 @@ impl DedupWorkspaceBackend {
     }
 
     /// Looks up a child in `DentryCache` first (zero allocation, with negative-cache hit when
-    /// `dir.complete == true`), falling back to SQLite `conn`.
+    /// `dir.complete == true`), falling back to SQLite via `db` only on a cache miss.
     fn lookup_child_cached(
         &self,
-        conn: &Connection,
+        db: &mut DbConn<'_>,
         parent_id: u64,
         folded: &[u8],
     ) -> OpsResult<Option<DentryVal>> {
@@ -532,6 +631,7 @@ impl DedupWorkspaceBackend {
                 (None, guard.mut_gen)
             }
         };
+        let conn = db.get()?;
         let found = self.lookup_child_db(conn, parent_id, folded)?;
         if let Some(val) = &found {
             self.cache_dentry_if_unchanged(
@@ -581,7 +681,51 @@ impl DedupWorkspaceBackend {
     fn set_dirty(&self, inode_id: u64, size: u64, ts: i64) -> usize {
         self.note_write_activity(ts);
         let mut guard = self.dirty_inodes.lock().unwrap();
-        guard.insert(inode_id, (size, ts));
+        let entry = guard.entry(inode_id).or_default();
+        entry.overlay_size = Some((size, ts));
+        entry.written_ns = Some(ts);
+        entry.changed_ns = Some(ts);
+        let len = guard.len();
+        self.dirty_count.store(len, Ordering::Release);
+        len
+    }
+
+    #[inline]
+    fn set_dirty_times(
+        &self,
+        inode_id: u64,
+        created: Option<i64>,
+        accessed: Option<i64>,
+        written: Option<i64>,
+        changed: Option<i64>,
+    ) -> usize {
+        self.note_write_activity(now_ns());
+        let mut guard = self.dirty_inodes.lock().unwrap();
+        let entry = guard.entry(inode_id).or_default();
+        if let Some(t) = created {
+            entry.created_ns = Some(t);
+        }
+        if let Some(t) = accessed {
+            entry.accessed_ns = Some(t);
+        }
+        if let Some(t) = written {
+            entry.written_ns = Some(t);
+        }
+        if let Some(t) = changed {
+            entry.changed_ns = Some(t);
+        }
+        let len = guard.len();
+        self.dirty_count.store(len, Ordering::Release);
+        len
+    }
+
+    #[inline]
+    fn set_dirty_attributes(&self, inode_id: u64, attributes: u32, ts: i64) -> usize {
+        self.note_write_activity(ts);
+        let mut guard = self.dirty_inodes.lock().unwrap();
+        let entry = guard.entry(inode_id).or_default();
+        entry.attributes = Some(attributes);
+        entry.changed_ns = Some(ts);
         let len = guard.len();
         self.dirty_count.store(len, Ordering::Release);
         len
@@ -599,45 +743,90 @@ impl DedupWorkspaceBackend {
     }
 
     #[inline]
-    fn get_dirty(&self, inode_id: u64) -> Option<(u64, i64)> {
+    fn get_dirty(&self, inode_id: u64) -> Option<DirtyInode> {
         if self.dirty_count.load(Ordering::Acquire) == 0 {
             return None;
         }
         self.dirty_inodes.lock().unwrap().get(&inode_id).copied()
     }
 
-    /// Returns `true` when `inode_id` has unflushed buffered write metadata in memory.
+    /// Returns `true` when `inode_id` has unflushed buffered metadata in memory.
     pub fn is_dirty(&self, inode_id: u64) -> bool {
         self.get_dirty(inode_id).is_some()
     }
 
-    /// Flushes a single inode's buffered dirty `(size, written_ns)` to SQLite if pending.
+    /// Updates a parent directory's `written_ns` and `changed_ns` inside the active SQLite write
+    /// transaction so directory-entry mutations (`create`, `mkdir`, `remove`, `rename`) advance
+    /// the directory's mtime/ctime atomically (required by Windows tools and Git's
+    /// `core.untrackedCache`).
+    fn touch_dir_tx(&self, tx: &Connection, dir_id: u64, ts: i64) -> OpsResult<()> {
+        let mut stmt = tx
+            .prepare_cached(
+                "UPDATE inodes SET written_ns = ?1, changed_ns = ?1 WHERE ws_id = ?2 AND inode_id = ?3",
+            )
+            .map_err(map_sql)?;
+        stmt.execute(params![ts, self.ws_id as i64, dir_id as i64])
+            .map_err(map_sql)?;
+        Ok(())
+    }
+
+    /// Mirrors a committed parent-directory timestamp bump into `dirty_inodes` (if the directory
+    /// has pending buffered metadata) and `inode_cache` so subsequent `get_info`, `read_dir`, or
+    /// `flush_all_dirty` calls never observe or overwrite the directory with a stale mtime.
+    fn touch_dir_cache(&self, dir_id: u64, ts: i64) {
+        if self.dirty_count.load(Ordering::Acquire) > 0 {
+            let mut guard = self.dirty_inodes.lock().unwrap();
+            if let Some(entry) = guard.get_mut(&dir_id) {
+                entry.written_ns = Some(ts);
+                entry.changed_ns = Some(ts);
+            }
+        }
+        self.store.update_cached_inode_mtime(self.ws_id, dir_id, ts);
+    }
+
+    /// Flushes a single inode's buffered dirty metadata to SQLite if pending.
     /// Keeps the entry visible in `dirty_inodes` until AFTER SQLite commits so concurrent
     /// readers never observe stale DB values during the flush window.
     fn flush_dirty_inode(&self, inode_id: u64) -> OpsResult<()> {
-        let Some((size, ts)) = self.get_dirty(inode_id) else {
+        let Some(d) = self.get_dirty(inode_id) else {
             return Ok(());
+        };
+        let (ov_size, ov_dirty_ts) = match d.overlay_size {
+            Some((sz, ts)) => (Some(sz as i64), Some(ts)),
+            None => (None, None),
         };
         {
             let conn = self.store.lock_meta();
             let mut stmt = conn
                 .prepare_cached(
-                    "UPDATE inodes SET size = ?1, written_ns = ?2, changed_ns = ?2, dirty_since_ns = ?2
-                     WHERE ws_id = ?3 AND inode_id = ?4 AND storage_mode = ?5",
+                    "UPDATE inodes
+                     SET size           = COALESCE(CASE WHEN storage_mode = ?9 THEN ?1 END, size),
+                         dirty_since_ns = COALESCE(CASE WHEN storage_mode = ?9 THEN ?2 END, dirty_since_ns),
+                         attributes     = COALESCE(?3, attributes),
+                         created_ns     = COALESCE(?4, created_ns),
+                         accessed_ns    = COALESCE(?5, accessed_ns),
+                         written_ns     = COALESCE(?6, written_ns),
+                         changed_ns     = COALESCE(?7, changed_ns)
+                     WHERE ws_id = ?8 AND inode_id = ?10",
                 )
                 .map_err(map_sql)?;
             stmt.execute(params![
-                size as i64,
-                ts,
+                ov_size,
+                ov_dirty_ts,
+                d.attributes.map(i64::from),
+                d.created_ns,
+                d.accessed_ns,
+                d.written_ns,
+                d.changed_ns,
                 self.ws_id as i64,
-                inode_id as i64,
                 i64::from(STORAGE_OVERLAY),
+                inode_id as i64,
             ])
             .map_err(map_sql)?;
         }
         let cleaned = {
             let mut guard = self.dirty_inodes.lock().unwrap();
-            if guard.get(&inode_id) == Some(&(size, ts)) {
+            if guard.get(&inode_id) == Some(&d) {
                 guard.remove(&inode_id);
                 self.dirty_count.store(guard.len(), Ordering::Release);
                 true
@@ -646,19 +835,26 @@ impl DedupWorkspaceBackend {
             }
         };
         if cleaned {
-            self.store.clear_inode_dirty(self.ws_id, inode_id, size, ts);
+            self.store.clear_inode_dirty(
+                self.ws_id,
+                inode_id,
+                d.overlay_size.map(|(s, _)| s),
+                d.attributes,
+                d.written_ns,
+                d.changed_ns,
+            );
         }
         Ok(())
     }
 
-    /// Flushes all buffered dirty overlay metadata updates in one batched SQLite transaction.
-    /// Entries remain in `dirty_inodes` until AFTER commit; any inode written concurrently during
+    /// Flushes all buffered dirty metadata updates in one batched SQLite transaction.
+    /// Entries remain in `dirty_inodes` until AFTER commit; any inode mutated concurrently during
     /// commit retains its newer dirty entry and stays marked dirty.
     fn flush_all_dirty(&self) -> OpsResult<()> {
         if self.dirty_count.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
-        let snapshot: Vec<(u64, (u64, i64))> = {
+        let snapshot: Vec<(u64, DirtyInode)> = {
             let guard = self.dirty_inodes.lock().unwrap();
             if guard.is_empty() {
                 return Ok(());
@@ -667,21 +863,37 @@ impl DedupWorkspaceBackend {
         };
         {
             let mut conn = self.store.lock_meta();
-            let tx = conn.transaction().map_err(map_sql)?;
+            let tx = begin_write_tx(&mut conn).map_err(map_sql)?;
             {
                 let mut stmt = tx
                     .prepare_cached(
-                        "UPDATE inodes SET size = ?1, written_ns = ?2, changed_ns = ?2, dirty_since_ns = ?2
-                         WHERE ws_id = ?3 AND inode_id = ?4 AND storage_mode = ?5",
+                        "UPDATE inodes
+                         SET size           = COALESCE(CASE WHEN storage_mode = ?9 THEN ?1 END, size),
+                             dirty_since_ns = COALESCE(CASE WHEN storage_mode = ?9 THEN ?2 END, dirty_since_ns),
+                             attributes     = COALESCE(?3, attributes),
+                             created_ns     = COALESCE(?4, created_ns),
+                             accessed_ns    = COALESCE(?5, accessed_ns),
+                             written_ns     = COALESCE(?6, written_ns),
+                             changed_ns     = COALESCE(?7, changed_ns)
+                         WHERE ws_id = ?8 AND inode_id = ?10",
                     )
                     .map_err(map_sql)?;
-                for &(inode_id, (size, ts)) in &snapshot {
+                for &(inode_id, d) in &snapshot {
+                    let (ov_size, ov_dirty_ts) = match d.overlay_size {
+                        Some((sz, ts)) => (Some(sz as i64), Some(ts)),
+                        None => (None, None),
+                    };
                     stmt.execute(params![
-                        size as i64,
-                        ts,
+                        ov_size,
+                        ov_dirty_ts,
+                        d.attributes.map(i64::from),
+                        d.created_ns,
+                        d.accessed_ns,
+                        d.written_ns,
+                        d.changed_ns,
                         self.ws_id as i64,
-                        inode_id as i64,
                         i64::from(STORAGE_OVERLAY),
+                        inode_id as i64,
                     ])
                     .map_err(map_sql)?;
                 }
@@ -691,21 +903,28 @@ impl DedupWorkspaceBackend {
         let mut cleaned = Vec::new();
         {
             let mut guard = self.dirty_inodes.lock().unwrap();
-            for &(inode_id, (size, ts)) in &snapshot {
-                if guard.get(&inode_id) == Some(&(size, ts)) {
+            for &(inode_id, d) in &snapshot {
+                if guard.get(&inode_id) == Some(&d) {
                     guard.remove(&inode_id);
-                    cleaned.push((inode_id, size, ts));
+                    cleaned.push((inode_id, d));
                 }
             }
             self.dirty_count.store(guard.len(), Ordering::Release);
         }
-        for (inode_id, size, ts) in cleaned {
-            self.store.clear_inode_dirty(self.ws_id, inode_id, size, ts);
+        for (inode_id, d) in cleaned {
+            self.store.clear_inode_dirty(
+                self.ws_id,
+                inode_id,
+                d.overlay_size.map(|(s, _)| s),
+                d.attributes,
+                d.written_ns,
+                d.changed_ns,
+            );
         }
         Ok(())
     }
 
-    fn dirty_snapshot(&self) -> Option<HashMap<u64, (u64, i64)>> {
+    fn dirty_snapshot(&self) -> Option<HashMap<u64, DirtyInode>> {
         if self.dirty_count.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -717,22 +936,19 @@ impl DedupWorkspaceBackend {
         }
     }
 
-    /// Loads an inode via `DedupStore`'s sharded RAM cache, falling back to `conn` and overlaying
-    /// any authoritative buffered `dirty_inodes` state.
-    fn load_inode_cached(&self, conn: &Connection, inode_id: u64) -> OpsResult<Option<Arc<CachedInode>>> {
+    /// Loads an inode via `DedupStore`'s sharded RAM cache, falling back to `db` only on miss and
+    /// overlaying any authoritative buffered `dirty_inodes` state.
+    fn load_inode_cached(&self, db: &mut DbConn<'_>, inode_id: u64) -> OpsResult<Option<Arc<CachedInode>>> {
         if let Some(hit) = self.store.get_cached_inode(self.ws_id, inode_id) {
             return Ok(Some(hit));
         }
+        let conn = db.get()?;
         let Some(row) = load_inode(conn, self.ws_id, inode_id).map_err(map_err)? else {
             return Ok(None);
         };
         let mut cached = CachedInode::from_row(&row).map_err(map_err)?;
-        if let Some((d_size, d_ts)) = self.get_dirty(inode_id) {
-            cached.size = d_size;
-            cached.written_ns = d_ts;
-            cached.changed_ns = d_ts;
-            cached.storage_mode = STORAGE_OVERLAY;
-            cached.dirty = true;
+        if let Some(d) = self.get_dirty(inode_id) {
+            d.apply_to_cached(&mut cached);
         }
         let arc = Arc::new(cached);
         self.store.put_cached_inode(self.ws_id, Arc::clone(&arc));
@@ -744,7 +960,7 @@ impl DedupWorkspaceBackend {
     #[allow(clippy::type_complexity)]
     fn resolve_parent(
         &self,
-        conn: &Connection,
+        db: &mut DbConn<'_>,
         path: &Path<'_>,
     ) -> OpsResult<Option<(u64, Vec<u8>, Vec<u8>)>> {
         let display_parts = split_components(path.display())?;
@@ -757,7 +973,7 @@ impl DedupWorkspaceBackend {
         }
         let mut cur = ROOT_INODE;
         for part in folded_parts.iter().take(display_parts.len() - 1) {
-            let Some((child_id, kind, _)) = self.lookup_child_cached(conn, cur, part)? else {
+            let Some((child_id, kind, _)) = self.lookup_child_cached(db, cur, part)? else {
                 return Err(OpsError::NotFound);
             };
             if kind != KIND_DIR {
@@ -770,6 +986,41 @@ impl DedupWorkspaceBackend {
         Ok(Some((cur, last_disp, last_fold)))
     }
 
+    /// Like [`resolve_parent`], also assembling the canonical Windows backslash prefix for all
+    /// ancestor directories (`""` when parent is root, or `\DirA\DirB` in exact stored case).
+    #[allow(clippy::type_complexity)]
+    fn resolve_parent_with_canonical(
+        &self,
+        db: &mut DbConn<'_>,
+        path: &Path<'_>,
+    ) -> OpsResult<Option<(u64, Vec<u8>, Vec<u8>, String)>> {
+        let display_parts = split_components(path.display())?;
+        let folded_parts = split_components(path.key())?;
+        if display_parts.is_empty() {
+            return Ok(None);
+        }
+        if display_parts.len() != folded_parts.len() {
+            return Err(OpsError::InvalidParameter);
+        }
+        let mut cur = ROOT_INODE;
+        let mut prefix = String::new();
+        for part in folded_parts.iter().take(display_parts.len() - 1) {
+            let Some((child_id, kind, stored_dir)) = self.lookup_child_cached(db, cur, part)?
+            else {
+                return Err(OpsError::NotFound);
+            };
+            if kind != KIND_DIR {
+                return Err(OpsError::NotADirectory);
+            }
+            prefix.push('\\');
+            prefix.push_str(&String::from_utf8_lossy(&stored_dir));
+            cur = child_id;
+        }
+        let last_disp = display_parts[display_parts.len() - 1].to_vec();
+        let last_fold = folded_parts[folded_parts.len() - 1].to_vec();
+        Ok(Some((cur, last_disp, last_fold, prefix)))
+    }
+
     /// Materializes a `STORAGE_CHUNKS` file (or its first `max_bytes` prefix on truncating `set_size`)
     /// into its local overlay file WITHOUT holding `write_conn`!
     /// Caller MUST hold `self.store.lock_inode(self.ws_id, inode.inode_id)` exclusively.
@@ -778,8 +1029,7 @@ impl DedupWorkspaceBackend {
         inode: &InodeRow,
         max_bytes: Option<u64>,
     ) -> OpsResult<()> {
-        let file = self
-            .store
+        self.store
             .overlay()
             .create_empty(self.ws_id, inode.inode_id)
             .map_err(map_err)?;
@@ -803,7 +1053,10 @@ impl DedupWorkspaceBackend {
                     .read_chunk(&entry.hash, loc)
                     .map_err(map_err)?;
                 let take = ((limit - copied) as usize).min(raw.len());
-                file.write_all_at(copied, &raw[..take]).map_err(map_io)?;
+                self.store
+                    .overlay()
+                    .write_at_fast(self.ws_id, inode.inode_id, copied, &raw[..take])
+                    .map_err(map_err)?;
                 copied += take as u64;
             }
         }
@@ -824,7 +1077,7 @@ impl DedupWorkspaceBackend {
         }
         let deleted_chunks = {
             let mut conn = self.store.lock_meta();
-            let tx = conn.transaction().map_err(map_sql)?;
+            let tx = begin_write_tx(&mut conn).map_err(map_sql)?;
             let deleted = release_manifest_chunks(&tx, &inode.manifest).map_err(map_err)?;
             tx.execute(
                 "UPDATE inodes SET size = ?1, written_ns = ?2, changed_ns = ?2,
@@ -918,7 +1171,7 @@ impl DedupWorkspaceBackend {
 
         let conn = self.ro_pool.get()?;
         let dir_row = self
-            .load_inode_cached(&conn, dir_id)?
+            .load_inode_cached(&mut DbConn::Borrowed(&conn), dir_id)?
             .ok_or(OpsError::NotFound)?;
         if dir_row.kind != KIND_DIR {
             return Err(OpsError::NotADirectory);
@@ -976,27 +1229,16 @@ impl DedupWorkspaceBackend {
             name,
             kind_u8,
             child_id,
-            mut size,
+            size,
             attributes,
             created_ns,
             accessed_ns,
-            mut written_ns,
-            mut changed_ns,
-            mut storage_mode,
+            written_ns,
+            changed_ns,
+            storage_mode,
         ) in raw_rows
         {
-            let mut is_dirty = false;
-            if let Some(ref dirty_map) = dirty {
-                if let Some(&(d_size, d_ts)) = dirty_map.get(&child_id) {
-                    size = d_size;
-                    written_ns = d_ts;
-                    changed_ns = d_ts;
-                    storage_mode = STORAGE_OVERLAY;
-                    is_dirty = true;
-                }
-            }
-
-            let cached_inode = CachedInode {
+            let mut cached_inode = CachedInode {
                 inode_id: child_id,
                 kind: kind_u8,
                 size,
@@ -1008,8 +1250,14 @@ impl DedupWorkspaceBackend {
                 storage_mode,
                 entries: None,
                 chunk_offsets: None,
-                dirty: is_dirty,
+                dirty: false,
             };
+            if let Some(ref dirty_map) = dirty {
+                if let Some(d) = dirty_map.get(&child_id) {
+                    d.apply_to_cached(&mut cached_inode);
+                }
+            }
+
             let info = cached_to_node_info(&cached_inode);
             new_inodes.push(cached_inode);
             new_dentries.push((folded, (child_id, kind_u8, name.clone())));
@@ -1109,11 +1357,8 @@ impl DedupWorkspaceBackend {
         if row.kind == KIND_DIR {
             return Err(OpsError::IsADirectory);
         }
-        if let Some((d_size, d_ts)) = self.get_dirty(file_id) {
-            row.size = d_size;
-            row.written_ns = d_ts;
-            row.changed_ns = d_ts;
-            row.storage_mode = STORAGE_OVERLAY;
+        if let Some(d) = self.get_dirty(file_id) {
+            d.apply_to_row(&mut row);
         }
         let was_chunks = row.storage_mode == STORAGE_CHUNKS;
         if was_chunks {
@@ -1231,10 +1476,6 @@ fn map_sql(e: rusqlite::Error) -> OpsError {
     OpsError::Other(format!("sqlite: {e}"))
 }
 
-fn map_io(e: std::io::Error) -> OpsError {
-    OpsError::Other(format!("io: {e}"))
-}
-
 fn map_err(e: Error) -> OpsError {
     match e {
         Error::NotFound(_) => OpsError::NotFound,
@@ -1248,12 +1489,12 @@ impl WorkspaceOps for DedupWorkspaceBackend {
     fn create_or_open(&self, path: &Path<'_>, disposition: Disposition) -> OpsResult<OpenOutcome> {
         // Fast concurrent read-only path for `Disposition::Open` (99% of VS Code / Unity opens!).
         if disposition == Disposition::Open {
-            let conn = self.ro_pool.get()?;
-            let Some((parent_id, _, leaf_fold)) = self.resolve_parent(&conn, path)? else {
+            let mut db = DbConn::lazy(&self.ro_pool);
+            let Some((parent_id, _, leaf_fold)) = self.resolve_parent(&mut db, path)? else {
                 return Err(OpsError::NotADirectory);
             };
             let Some((child_id, kind, stored_name)) =
-                self.lookup_child_cached(&conn, parent_id, &leaf_fold)?
+                self.lookup_child_cached(&mut db, parent_id, &leaf_fold)?
             else {
                 return Err(OpsError::NotFound);
             };
@@ -1261,7 +1502,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                 return Err(OpsError::NotADirectory);
             }
             let row = self
-                .load_inode_cached(&conn, child_id)?
+                .load_inode_cached(&mut db, child_id)?
                 .ok_or(OpsError::NotFound)?;
             let info = cached_to_node_info(&row);
             return Ok(OpenOutcome {
@@ -1283,10 +1524,10 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             disposition,
             Disposition::Overwrite | Disposition::Supersede | Disposition::OverwriteIf
         ) {
-            let ro_conn = self.ro_pool.get()?;
-            match self.resolve_parent(&ro_conn, path) {
+            let mut db = DbConn::lazy(&self.ro_pool);
+            match self.resolve_parent(&mut db, path) {
                 Ok(Some((parent_id, _, leaf_fold))) => self
-                    .lookup_child_cached(&ro_conn, parent_id, &leaf_fold)?
+                    .lookup_child_cached(&mut db, parent_id, &leaf_fold)?
                     .and_then(|(cid, kind, _)| (kind == KIND_FILE).then_some(cid)),
                 _ => None,
             }
@@ -1297,7 +1538,9 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         loop {
             let _inode_lock = pre_lock_id.map(|id| self.store.lock_inode(self.ws_id, id));
             let mut conn = self.store.lock_meta();
-            let Some((parent_id, leaf_disp, leaf_fold)) = self.resolve_parent(&conn, path)? else {
+            let Some((parent_id, leaf_disp, leaf_fold)) =
+                self.resolve_parent(&mut DbConn::Borrowed(&conn), path)?
+            else {
                 return match decide(disposition, Exists::Directory) {
                     Outcome::Failed(fail) => Err(map_failure(fail)),
                     Outcome::Opened(_) => Err(OpsError::NotADirectory),
@@ -1320,7 +1563,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                     let pinned = std::str::from_utf8(&leaf_disp)
                         .map(is_hot_db_name)
                         .unwrap_or(false);
-                    let tx = conn.transaction().map_err(map_sql)?;
+                    let tx = begin_write_tx(&mut conn).map_err(map_sql)?;
                     let inode_id = self.alloc_inode(&tx)?;
                     tx.execute(
                         "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
@@ -1348,10 +1591,12 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                         ],
                     )
                     .map_err(map_sql)?;
+                    self.touch_dir_tx(&tx, parent_id, ts)?;
                     tx.commit().map_err(map_sql)?;
+                    self.touch_dir_cache(parent_id, ts);
                     self.store
                         .overlay()
-                        .create_empty(self.ws_id, inode_id)
+                        .create_empty_new(self.ws_id, inode_id)
                         .map_err(map_err)?;
 
                     self.cache_dentry_mutation(
@@ -1396,7 +1641,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                 Action::Open => {
                     let (child_id, _, stored_name) = existing.unwrap();
                     let row = self
-                        .load_inode_cached(&conn, child_id)?
+                        .load_inode_cached(&mut DbConn::Borrowed(&conn), child_id)?
                         .ok_or(OpsError::NotFound)?;
                     let info = cached_to_node_info(&row);
                     return Ok(OpenOutcome {
@@ -1424,7 +1669,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                         .map_err(map_err)?
                         .ok_or(OpsError::NotFound)?;
                     let ts = now_ns();
-                    let tx = conn.transaction().map_err(map_sql)?;
+                    let tx = begin_write_tx(&mut conn).map_err(map_sql)?;
                     let deleted_chunks = if row.storage_mode == STORAGE_CHUNKS && !row.manifest.is_empty() {
                         release_manifest_chunks(&tx, &row.manifest).map_err(map_err)?
                     } else {
@@ -1499,11 +1744,11 @@ impl WorkspaceOps for DedupWorkspaceBackend {
     }
 
     fn open_dir(&self, path: &Path<'_>) -> OpsResult<u64> {
-        let conn = self.ro_pool.get()?;
-        let Some((parent_id, _, leaf_fold)) = self.resolve_parent(&conn, path)? else {
+        let mut db = DbConn::lazy(&self.ro_pool);
+        let Some((parent_id, _, leaf_fold)) = self.resolve_parent(&mut db, path)? else {
             return Ok(ROOT_INODE);
         };
-        let Some((child_id, kind, _)) = self.lookup_child_cached(&conn, parent_id, &leaf_fold)? else {
+        let Some((child_id, kind, _)) = self.lookup_child_cached(&mut db, parent_id, &leaf_fold)? else {
             return Err(OpsError::NotFound);
         };
         if kind != KIND_DIR {
@@ -1513,10 +1758,10 @@ impl WorkspaceOps for DedupWorkspaceBackend {
     }
 
     fn dir_binding(&self, path: &Path<'_>) -> Option<DirOutcome> {
-        let conn = self.ro_pool.get().ok()?;
-        let (parent_id, _, leaf_fold) = self.resolve_parent(&conn, path).ok()??;
+        let mut db = DbConn::lazy(&self.ro_pool);
+        let (parent_id, _, leaf_fold) = self.resolve_parent(&mut db, path).ok()??;
         let (child_id, kind, stored_name) =
-            self.lookup_child_cached(&conn, parent_id, &leaf_fold).ok()??;
+            self.lookup_child_cached(&mut db, parent_id, &leaf_fold).ok()??;
         if kind != KIND_DIR {
             return None;
         }
@@ -1556,12 +1801,8 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                         return Err(OpsError::NotFound);
                     };
                     let mut full_val = CachedInode::from_row(&row).map_err(map_err)?;
-                    if let Some((d_size, d_ts)) = self.get_dirty(file_id) {
-                        full_val.size = d_size;
-                        full_val.written_ns = d_ts;
-                        full_val.changed_ns = d_ts;
-                        full_val.storage_mode = STORAGE_OVERLAY;
-                        full_val.dirty = true;
+                    if let Some(d) = self.get_dirty(file_id) {
+                        d.apply_to_cached(&mut full_val);
                     }
                     let full = Arc::new(full_val);
                     self.store.put_cached_inode(self.ws_id, Arc::clone(&full));
@@ -1607,17 +1848,23 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                 if cursor >= end {
                     break;
                 }
-                let conn_ref = match &ro_conn {
-                    Some(c) => c,
-                    None => ro_conn.insert(self.ro_pool.get()?),
+                let loc = match self.store.get_cached_chunk_loc(&entry.hash) {
+                    Some(hit) => hit,
+                    None => {
+                        let conn_ref = match &ro_conn {
+                            Some(c) => c,
+                            None => ro_conn.insert(self.ro_pool.get()?),
+                        };
+                        self.store
+                            .resolve_chunk_loc(conn_ref, &entry.hash)
+                            .map_err(map_err)?
+                            .ok_or_else(|| {
+                                OpsError::Other(format!(
+                                    "missing chunk in index for inode {file_id}"
+                                ))
+                            })?
+                    }
                 };
-                let loc = self
-                    .store
-                    .resolve_chunk_loc(conn_ref, &entry.hash)
-                    .map_err(map_err)?
-                    .ok_or_else(|| {
-                        OpsError::Other(format!("missing chunk in index for inode {file_id}"))
-                    })?;
                 let slice_start = offset.saturating_sub(cursor) as usize;
                 let slice_end = (end.min(chunk_end) - cursor) as usize;
                 spans.push((entry.hash, loc, slice_start, slice_end));
@@ -1630,10 +1877,26 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         let (to_read, spans) = plan;
         let mut written = 0usize;
         for (hash, loc, slice_start, slice_end) in spans {
-            let raw = self.store.packs().read_chunk(&hash, loc).map_err(map_err)?;
-            let slice = &raw[slice_start..slice_end];
-            let end_pos = written + slice.len();
-            dst[written..end_pos].copy_from_slice(slice);
+            let Some(chunk_len) = slice_end.checked_sub(slice_start) else {
+                return Err(OpsError::InvalidRecord(format!(
+                    "invalid chunk slice [{slice_start}..{slice_end}] for inode {file_id}"
+                )));
+            };
+            let Some(end_pos) = written.checked_add(chunk_len) else {
+                return Err(OpsError::InvalidRecord(format!(
+                    "read buffer overflow for inode {file_id}"
+                )));
+            };
+            let Some(out_slice) = dst.get_mut(written..end_pos) else {
+                return Err(OpsError::InvalidRecord(format!(
+                    "read span [{written}..{end_pos}] exceeds dst len {} for inode {file_id}",
+                    dst.len()
+                )));
+            };
+            self.store
+                .packs()
+                .read_chunk_into(&hash, loc, slice_start, out_slice)
+                .map_err(map_err)?;
             written = end_pos;
         }
         debug_assert!(written <= to_read);
@@ -1651,9 +1914,47 @@ impl WorkspaceOps for DedupWorkspaceBackend {
 
     fn set_size(&self, file_id: u64, len: u64) -> OpsResult<()> {
         let _lock = self.store.lock_inode(self.ws_id, file_id);
-        self.flush_dirty_inode(file_id)?;
 
-        // Load via RO pool so CoW materialization runs WITHOUT holding `write_conn`.
+        // Fast path: already-cached `STORAGE_OVERLAY` file -> resize local sparse overlay and
+        // buffer `(size, ts)` in `dirty_inodes` with ZERO SQLite queries or write transactions
+        // (avoids 2x SQLite round-trips on every SQLite `TRUNCATE` journal reset like SVN `wc.db-journal`).
+        if let Some(hit) = self.store.get_cached_inode(self.ws_id, file_id) {
+            if hit.kind == KIND_DIR {
+                return Err(OpsError::IsADirectory);
+            }
+            if hit.storage_mode == STORAGE_OVERLAY {
+                self.store
+                    .overlay()
+                    .set_len(self.ws_id, file_id, len)
+                    .map_err(map_err)?;
+                let ts = now_ns();
+                self.store.put_cached_inode(
+                    self.ws_id,
+                    Arc::new(CachedInode {
+                        inode_id: file_id,
+                        kind: KIND_FILE,
+                        size: len,
+                        attributes: hit.attributes,
+                        created_ns: hit.created_ns,
+                        accessed_ns: hit.accessed_ns,
+                        written_ns: ts,
+                        changed_ns: ts,
+                        storage_mode: STORAGE_OVERLAY,
+                        entries: hit.entries.clone(),
+                        chunk_offsets: hit.chunk_offsets.clone(),
+                        dirty: true,
+                    }),
+                );
+                let dirty_len = self.set_dirty(file_id, len, ts);
+                if dirty_len >= DIRTY_FLUSH_THRESHOLD {
+                    let _ = self.flush_all_dirty();
+                }
+                return Ok(());
+            }
+        }
+
+        // Slow path: cold cache or `STORAGE_CHUNKS` -> load via RO pool so CoW materialization
+        // runs WITHOUT holding `write_conn`.
         let mut row = {
             let ro_conn = self.ro_pool.get()?;
             load_inode(&ro_conn, self.ws_id, file_id)
@@ -1663,15 +1964,18 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         if row.kind == KIND_DIR {
             return Err(OpsError::IsADirectory);
         }
+        if let Some(d) = self.get_dirty(file_id) {
+            d.apply_to_row(&mut row);
+        }
         let ts = now_ns();
-        if len == 0 && row.storage_mode == STORAGE_CHUNKS {
-            self.store
-                .overlay()
-                .create_empty(self.ws_id, file_id)
-                .map_err(map_err)?;
-            self.commit_overlay_flip(&mut row, 0, ts)?;
-        } else {
-            if row.storage_mode == STORAGE_CHUNKS {
+        if row.storage_mode == STORAGE_CHUNKS {
+            if len == 0 {
+                self.store
+                    .overlay()
+                    .create_empty(self.ws_id, file_id)
+                    .map_err(map_err)?;
+                self.commit_overlay_flip(&mut row, 0, ts)?;
+            } else {
                 // Prefix-only CoW when truncating a chunk-backed file!
                 self.materialize_overlay_unlocked(&row, Some(len))?;
                 if len > row.size {
@@ -1681,41 +1985,53 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                         .map_err(map_err)?;
                 }
                 self.commit_overlay_flip(&mut row, len, ts)?;
-            } else {
-                self.store
-                    .overlay()
-                    .set_len(self.ws_id, file_id, len)
-                    .map_err(map_err)?;
-                let conn = self.store.lock_meta();
-                let mut stmt = conn
-                    .prepare_cached(
-                        "UPDATE inodes SET size = ?1, written_ns = ?2, changed_ns = ?2, dirty_since_ns = ?2
-                         WHERE ws_id = ?3 AND inode_id = ?4",
-                    )
-                    .map_err(map_sql)?;
-                stmt.execute(params![len as i64, ts, self.ws_id as i64, file_id as i64])
-                    .map_err(map_sql)?;
+            }
+            self.store.put_cached_inode(
+                self.ws_id,
+                Arc::new(CachedInode {
+                    inode_id: file_id,
+                    kind: KIND_FILE,
+                    size: len,
+                    attributes: row.attributes,
+                    created_ns: row.created_ns,
+                    accessed_ns: row.accessed_ns,
+                    written_ns: ts,
+                    changed_ns: ts,
+                    storage_mode: STORAGE_OVERLAY,
+                    entries: Some(Arc::from(Vec::new().into_boxed_slice())),
+                    chunk_offsets: Some(Arc::from(Vec::new().into_boxed_slice())),
+                    dirty: false,
+                }),
+            );
+            self.clear_dirty(file_id);
+            self.note_write_activity(ts);
+        } else {
+            self.store
+                .overlay()
+                .set_len(self.ws_id, file_id, len)
+                .map_err(map_err)?;
+            self.store.put_cached_inode(
+                self.ws_id,
+                Arc::new(CachedInode {
+                    inode_id: file_id,
+                    kind: KIND_FILE,
+                    size: len,
+                    attributes: row.attributes,
+                    created_ns: row.created_ns,
+                    accessed_ns: row.accessed_ns,
+                    written_ns: ts,
+                    changed_ns: ts,
+                    storage_mode: STORAGE_OVERLAY,
+                    entries: Some(Arc::from(Vec::new().into_boxed_slice())),
+                    chunk_offsets: Some(Arc::from(Vec::new().into_boxed_slice())),
+                    dirty: true,
+                }),
+            );
+            let dirty_len = self.set_dirty(file_id, len, ts);
+            if dirty_len >= DIRTY_FLUSH_THRESHOLD {
+                let _ = self.flush_all_dirty();
             }
         }
-        self.store.put_cached_inode(
-            self.ws_id,
-            Arc::new(CachedInode {
-                inode_id: file_id,
-                kind: KIND_FILE,
-                size: len,
-                attributes: row.attributes,
-                created_ns: row.created_ns,
-                accessed_ns: row.accessed_ns,
-                written_ns: ts,
-                changed_ns: ts,
-                storage_mode: STORAGE_OVERLAY,
-                entries: Some(Arc::from(Vec::new().into_boxed_slice())),
-                chunk_offsets: Some(Arc::from(Vec::new().into_boxed_slice())),
-                dirty: false,
-            }),
-        );
-        self.clear_dirty(file_id);
-        self.note_write_activity(ts);
         Ok(())
     }
 
@@ -1769,12 +2085,9 @@ impl WorkspaceOps for DedupWorkspaceBackend {
     }
 
     fn get_info(&self, file_id: u64) -> OpsResult<NodeInfo> {
-        if let Some(hit) = self.store.get_cached_inode(self.ws_id, file_id) {
-            return Ok(cached_to_node_info(&hit));
-        }
-        let conn = self.ro_pool.get()?;
+        let mut db = DbConn::lazy(&self.ro_pool);
         let row = self
-            .load_inode_cached(&conn, file_id)?
+            .load_inode_cached(&mut db, file_id)?
             .ok_or(OpsError::NotFound)?;
         Ok(cached_to_node_info(&row))
     }
@@ -1788,60 +2101,40 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         created: Option<i64>,
     ) -> OpsResult<()> {
         let _lock = self.store.lock_inode(self.ws_id, file_id);
-        if let Some(prev) = self.store.get_cached_inode(self.ws_id, file_id) {
-            if !prev.dirty
-                && created.is_none_or(|t| t == prev.created_ns)
-                && accessed.is_none_or(|t| t == prev.accessed_ns)
-                && written.is_none_or(|t| t == prev.written_ns)
-                && changed.is_none_or(|t| t == prev.changed_ns)
-            {
-                return Ok(());
-            }
+        let mut db = DbConn::lazy(&self.ro_pool);
+        let prev = self
+            .load_inode_cached(&mut db, file_id)?
+            .ok_or(OpsError::NotFound)?;
+        if created.is_none_or(|t| t == prev.created_ns)
+            && accessed.is_none_or(|t| t == prev.accessed_ns)
+            && written.is_none_or(|t| t == prev.written_ns)
+            && changed.is_none_or(|t| t == prev.changed_ns)
+        {
+            return Ok(());
         }
-        self.flush_dirty_inode(file_id)?;
-        let conn = self.store.lock_meta();
-        let mut stmt = conn
-            .prepare_cached(
-                "UPDATE inodes
-                 SET created_ns  = COALESCE(?1, created_ns),
-                     accessed_ns = COALESCE(?2, accessed_ns),
-                     written_ns  = COALESCE(?3, written_ns),
-                     changed_ns  = COALESCE(?4, changed_ns)
-                 WHERE ws_id = ?5 AND inode_id = ?6",
-            )
-            .map_err(map_sql)?;
-        let updated = stmt
-            .execute(params![
-                created,
-                accessed,
-                written,
-                changed,
-                self.ws_id as i64,
-                file_id as i64,
-            ])
-            .map_err(map_sql)?;
-        if updated == 0 {
-            return Err(OpsError::NotFound);
-        }
-        self.note_write_activity(now_ns());
-        if let Some(prev) = self.store.get_cached_inode(self.ws_id, file_id) {
-            self.store.put_cached_inode(
-                self.ws_id,
-                Arc::new(CachedInode {
-                    inode_id: prev.inode_id,
-                    kind: prev.kind,
-                    size: prev.size,
-                    attributes: prev.attributes,
-                    created_ns: created.unwrap_or(prev.created_ns),
-                    accessed_ns: accessed.unwrap_or(prev.accessed_ns),
-                    written_ns: written.unwrap_or(prev.written_ns),
-                    changed_ns: changed.unwrap_or(prev.changed_ns),
-                    storage_mode: prev.storage_mode,
-                    entries: prev.entries.clone(),
-                    chunk_offsets: prev.chunk_offsets.clone(),
-                    dirty: false,
-                }),
-            );
+        // Buffer timestamp updates in RAM (`dirty_inodes`) with ZERO synchronous SQLite write txns
+        // so tools like `Robocopy`/`svn` calling `SetBasicInfo` on every file coalesce into a
+        // single batched commit alongside `write()`/`set_size()`/`set_attributes()`.
+        self.store.put_cached_inode(
+            self.ws_id,
+            Arc::new(CachedInode {
+                inode_id: prev.inode_id,
+                kind: prev.kind,
+                size: prev.size,
+                attributes: prev.attributes,
+                created_ns: created.unwrap_or(prev.created_ns),
+                accessed_ns: accessed.unwrap_or(prev.accessed_ns),
+                written_ns: written.unwrap_or(prev.written_ns),
+                changed_ns: changed.unwrap_or(prev.changed_ns),
+                storage_mode: prev.storage_mode,
+                entries: prev.entries.clone(),
+                chunk_offsets: prev.chunk_offsets.clone(),
+                dirty: true,
+            }),
+        );
+        let dirty_len = self.set_dirty_times(file_id, created, accessed, written, changed);
+        if dirty_len >= DIRTY_FLUSH_THRESHOLD {
+            let _ = self.flush_all_dirty();
         }
         Ok(())
     }
@@ -1849,79 +2142,80 @@ impl WorkspaceOps for DedupWorkspaceBackend {
     fn set_attributes(&self, file_id: u64, attributes: Attributes) -> OpsResult<()> {
         validate_attributes(attributes.0).map_err(|_| OpsError::InvalidParameter)?;
         let _lock = self.store.lock_inode(self.ws_id, file_id);
-        if let Some(prev) = self.store.get_cached_inode(self.ws_id, file_id) {
-            if !prev.dirty && prev.attributes == attributes.0 {
-                return Ok(());
-            }
+        let mut db = DbConn::lazy(&self.ro_pool);
+        let prev = self
+            .load_inode_cached(&mut db, file_id)?
+            .ok_or(OpsError::NotFound)?;
+        if prev.attributes == attributes.0 {
+            return Ok(());
         }
-        self.flush_dirty_inode(file_id)?;
         let ts = now_ns();
-        let conn = self.store.lock_meta();
-        let mut stmt = conn
-            .prepare_cached(
-                "UPDATE inodes SET attributes = ?1, changed_ns = ?2 WHERE ws_id = ?3 AND inode_id = ?4",
-            )
-            .map_err(map_sql)?;
-        let updated = stmt
-            .execute(params![
-                i64::from(attributes.0),
-                ts,
-                self.ws_id as i64,
-                file_id as i64,
-            ])
-            .map_err(map_sql)?;
-        if updated == 0 {
-            return Err(OpsError::NotFound);
-        }
-        self.note_write_activity(now_ns());
-        if let Some(prev) = self.store.get_cached_inode(self.ws_id, file_id) {
-            self.store.put_cached_inode(
-                self.ws_id,
-                Arc::new(CachedInode {
-                    inode_id: prev.inode_id,
-                    kind: prev.kind,
-                    size: prev.size,
-                    attributes: attributes.0,
-                    created_ns: prev.created_ns,
-                    accessed_ns: prev.accessed_ns,
-                    written_ns: prev.written_ns,
-                    changed_ns: ts,
-                    storage_mode: prev.storage_mode,
-                    entries: prev.entries.clone(),
-                    chunk_offsets: prev.chunk_offsets.clone(),
-                    dirty: false,
-                }),
-            );
+        self.store.put_cached_inode(
+            self.ws_id,
+            Arc::new(CachedInode {
+                inode_id: prev.inode_id,
+                kind: prev.kind,
+                size: prev.size,
+                attributes: attributes.0,
+                created_ns: prev.created_ns,
+                accessed_ns: prev.accessed_ns,
+                written_ns: prev.written_ns,
+                changed_ns: ts,
+                storage_mode: prev.storage_mode,
+                entries: prev.entries.clone(),
+                chunk_offsets: prev.chunk_offsets.clone(),
+                dirty: true,
+            }),
+        );
+        let dirty_len = self.set_dirty_attributes(file_id, attributes.0, ts);
+        if dirty_len >= DIRTY_FLUSH_THRESHOLD {
+            let _ = self.flush_all_dirty();
         }
         Ok(())
     }
 
     fn rename(&self, from: &Path<'_>, to: &Path<'_>, replace: bool) -> OpsResult<RenameOutcome> {
-        self.flush_all_dirty()?;
         let mut conn = self.store.lock_meta();
-        let Some((src_parent, _, src_fold)) = self.resolve_parent(&conn, from)? else {
+        let Some((src_parent, _, src_fold)) =
+            self.resolve_parent(&mut DbConn::Borrowed(&conn), from)?
+        else {
             return Err(OpsError::InvalidParameter);
         };
-        let Some((dst_parent, dst_disp, dst_fold)) = self.resolve_parent(&conn, to)? else {
+        let Some((dst_parent, dst_disp, dst_fold)) =
+            self.resolve_parent(&mut DbConn::Borrowed(&conn), to)?
+        else {
             return Err(OpsError::InvalidParameter);
         };
-        let Some((src_id, src_kind, _)) = self.lookup_child_db(&conn, src_parent, &src_fold)? else {
+        let Some((src_id, src_kind, src_disp)) =
+            self.lookup_child_db(&conn, src_parent, &src_fold)?
+        else {
             return Err(OpsError::NotFound);
         };
 
         // Case-only or identical rename within the same parent.
         if src_parent == dst_parent && src_fold == dst_fold {
-            conn.execute(
-                "UPDATE dentries SET display_name = ?1 WHERE ws_id = ?2 AND parent_id = ?3 AND folded_name = ?4",
-                params![
-                    dst_disp.as_slice(),
-                    self.ws_id as i64,
-                    src_parent as i64,
-                    src_fold.as_slice(),
-                ],
-            )
-            .map_err(map_sql)?;
-            self.cache_dentry_mutation(src_parent, src_fold, (src_id, src_kind, dst_disp.clone()));
+            if src_disp != dst_disp {
+                let ts = now_ns();
+                let tx = begin_write_tx(&mut conn).map_err(map_sql)?;
+                tx.execute(
+                    "UPDATE dentries SET display_name = ?1 WHERE ws_id = ?2 AND parent_id = ?3 AND folded_name = ?4",
+                    params![
+                        dst_disp.as_slice(),
+                        self.ws_id as i64,
+                        src_parent as i64,
+                        src_fold.as_slice(),
+                    ],
+                )
+                .map_err(map_sql)?;
+                self.touch_dir_tx(&tx, src_parent, ts)?;
+                tx.commit().map_err(map_sql)?;
+                self.touch_dir_cache(src_parent, ts);
+                self.cache_dentry_mutation(
+                    src_parent,
+                    src_fold,
+                    (src_id, src_kind, dst_disp.clone()),
+                );
+            }
             return Ok(RenameOutcome {
                 file_id: src_id,
                 binding: (dst_parent, dst_disp),
@@ -1968,7 +2262,8 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             replaced_id = Some(dst_id);
         }
 
-        let tx = conn.transaction().map_err(map_sql)?;
+        let ts = now_ns();
+        let tx = begin_write_tx(&mut conn).map_err(map_sql)?;
         let mut deleted_chunks = Vec::new();
         if let Some(dst_id) = replaced_id {
             if let Some(old_row) = load_inode(&tx, self.ws_id, dst_id).map_err(map_err)? {
@@ -2008,17 +2303,87 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             ],
         )
         .map_err(map_sql)?;
+        let src_dirty = self.get_dirty(src_id);
         if src_kind == KIND_FILE {
             let pinned = std::str::from_utf8(&dst_disp)
                 .map(is_hot_db_name)
                 .unwrap_or(false);
+            if let Some(d) = src_dirty {
+                let (ov_size, ov_dirty_ts) = match d.overlay_size {
+                    Some((sz, ts)) => (Some(sz as i64), Some(ts)),
+                    None => (None, None),
+                };
+                tx.execute(
+                    "UPDATE inodes
+                     SET changed_ns     = ?1,
+                         pinned_overlay = ?2,
+                         size           = COALESCE(CASE WHEN storage_mode = ?5 THEN ?6 END, size),
+                         dirty_since_ns = COALESCE(CASE WHEN storage_mode = ?5 THEN ?7 END, dirty_since_ns),
+                         attributes     = COALESCE(?8, attributes),
+                         created_ns     = COALESCE(?9, created_ns),
+                         accessed_ns    = COALESCE(?10, accessed_ns),
+                         written_ns     = COALESCE(?11, written_ns)
+                     WHERE ws_id = ?3 AND inode_id = ?4",
+                    params![
+                        ts,
+                        i64::from(pinned),
+                        self.ws_id as i64,
+                        src_id as i64,
+                        i64::from(STORAGE_OVERLAY),
+                        ov_size,
+                        ov_dirty_ts,
+                        d.attributes.map(i64::from),
+                        d.created_ns,
+                        d.accessed_ns,
+                        d.written_ns,
+                    ],
+                )
+                .map_err(map_sql)?;
+            } else {
+                tx.execute(
+                    "UPDATE inodes SET changed_ns = ?1, pinned_overlay = ?2 WHERE ws_id = ?3 AND inode_id = ?4",
+                    params![ts, i64::from(pinned), self.ws_id as i64, src_id as i64],
+                )
+                .map_err(map_sql)?;
+            }
+        } else if let Some(d) = src_dirty {
             tx.execute(
-                "UPDATE inodes SET changed_ns = ?1, pinned_overlay = ?2 WHERE ws_id = ?3 AND inode_id = ?4",
-                params![now_ns(), i64::from(pinned), self.ws_id as i64, src_id as i64],
+                "UPDATE inodes
+                 SET attributes  = COALESCE(?1, attributes),
+                     created_ns  = COALESCE(?2, created_ns),
+                     accessed_ns = COALESCE(?3, accessed_ns),
+                     written_ns  = COALESCE(?4, written_ns),
+                     changed_ns  = ?5
+                 WHERE ws_id = ?6 AND inode_id = ?7",
+                params![
+                    d.attributes.map(i64::from),
+                    d.created_ns,
+                    d.accessed_ns,
+                    d.written_ns,
+                    ts,
+                    self.ws_id as i64,
+                    src_id as i64,
+                ],
             )
             .map_err(map_sql)?;
         }
+        self.touch_dir_tx(&tx, src_parent, ts)?;
+        if dst_parent != src_parent {
+            self.touch_dir_tx(&tx, dst_parent, ts)?;
+        }
         tx.commit().map_err(map_sql)?;
+        self.touch_dir_cache(src_parent, ts);
+        if dst_parent != src_parent {
+            self.touch_dir_cache(dst_parent, ts);
+        }
+        drop(conn);
+        if let Some(d) = src_dirty {
+            let mut guard = self.dirty_inodes.lock().unwrap();
+            if guard.get(&src_id) == Some(&d) {
+                guard.remove(&src_id);
+                self.dirty_count.store(guard.len(), Ordering::Release);
+            }
+        }
         self.store.invalidate_chunk_locs(&deleted_chunks);
 
         self.invalidate_dentry(src_parent, &src_fold);
@@ -2076,7 +2441,8 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             .map_err(map_err)?
             .ok_or(OpsError::NotFound)?;
 
-        let tx = conn.transaction().map_err(map_sql)?;
+        let ts = now_ns();
+        let tx = begin_write_tx(&mut conn).map_err(map_sql)?;
         let deleted_chunks = if old_row.storage_mode == STORAGE_CHUNKS && !old_row.manifest.is_empty() {
             release_manifest_chunks(&tx, &old_row.manifest).map_err(map_err)?
         } else {
@@ -2092,7 +2458,9 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             params![self.ws_id as i64, child_id as i64],
         )
         .map_err(map_sql)?;
+        self.touch_dir_tx(&tx, parent, ts)?;
         tx.commit().map_err(map_sql)?;
+        self.touch_dir_cache(parent, ts);
         self.store.invalidate_chunk_locs(&deleted_chunks);
 
         self.invalidate_dentry(parent, &folded);
@@ -2148,9 +2516,13 @@ impl WorkspaceOps for DedupWorkspaceBackend {
 
     fn checkpoint_wal(&self) -> OpsResult<()> {
         // M4 / N1: Run WAL checkpoint on a dedicated connection OUTSIDE `store.lock_meta()`.
-        // Use non-blocking `PASSIVE` during active workloads (`PRAGMA journal_size_limit = 64 MiB`
-        // bounds WAL growth); only attempt `TRUNCATE` (with a 20ms timeout and verified result row)
-        // when the workspace has been truly write-idle for >= 60s AND `dirty_count == 0`.
+        // Stage 1 uses non-blocking `PASSIVE` so almost all WAL backfilling happens without
+        // blocking foreground writers. Because continuous write workloads (`svn co` / Unity import)
+        // can append new frames during `PASSIVE` and prevent SQLite from ever wrapping the WAL
+        // back to frame 1, Stage 2 escalates to a brief bounded `TRUNCATE` (200ms timeout) once
+        // the WAL reaches `WAL_TRUNCATE_THRESHOLD_FRAMES` (64 MiB): since Stage 1 already backfilled
+        // almost everything, Stage 2 only copies the tiny tail and resets WAL/SHM back to 0/32 KiB.
+        const WAL_TRUNCATE_THRESHOLD_FRAMES: i64 = 16_384; // 64 MiB of 4 KiB pages
         let mut slot = self.checkpoint_conn.lock().unwrap();
         if slot.is_none() {
             let conn = self.store.open_conn().map_err(map_err)?;
@@ -2166,24 +2538,54 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         let tick = self.checkpoint_ticks.fetch_add(1, Ordering::Relaxed) + 1;
         let now_secs = (now_ns().max(0) as u64) / 1_000_000_000;
         let idle_secs = now_secs.saturating_sub(self.last_write_secs.load(Ordering::Relaxed));
-        let try_truncate =
+        let try_idle_truncate =
             tick % 10 == 0 && self.dirty_count.load(Ordering::Relaxed) == 0 && idle_secs >= 60;
-        if try_truncate {
-            if !wal_checkpoint_truncate_complete(conn) {
-                let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get::<_, i64>(0));
+        let passive_res = if try_idle_truncate {
+            if wal_checkpoint_truncate_complete(conn) {
+                None
+            } else {
+                conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .ok()
             }
         } else {
-            let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get::<_, i64>(0));
+            conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .ok()
+        };
+        if let Some((busy, log, checkpointed)) = passive_res {
+            if log >= WAL_TRUNCATE_THRESHOLD_FRAMES {
+                // Stage 2: Briefly wait for in-flight readers/writers so SQLite resets the WAL
+                // back to frame 1 and truncates it, preventing unbounded SHM hash-table growth.
+                let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
+                let truncated = wal_checkpoint_truncate_complete(conn);
+                let _ = conn.busy_timeout(std::time::Duration::from_millis(20));
+                if !truncated && log >= 32_768 && (tick == 1 || tick % 10 == 0) {
+                    eprintln!(
+                        "[dedupfs] warning: WAL checkpoint falling behind (busy={busy}, log={log} frames, checkpointed={checkpointed} frames)"
+                    );
+                }
+            }
         }
         Ok(())
     }
 
     fn lookup_info(&self, path: &Path<'_>) -> OpsResult<NodeInfo> {
-        let conn = self.ro_pool.get()?;
-        let child_id = match self.resolve_parent(&conn, path)? {
+        let mut db = DbConn::lazy(&self.ro_pool);
+        let child_id = match self.resolve_parent(&mut db, path)? {
             None => ROOT_INODE,
             Some((parent_id, _, leaf_fold)) => {
-                let Some((cid, _, _)) = self.lookup_child_cached(&conn, parent_id, &leaf_fold)?
+                let Some((cid, _, _)) = self.lookup_child_cached(&mut db, parent_id, &leaf_fold)?
                 else {
                     return Err(OpsError::NotFound);
                 };
@@ -2191,21 +2593,21 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             }
         };
         let row = self
-            .load_inode_cached(&conn, child_id)?
+            .load_inode_cached(&mut db, child_id)?
             .ok_or(OpsError::NotFound)?;
         Ok(cached_to_node_info(&row))
     }
 
     fn lookup_child_info(&self, parent_id: u64, name: &[u8]) -> OpsResult<(Vec<u8>, NodeInfo)> {
-        let conn = self.ro_pool.get()?;
+        let mut db = DbConn::lazy(&self.ro_pool);
         let folded = fold_bytes(name);
         let Some((child_id, _, stored_name)) =
-            self.lookup_child_cached(&conn, parent_id, &folded)?
+            self.lookup_child_cached(&mut db, parent_id, &folded)?
         else {
             return Err(OpsError::NotFound);
         };
         let row = self
-            .load_inode_cached(&conn, child_id)?
+            .load_inode_cached(&mut db, child_id)?
             .ok_or(OpsError::NotFound)?;
         Ok((stored_name, cached_to_node_info(&row)))
     }
@@ -2217,13 +2619,13 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         target: OpenTarget,
     ) -> OpsResult<OpenOutcome> {
         // Fast concurrent RO path for `Open` and already-existing `OpenIf` (handles files, dirs,
-        // and root in ONE path walk with ZERO write-lock contention).
+        // and root in ONE path walk with ZERO write-lock or pool-lock contention on cache hits).
         if matches!(disposition, Disposition::Open | Disposition::OpenIf) {
-            let conn = self.ro_pool.get()?;
-            let resolved = match self.resolve_parent(&conn, path) {
+            let mut db = DbConn::lazy(&self.ro_pool);
+            let resolved = match self.resolve_parent(&mut db, path) {
                 Ok(None) => Some((ROOT_INODE, KIND_DIR, ROOT_INODE, Vec::new())),
                 Ok(Some((parent_id, _, leaf_fold))) => self
-                    .lookup_child_cached(&conn, parent_id, &leaf_fold)?
+                    .lookup_child_cached(&mut db, parent_id, &leaf_fold)?
                     .map(|(cid, kind, stored)| (cid, kind, parent_id, stored)),
                 Err(OpsError::NotFound) if disposition == Disposition::OpenIf => {
                     return Err(OpsError::NotFound);
@@ -2238,7 +2640,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                     return Err(OpsError::NotADirectory);
                 }
                 let row = self
-                    .load_inode_cached(&conn, child_id)?
+                    .load_inode_cached(&mut db, child_id)?
                     .ok_or(OpsError::NotFound)?;
                 let info = cached_to_node_info(&row);
                 return Ok(OpenOutcome {
@@ -2302,6 +2704,79 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                 Err(err) => Err(err),
             },
         }
+    }
+
+    fn open_entry_normalized(
+        &self,
+        path: &Path<'_>,
+        disposition: Disposition,
+        target: OpenTarget,
+    ) -> OpsResult<(OpenOutcome, Option<String>)> {
+        // Single-walk concurrent RO fast path: resolves canonical stored case for every path
+        // component directly from `DentryCache` with zero extra lookups and zero pool-lock traffic.
+        if matches!(disposition, Disposition::Open | Disposition::OpenIf) {
+            let mut db = DbConn::lazy(&self.ro_pool);
+            let resolved = match self.resolve_parent_with_canonical(&mut db, path) {
+                Ok(None) => Some((ROOT_INODE, KIND_DIR, ROOT_INODE, Vec::new(), "\\".to_owned())),
+                Ok(Some((parent_id, _, leaf_fold, mut prefix))) => self
+                    .lookup_child_cached(&mut db, parent_id, &leaf_fold)?
+                    .map(|(cid, kind, stored)| {
+                        prefix.push('\\');
+                        prefix.push_str(&String::from_utf8_lossy(&stored));
+                        (cid, kind, parent_id, stored, prefix)
+                    }),
+                Err(OpsError::NotFound) if disposition == Disposition::OpenIf => {
+                    return Err(OpsError::NotFound);
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some((child_id, kind, parent_id, stored_name, canonical)) = resolved {
+                if target == OpenTarget::FileOnly && kind == KIND_DIR {
+                    return Err(OpsError::IsADirectory);
+                }
+                if target == OpenTarget::DirOnly && kind != KIND_DIR {
+                    return Err(OpsError::NotADirectory);
+                }
+                let row = self
+                    .load_inode_cached(&mut db, child_id)?
+                    .ok_or(OpsError::NotFound)?;
+                let info = cached_to_node_info(&row);
+                return Ok((
+                    OpenOutcome {
+                        file_id: info.file_id,
+                        kind: info.kind,
+                        action: Action::Open,
+                        size: info.size,
+                        times: info.times,
+                        attributes: info.attributes,
+                        binding: (parent_id, stored_name),
+                        replaced: None,
+                    },
+                    Some(canonical),
+                ));
+            }
+            if disposition == Disposition::Open {
+                return Err(OpsError::NotFound);
+            }
+        }
+
+        // Write / create path: run normal `open_entry`, then assemble canonical parent prefix +
+        // stored leaf name from `DentryCache` (hot in memory).
+        let outcome = self.open_entry(path, disposition, target)?;
+        let canonical = if outcome.binding.1.is_empty() {
+            "\\".to_owned()
+        } else {
+            let mut db = DbConn::lazy(&self.ro_pool);
+            match self.resolve_parent_with_canonical(&mut db, path) {
+                Ok(Some((_, _, _, mut prefix))) => {
+                    prefix.push('\\');
+                    prefix.push_str(&String::from_utf8_lossy(&outcome.binding.1));
+                    prefix
+                }
+                _ => fs_winfsp::ops::default_normalized_windows_path(path, &outcome.binding.1),
+            }
+        };
+        Ok((outcome, Some(canonical)))
     }
 
     fn read_dir_utf16_cached(&self, dir_id: u64) -> OpsResult<fs_winfsp::ops::DirListingUtf16> {
@@ -2408,6 +2883,57 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         };
         Ok(Arc::new(entries))
     }
+
+    fn try_fill_dir_first_page(
+        &self,
+        dir_id: u64,
+        out: &mut fs_winfsp::dir_buffer::DirBuffer<'_>,
+    ) -> OpsResult<Option<bool>> {
+        const DOT: [u16; 1] = [b'.' as u16];
+        const DOTDOT: [u16; 2] = [b'.' as u16, b'.' as u16];
+
+        let cached_names = {
+            let guard = self.dentry_shard(dir_id).read().unwrap();
+            guard.get(dir_id).and_then(|dir| {
+                dir.referenced.store(true, Ordering::Relaxed);
+                dir.complete.then(|| dir.sorted_names.clone()).flatten()
+            })
+        };
+        let Some(names) = cached_names else {
+            return Ok(None);
+        };
+
+        if dir_id != ROOT_INODE {
+            let Some(self_cached) = self.store.get_cached_inode(self.ws_id, dir_id) else {
+                return Ok(None);
+            };
+            if let Ok(record) = fs_winfsp::file_info::file_info(&cached_to_node_info(&self_cached))
+            {
+                if !out.push(&DOT, &record) || !out.push(&DOTDOT, &record) {
+                    return Ok(Some(false));
+                }
+            }
+        }
+
+        for (u16_name, child_id) in names.iter() {
+            let Some(cached) = self.store.get_cached_inode(self.ws_id, *child_id) else {
+                out.reset();
+                return Ok(None);
+            };
+            if let Ok(record) = fs_winfsp::file_info::file_info(&cached_to_node_info(&cached)) {
+                if !out.push(u16_name, &record) {
+                    return Ok(Some(false));
+                }
+            }
+        }
+
+        let eof_written = if out.written() > 0 {
+            out.push_eof()
+        } else {
+            true
+        };
+        Ok(Some(eof_written))
+    }
 }
 
 impl DedupWorkspaceBackend {
@@ -2415,10 +2941,12 @@ impl DedupWorkspaceBackend {
     /// `NodeInfo`), avoiding follow-up `get_info` + `dir_binding` walks.
     fn mkdir_outcome(&self, path: &Path<'_>, allow_existing_dir: bool) -> OpsResult<OpenOutcome> {
         let mut conn = self.store.lock_meta();
-        let Some((parent_id, leaf_disp, leaf_fold)) = self.resolve_parent(&conn, path)? else {
+        let Some((parent_id, leaf_disp, leaf_fold)) =
+            self.resolve_parent(&mut DbConn::Borrowed(&conn), path)?
+        else {
             if allow_existing_dir {
                 let row = self
-                    .load_inode_cached(&conn, ROOT_INODE)?
+                    .load_inode_cached(&mut DbConn::Borrowed(&conn), ROOT_INODE)?
                     .ok_or(OpsError::NotFound)?;
                 let info = cached_to_node_info(&row);
                 return Ok(OpenOutcome {
@@ -2442,7 +2970,7 @@ impl DedupWorkspaceBackend {
                     return Err(OpsError::NotADirectory);
                 }
                 let row = self
-                    .load_inode_cached(&conn, child_id)?
+                    .load_inode_cached(&mut DbConn::Borrowed(&conn), child_id)?
                     .ok_or(OpsError::NotFound)?;
                 let info = cached_to_node_info(&row);
                 return Ok(OpenOutcome {
@@ -2459,7 +2987,7 @@ impl DedupWorkspaceBackend {
             return Err(OpsError::NameCollision);
         }
         let ts = now_ns();
-        let tx = conn.transaction().map_err(map_sql)?;
+        let tx = begin_write_tx(&mut conn).map_err(map_sql)?;
         let inode_id = self.alloc_inode(&tx)?;
         tx.execute(
             "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
@@ -2486,7 +3014,9 @@ impl DedupWorkspaceBackend {
             ],
         )
         .map_err(map_sql)?;
+        self.touch_dir_tx(&tx, parent_id, ts)?;
         tx.commit().map_err(map_sql)?;
+        self.touch_dir_cache(parent_id, ts);
         self.cache_dentry_mutation(parent_id, leaf_fold, (inode_id, KIND_DIR, leaf_disp.clone()));
         self.store.put_cached_inode(
             self.ws_id,
@@ -2564,7 +3094,7 @@ impl DedupWorkspaceBackend {
         self.flush_all_dirty()
             .map_err(|e| crate::Error::Other(format!("{e:?}")))?;
         let mut conn = self.store.lock_meta();
-        let tx = conn.transaction()?;
+        let tx = begin_write_tx(&mut conn)?;
         let mut alloc = |tx: &rusqlite::Connection, ws_id: u64| {
             if ws_id == self.ws_id {
                 self.alloc_inode(tx)
@@ -2594,14 +3124,29 @@ impl DedupWorkspaceBackend {
             )?,
         };
         tx.commit()?;
+        if inv.dst_ws_id == self.ws_id {
+            for &(dir_id, ts) in &inv.touched_dirs {
+                self.touch_dir_cache(dir_id, ts);
+            }
+        } else {
+            for &(dir_id, ts) in &inv.touched_dirs {
+                self.store.update_cached_inode_mtime(inv.dst_ws_id, dir_id, ts);
+            }
+        }
         drop(conn);
         self.note_write_activity(now_ns());
-        for inode_id in &inv.inodes {
-            self.store.invalidate_inode(self.ws_id, *inode_id);
-            self.clear_dirty(*inode_id);
-        }
-        for (parent_id, folded) in &inv.dentries {
-            self.invalidate_dentry(*parent_id, folded);
+        if inv.dst_ws_id == self.ws_id {
+            for inode_id in &inv.inodes {
+                self.store.invalidate_inode(self.ws_id, *inode_id);
+                self.clear_dirty(*inode_id);
+            }
+            for (parent_id, folded) in &inv.dentries {
+                self.invalidate_dentry(*parent_id, folded);
+            }
+        } else {
+            for inode_id in &inv.inodes {
+                self.store.invalidate_inode(inv.dst_ws_id, *inode_id);
+            }
         }
         Ok(summary)
     }

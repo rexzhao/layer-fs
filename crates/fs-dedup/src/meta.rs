@@ -8,10 +8,39 @@ use crate::chunker::{Codec, Hash32};
 use crate::error::{Error, Result};
 use crate::pack::{ChunkLoc, DEFAULT_PACK_TARGET_BYTES};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Strips the Windows verbatim `\\?\` prefix from standard local drive paths (`\\?\X:\...`)
+/// when the resulting path stays comfortably under Windows `MAX_PATH` (leaving headroom for
+/// SQLite's `-wal` / `-shm` / `-journal` suffixes).
+///
+/// `std::fs::canonicalize()` on Windows returns `\\?\X:\...`, which begins with `\\`. SQLite
+/// 3.53's `winIsUNCPath()` treats any path starting with `\\` as a UNC network share and enables
+/// `winShmNode.bUseSharedLockHandle = 1`. That code path has a race in `winShmLock()` where
+/// concurrent readers unlocking the same shared WAL read-mark both skip `UnlockFileEx`, leaking
+/// the OS byte lock on `hSharedShm` permanently and freezing all WAL checkpoints.
+pub(crate) fn normalize_local_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                let bytes = rest.as_bytes();
+                let is_drive_path = bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && (bytes[2] == b'\\' || bytes[2] == b'/');
+                if is_drive_path && rest.len() < 240 {
+                    return PathBuf::from(rest);
+                }
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 pub const STORE_FORMAT_VERSION: u32 = 1;
+pub const DEFAULT_WORKSPACE: &str = "main";
 pub const ROOT_INODE: u64 = 0;
 
 pub const KIND_FILE: u8 = 1;
@@ -21,7 +50,7 @@ pub const STORAGE_CHUNKS: u8 = 0;
 pub const STORAGE_OVERLAY: u8 = 1;
 
 fn default_verify_reads() -> bool {
-    true
+    false
 }
 
 /// Persistent store configuration written to `<store>/store.json`.
@@ -40,8 +69,9 @@ pub struct StoreConfig {
     /// creating dead pack churn.
     #[serde(default)]
     pub no_dedup: Vec<String>,
-    /// Q5: Verify BLAKE3-256 content digest on uncached `.pack` chunk reads (default: `true`).
-    /// Can be disabled for maximum cold-read throughput while relying on `fsck --verify-packs`.
+    /// Q5: Verify BLAKE3-256 content digest on every uncached `.pack` chunk read (default: `false`).
+    /// Record headers, `corrupt=1` flags, `gc`, and `fsck --verify-packs` are always verified;
+    /// enable `true` for paranoid per-read bit-rot checking at the cost of extra CPU on cold reads.
     #[serde(default = "default_verify_reads")]
     pub verify_reads: bool,
 }
@@ -55,7 +85,7 @@ impl Default for StoreConfig {
             volume_size_bytes: 2 * 1024 * 1024 * 1024 * 1024, // 2 TiB reported virtual volume
             import_exclude: Vec::new(),
             no_dedup: Vec::new(),
-            verify_reads: true,
+            verify_reads: false,
         }
     }
 }
@@ -258,9 +288,19 @@ CREATE TABLE IF NOT EXISTS import_state (
 ) WITHOUT ROWID;
 "#;
 
+/// Starts a `BEGIN IMMEDIATE` write transaction so SQLite acquires `WAL_WRITE_LOCK` up front
+/// and honors `busy_timeout` (30s) instead of immediately failing with `SQLITE_BUSY` on a
+/// deferred `SELECT` -> `UPDATE` upgrade while a concurrent `wal_checkpoint(TRUNCATE)` briefly
+/// holds the write lock.
+#[inline]
+pub(crate) fn begin_write_tx(conn: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+}
+
 /// Opens and configures `meta.sqlite` with fast WAL settings tuned for metadata-only workloads.
 pub fn open_meta_connection(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path)?;
+    let path = normalize_local_path(path);
+    let conn = Connection::open(&path)?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;\
@@ -298,8 +338,9 @@ pub fn open_meta_connection(path: &Path) -> Result<Connection> {
 /// Opens a fast read-only WAL connection for concurrent metadata queries (`read`, `get_info`,
 /// `read_dir`, `open_dir`) without contending with other readers or writer locks.
 pub fn open_readonly_meta_connection(path: &Path) -> Result<Connection> {
+    let path = normalize_local_path(path);
     let conn = Connection::open_with_flags(
-        path,
+        &path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;

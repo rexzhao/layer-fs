@@ -29,6 +29,11 @@ impl<'a> DirBuffer<'a> {
         self.written
     }
 
+    /// Resets the write cursor to zero (used if a zero-alloc fast path falls back before return).
+    pub fn reset(&mut self) {
+        self.written = 0;
+    }
+
     /// Appends one entry, if it fits **whole**.
     ///
     /// Returns `false` and writes nothing when the padded record does not fit: the caller then stops and reports what it has,
@@ -41,20 +46,53 @@ impl<'a> DirBuffer<'a> {
         }
         let start = self.written;
         let record = &mut self.bytes[start..start + padded];
-        // Zero the padding too: WinFsp may copy the whole padded span, and stale bytes there are indistinguishable from data.
-        record.fill(0);
         record[dir_info::SIZE_AT..dir_info::SIZE_AT + 2]
             .copy_from_slice(&u16::try_from(size).unwrap_or(u16::MAX).to_ne_bytes());
+        // Zero only the fixed header gaps and trailing alignment padding rather than clearing the
+        // entire record twice.
+        record[dir_info::SIZE_AT + 2..dir_info::FILE_INFO_AT].fill(0);
         let info_bytes = size_of_file_info();
         let value = info_bytes_bytes(info);
         record[dir_info::FILE_INFO_AT..dir_info::FILE_INFO_AT + info_bytes]
             .copy_from_slice(&value[..info_bytes]);
+        record[dir_info::FILE_INFO_AT + info_bytes..dir_info::NAME_AT].fill(0);
         let name_start = dir_info::NAME_AT;
+        let name_bytes = name.len() * 2;
+        #[cfg(target_endian = "little")]
+        // SAFETY: `u16` has no invalid bit patterns; on little-endian targets its native memory
+        // layout matches WinFsp's UTF-16LE `FileNameBuf` byte-for-byte, and `name_start +
+        // name_bytes == size <= padded == record.len()`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr().cast::<u8>(),
+                record.as_mut_ptr().add(name_start),
+                name_bytes,
+            );
+        }
+        #[cfg(not(target_endian = "little"))]
         for (index, unit) in name.iter().enumerate() {
             let at = name_start + index * 2;
             record[at..at + 2].copy_from_slice(&unit.to_ne_bytes());
         }
+        if size < padded {
+            record[size..padded].fill(0);
+        }
         self.written += padded;
+        true
+    }
+
+    /// Appends WinFsp's 2-byte EOF sentinel (`FSP_FSCTL_DIR_INFO::Size == 0`, equivalent to
+    /// `FspFileSystemAddDirInfo(NULL, ...)`) so the kernel FSD finishes the enumeration without
+    /// making a redundant second `ReadDirectory` round trip.
+    ///
+    /// Returns `false` and writes nothing if fewer than 2 bytes remain in the buffer.
+    pub fn push_eof(&mut self) -> bool {
+        if self.written + 2 > self.bytes.len() {
+            return false;
+        }
+        self.bytes[self.written] = 0;
+        self.bytes[self.written + 1] = 0;
+        self.written += 2;
         true
     }
 }

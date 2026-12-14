@@ -1,21 +1,23 @@
-//! Per-workspace local NTFS sparse-file overlay storage.
-//!
-//! All foreground writes go directly to sharded local NTFS files so Unity / Git / SVN
-//! write performance stays near native NTFS and hot databases (LMDB / SQLite) stay compatible.
-//!
-//! Open overlay handles are pooled in a CLOCK-LRU cache using `ParallelFile` (`FILE_FLAG_OVERLAPPED`
-//! on Windows + `FILE_SHARE_READ | WRITE | DELETE`) so concurrent random I/O (such as Unity's LMDB
-//! `ArtifactDB` / `SourceAssetDB` page reads) executes genuinely in parallel inside the Windows
-//! kernel without per-call `CreateFileW` / `CloseHandle` or synchronous `FILE_OBJECT` serialization.
+//! Per-workspace local NTFS overlay storage combining:
+//! 1. A per-workspace durable single-file staging slab (`overlay/<ws_id>/staging-<gen>.slab`,
+//!    1 pre-opened `ParallelFile` handle per workspace) for small files (`<= 256 KiB`).
+//!    Eliminates per-file host NTFS `CreateFileW`/`CloseHandle`/`DeleteFileW` syscalls and
+//!    endpoint-security / DLP file-hook overhead on small & ephemeral files.
+//! 2. Sharded loose NTFS sparse files (`overlay/<ws_id>/<shard>/i<inode_id>.dat`) pooled in a
+//!    CLOCK-LRU cache of `ParallelFile` (`FILE_FLAG_OVERLAPPED`) handles for files exceeding
+//!    256 KiB (or heavily fragmented random-write databases like LMDB / SQLite).
 
 use crate::error::Result;
 use crate::parallel_io::ParallelFile;
+use crate::slab::{SlabSetLenOutcome, SlabWriteOutcome, WorkspaceSlab, SLAB_MAX_FILE_BYTES};
 use std::collections::{HashMap, VecDeque};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 const MAX_OPEN_OVERLAY_HANDLES: usize = 256;
+const OVERLAY_COPY_BLOCK: usize = 256 * 1024;
 
 struct OverlayHandlePool {
     handles: HashMap<(u64, u64), (Arc<ParallelFile>, bool)>,
@@ -74,11 +76,13 @@ impl OverlayHandlePool {
     }
 }
 
-/// Manages loose overlay files under `<store>/overlay/<ws_id>/<shard>/i<inode_id>.dat`.
+/// Manages per-workspace staging slabs (`staging-<gen>.slab`) and loose NTFS sparse overlay files
+/// (`<store>/overlay/<ws_id>/<shard>/i<inode_id>.dat`).
 #[derive(Clone)]
 pub struct OverlayStore {
     root: PathBuf,
     pool: Arc<Mutex<OverlayHandlePool>>,
+    slabs: Arc<RwLock<HashMap<u64, Arc<WorkspaceSlab>>>>,
 }
 
 impl OverlayStore {
@@ -86,6 +90,7 @@ impl OverlayStore {
         Self {
             root,
             pool: Arc::new(Mutex::new(OverlayHandlePool::new())),
+            slabs: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -98,8 +103,9 @@ impl OverlayStore {
         self.workspace_dir(ws_id).join(".clean")
     }
 
-    /// Pre-creates all 256 hex shard subdirectories (`00`..`ff`) for `ws_id` so subsequent file
-    /// creations never pay per-file `create_dir_all` syscalls.
+    /// Pre-creates all 256 hex shard subdirectories (`00`..`ff`) for `ws_id` so subsequent loose
+    /// file promotions never pay per-file `create_dir_all` syscalls, and eagerly opens the
+    /// workspace's staging slab so any prior crash recovery happens up front.
     pub fn precreate_shards(&self, ws_id: u64) {
         let ws_dir = self.workspace_dir(ws_id);
         let _ = fs::create_dir_all(&ws_dir);
@@ -107,8 +113,11 @@ impl OverlayStore {
             let dir = ws_dir.join(format!("{shard:02x}"));
             let _ = fs::create_dir(&dir);
         }
+        let _ = self.slab(ws_id);
     }
 
+    /// Returns the path of the loose NTFS overlay file for `(ws_id, inode_id)` (used once a file
+    /// exceeds `SLAB_MAX_FILE_BYTES` or is imported directly as a loose file).
     pub fn file_path(&self, ws_id: u64, inode_id: u64) -> PathBuf {
         let shard = format!("{:02x}", (inode_id & 0xff) as u8);
         self.workspace_dir(ws_id)
@@ -116,15 +125,61 @@ impl OverlayStore {
             .join(format!("i{inode_id}.dat"))
     }
 
-    /// Evicts any cached open file handle for `(ws_id, inode_id)`.
+    /// Opens (or retrieves from cache) the staging slab for `ws_id`.
+    pub fn slab(&self, ws_id: u64) -> Result<Arc<WorkspaceSlab>> {
+        if let Some(hit) = self.slabs.read().unwrap().get(&ws_id) {
+            return Ok(Arc::clone(hit));
+        }
+        let mut map = self.slabs.write().unwrap();
+        if let Some(hit) = map.get(&ws_id) {
+            return Ok(Arc::clone(hit));
+        }
+        let slab = WorkspaceSlab::open(self.workspace_dir(ws_id))?;
+        // If a prior crash occurred mid-promotion (after creating the loose file but before
+        // appending `REC_DEL` to the slab), drop the stale slab entry so the newer loose file wins.
+        let _ = slab.drop_if_promoted(|inode_id| self.file_path(ws_id, inode_id).exists());
+        let arc = Arc::new(slab);
+        map.insert(ws_id, Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Evicts any cached open loose file handle for `(ws_id, inode_id)`.
     pub fn evict_handle(&self, ws_id: u64, inode_id: u64) {
         self.pool.lock().unwrap().evict((ws_id, inode_id));
     }
 
-    /// Creates or truncates an overlay file for `(ws_id, inode_id)` and caches its parallel RW
-    /// handle directly in the handle pool so the immediately following `write()` avoids a second
-    /// `CreateFileW` syscall.
-    pub fn create_empty(&self, ws_id: u64, inode_id: u64) -> Result<Arc<ParallelFile>> {
+    /// Registers a brand-new empty inode in the workspace staging slab with ZERO host NTFS
+    /// syscalls (`CreateFileW` / `GetFileAttributesW` are completely bypassed).
+    pub fn create_empty_new(&self, ws_id: u64, inode_id: u64) -> Result<()> {
+        let slab = self.slab(ws_id)?;
+        slab.register_empty(inode_id)
+    }
+
+    /// Creates or truncates an overlay file for `(ws_id, inode_id)`, placing it in the workspace
+    /// staging slab. If a loose NTFS file previously existed for this inode, deletes it FIRST so
+    /// slab and loose storage never shadow each other.
+    pub fn create_empty(&self, ws_id: u64, inode_id: u64) -> Result<()> {
+        let slab = self.slab(ws_id)?;
+        if slab.contains(inode_id) {
+            return slab.register_empty(inode_id);
+        }
+        self.evict_handle(ws_id, inode_id);
+        let path = self.file_path(ws_id, inode_id);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        slab.register_empty(inode_id)
+    }
+
+    /// Creates a loose NTFS sparse file initialized with `initial` bytes and caches its handle.
+    fn create_loose_with_bytes(
+        &self,
+        ws_id: u64,
+        inode_id: u64,
+        initial: &[u8],
+    ) -> Result<Arc<ParallelFile>> {
         self.evict_handle(ws_id, inode_id);
         let path = self.file_path(ws_id, inode_id);
         let file = match ParallelFile::create_empty_rw(&path) {
@@ -137,6 +192,9 @@ impl OverlayStore {
             }
             Err(e) => return Err(e.into()),
         };
+        if !initial.is_empty() {
+            file.write_all_at(0, initial)?;
+        }
         let arc = Arc::new(file);
         self.pool
             .lock()
@@ -145,7 +203,7 @@ impl OverlayStore {
         Ok(arc)
     }
 
-    /// Opens an existing overlay file for parallel read/write (creating if absent).
+    /// Opens an existing loose overlay file for parallel read/write (creating if absent).
     /// Fast path tries opening directly in 1 syscall without `create_dir_all` / `exists`.
     fn open_rw(&self, ws_id: u64, inode_id: u64) -> Result<ParallelFile> {
         let path = self.file_path(ws_id, inode_id);
@@ -160,14 +218,28 @@ impl OverlayStore {
         Ok(ParallelFile::open_or_create_rw(&path)?)
     }
 
-    /// Returns the on-disk byte length of `(ws_id, inode_id)`'s overlay file if it exists.
+    /// Returns `true` if `(ws_id, inode_id)` exists in either the staging slab or as a loose file.
+    pub fn exists(&self, ws_id: u64, inode_id: u64) -> bool {
+        if self.slab(ws_id).is_ok_and(|s| s.contains(inode_id)) {
+            return true;
+        }
+        self.file_path(ws_id, inode_id).exists()
+    }
+
+    /// Returns the on-disk byte length of `(ws_id, inode_id)`'s overlay payload if present in
+    /// either the staging slab or as a loose NTFS file.
     pub fn file_len_if_exists(&self, ws_id: u64, inode_id: u64) -> Option<u64> {
+        if let Ok(slab) = self.slab(ws_id) {
+            if let Some(len) = slab.file_len(inode_id) {
+                return Some(len);
+            }
+        }
         fs::metadata(self.file_path(ws_id, inode_id))
             .ok()
             .map(|m| m.len())
     }
 
-    /// Gets a pooled parallel RW handle for an existing overlay file (or `None` if absent).
+    /// Gets a pooled parallel RW handle for an existing loose overlay file (or `None` if absent).
     fn get_cached_existing(&self, ws_id: u64, inode_id: u64) -> Result<Option<Arc<ParallelFile>>> {
         let key = (ws_id, inode_id);
         if let Some(hit) = self.pool.lock().unwrap().get(key) {
@@ -192,7 +264,7 @@ impl OverlayStore {
         Ok(Some(arc))
     }
 
-    /// Gets a pooled parallel RW handle for `(ws_id, inode_id)`, creating the file if absent.
+    /// Gets a pooled parallel RW handle for a loose overlay file, creating it if absent.
     fn get_cached_rw(&self, ws_id: u64, inode_id: u64) -> Result<Arc<ParallelFile>> {
         let key = (ws_id, inode_id);
         if let Some(hit) = self.pool.lock().unwrap().get(key) {
@@ -209,8 +281,8 @@ impl OverlayStore {
         self.read_at_known_len(ws_id, inode_id, None, offset, len)
     }
 
-    /// Positional read using a pooled parallel file handle. When `known_len` is provided from
-    /// `CachedInode`, avoids even the per-call `metadata()` syscall.
+    /// Positional read using either the staging slab or a pooled loose handle. When `known_len` is
+    /// provided from `CachedInode`, avoids per-call `metadata()` syscalls.
     pub fn read_at_known_len(
         &self,
         ws_id: u64,
@@ -240,6 +312,12 @@ impl OverlayStore {
         if dst.is_empty() {
             return Ok(0);
         }
+        if let Some(n) = self
+            .slab(ws_id)?
+            .read_into(inode_id, known_len, offset, dst)?
+        {
+            return Ok(n);
+        }
         let Some(file) = self.get_cached_existing(ws_id, inode_id)? else {
             return Ok(0);
         };
@@ -267,7 +345,113 @@ impl OverlayStore {
         Ok(done)
     }
 
-    /// Positional write to an overlay file, returning `offset + data.len()` without an extra `metadata()` syscall.
+    /// Exact positional read from either the staging slab or loose file (used by dedup chunk
+    /// recovery). Returns `Ok(true)` iff all `dst.len()` bytes were read.
+    pub fn read_exact_at(
+        &self,
+        ws_id: u64,
+        inode_id: u64,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<bool> {
+        if dst.is_empty() {
+            return Ok(true);
+        }
+        if let Some(n) = self.slab(ws_id)?.read_into(inode_id, None, offset, dst)? {
+            return Ok(n == dst.len());
+        }
+        let Some(file) = self.get_cached_existing(ws_id, inode_id)? else {
+            return Ok(false);
+        };
+        let mut done = 0usize;
+        while done < dst.len() {
+            let n = file.read_at(offset + done as u64, &mut dst[done..])?;
+            if n == 0 {
+                return Ok(false);
+            }
+            done += n;
+        }
+        Ok(true)
+    }
+
+    /// Streams an overlay file (whether in the staging slab or a loose NTFS file) through FastCDC,
+    /// returning `Ok(Some(total_bytes))` or `Ok(None)` if no overlay payload exists.
+    pub fn chunk_file<F>(&self, ws_id: u64, inode_id: u64, mut on_chunk: F) -> Result<Option<u64>>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        if let Some(bytes) = self.slab(ws_id)?.read_all(inode_id)? {
+            let mut off = 0usize;
+            while off < bytes.len() {
+                let cut = crate::chunker::next_cut(&bytes[off..]);
+                on_chunk(&bytes[off..off + cut])?;
+                off += cut;
+            }
+            return Ok(Some(bytes.len() as u64));
+        }
+        let path = self.file_path(ws_id, inode_id);
+        let mut file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let len = crate::chunker::chunk_reader(&mut file, on_chunk)?;
+        Ok(Some(len))
+    }
+
+    /// Copies the overlay payload of `(src_ws, src_inode)` into `(dst_ws, dst_inode)`.
+    /// Small payloads land directly in the destination workspace's staging slab; large payloads
+    /// stream directly to a loose NTFS file. Returns `Ok(None)` if the source payload is absent.
+    pub fn copy_file(
+        &self,
+        src_ws: u64,
+        src_inode: u64,
+        dst_ws: u64,
+        dst_inode: u64,
+    ) -> Result<Option<u64>> {
+        if let Some(bytes) = self.slab(src_ws)?.read_all(src_inode)? {
+            self.create_empty(dst_ws, dst_inode)?;
+            if !bytes.is_empty() {
+                self.write_at_fast(dst_ws, dst_inode, 0, &bytes)?;
+            }
+            return Ok(Some(bytes.len() as u64));
+        }
+        let src_path = self.file_path(src_ws, src_inode);
+        let mut input = match File::open(&src_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let src_len = input.metadata()?.len();
+        if src_len <= SLAB_MAX_FILE_BYTES as u64 {
+            let mut buf = Vec::with_capacity(src_len as usize);
+            input.read_to_end(&mut buf)?;
+            self.create_empty(dst_ws, dst_inode)?;
+            if !buf.is_empty() {
+                self.write_at_fast(dst_ws, dst_inode, 0, &buf)?;
+            }
+            return Ok(Some(buf.len() as u64));
+        }
+
+        let dst_slab = self.slab(dst_ws)?;
+        let dst_file = self.create_loose_with_bytes(dst_ws, dst_inode, &[])?;
+        let mut buf = vec![0u8; OVERLAY_COPY_BLOCK];
+        let mut offset = 0u64;
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst_file.write_all_at(offset, &buf[..n])?;
+            offset += n as u64;
+        }
+        let _ = dst_slab.remove(dst_inode);
+        Ok(Some(offset))
+    }
+
+    /// Positional write to an overlay file, returning `offset + data.len()` without an extra
+    /// `metadata()` syscall. Transparently promotes slab files exceeding `SLAB_MAX_FILE_BYTES` (or
+    /// `SLAB_MAX_EXTENTS`) to loose NTFS sparse files.
     pub fn write_at_fast(
         &self,
         ws_id: u64,
@@ -275,17 +459,76 @@ impl OverlayStore {
         offset: u64,
         data: &[u8],
     ) -> Result<u64> {
+        let slab = self.slab(ws_id)?;
+        match slab.try_write(inode_id, offset, data)? {
+            SlabWriteOutcome::Written(end_pos) => return Ok(end_pos),
+            SlabWriteOutcome::NeedsPromote(existing) => {
+                // Write loose file FIRST, then remove slab entry so crash recovery always sees
+                // complete data in the loose file.
+                let file = self.create_loose_with_bytes(ws_id, inode_id, &existing)?;
+                if !data.is_empty() {
+                    file.write_all_at(offset, data)?;
+                }
+                let _ = slab.remove(inode_id);
+                return Ok(offset.saturating_add(data.len() as u64));
+            }
+            SlabWriteOutcome::NotInSlab => {}
+        }
+
+        // Not currently tracked in slab: if no loose handle is cached AND no loose file exists on
+        // disk (e.g. a reopened 0-byte `STORAGE_OVERLAY` inode) AND the write fits in the slab,
+        // stage it in the slab instead of creating a loose NTFS file.
+        let end_pos = offset.saturating_add(data.len() as u64);
+        if end_pos <= SLAB_MAX_FILE_BYTES as u64 {
+            let has_cached_loose = self.pool.lock().unwrap().get((ws_id, inode_id)).is_some();
+            if !has_cached_loose && !self.file_path(ws_id, inode_id).exists() {
+                slab.register_empty(inode_id)?;
+                if let SlabWriteOutcome::Written(ep) = slab.try_write(inode_id, offset, data)? {
+                    return Ok(ep);
+                }
+            }
+        }
+
         let file = self.get_cached_rw(ws_id, inode_id)?;
         file.write_all_at(offset, data)?;
-        Ok(offset.saturating_add(data.len() as u64))
+        Ok(end_pos)
     }
 
     /// Flushes OS buffers for an overlay file to durable storage (`FlushFileBuffers` / `fdatasync`).
-    /// Re-opens the file if its handle was previously evicted from the pool so `FlushFileBuffers`
-    /// semantics are always honored.
     pub fn sync_data(&self, ws_id: u64, inode_id: u64) -> Result<()> {
+        let slab = self.slab(ws_id)?;
+        if slab.contains(inode_id) {
+            return slab.sync_data();
+        }
         if let Some(file) = self.get_cached_existing(ws_id, inode_id)? {
             file.sync_data()?;
+        }
+        Ok(())
+    }
+
+    /// Flushes the workspace's active staging slab (if open) to durable storage.
+    pub fn sync_slab(&self, ws_id: u64) -> Result<()> {
+        let slab = self.slabs.read().unwrap().get(&ws_id).cloned();
+        if let Some(slab) = slab {
+            slab.sync_data()?;
+        }
+        Ok(())
+    }
+
+    /// Compacts or resets `ws_id`'s staging slab if dead space exceeds threshold.
+    pub fn compact_if_needed(&self, ws_id: u64) -> Result<()> {
+        let slab = self.slabs.read().unwrap().get(&ws_id).cloned();
+        if let Some(slab) = slab {
+            slab.compact_if_needed()?;
+        }
+        Ok(())
+    }
+
+    /// Compacts or resets all currently open workspace staging slabs if dead space exceeds threshold.
+    pub fn compact_all_if_needed(&self) -> Result<()> {
+        let slabs: Vec<Arc<WorkspaceSlab>> = self.slabs.read().unwrap().values().cloned().collect();
+        for slab in slabs {
+            slab.compact_if_needed()?;
         }
         Ok(())
     }
@@ -298,14 +541,38 @@ impl OverlayStore {
         offset: u64,
         data: &[u8],
     ) -> Result<u64> {
-        let _ = self.write_at_fast(ws_id, inode_id, offset, data)?;
-        let file = self.get_cached_rw(ws_id, inode_id)?;
-        Ok(file.len()?)
+        let end_pos = self.write_at_fast(ws_id, inode_id, offset, data)?;
+        Ok(self.file_len_if_exists(ws_id, inode_id).unwrap_or(end_pos))
     }
 
     /// Resizes an overlay file (truncating or sparse zero-extending).
-    /// Enables NTFS sparse attribute at most once per handle and only for >= 64 KiB extensions (N9).
+    /// Promotes slab files exceeding `SLAB_MAX_FILE_BYTES` transparently to loose NTFS sparse files.
     pub fn set_len(&self, ws_id: u64, inode_id: u64, new_len: u64) -> Result<()> {
+        let slab = self.slab(ws_id)?;
+        match slab.try_set_len(inode_id, new_len)? {
+            SlabSetLenOutcome::Updated => return Ok(()),
+            SlabSetLenOutcome::NeedsPromote(existing) => {
+                let file = self.create_loose_with_bytes(ws_id, inode_id, &existing)?;
+                if new_len >= 64 * 1024 {
+                    file.set_sparse();
+                }
+                file.set_len(new_len)?;
+                let _ = slab.remove(inode_id);
+                return Ok(());
+            }
+            SlabSetLenOutcome::NotInSlab => {}
+        }
+
+        if new_len <= SLAB_MAX_FILE_BYTES as u64 {
+            let has_cached_loose = self.pool.lock().unwrap().get((ws_id, inode_id)).is_some();
+            if !has_cached_loose && !self.file_path(ws_id, inode_id).exists() {
+                slab.register_empty(inode_id)?;
+                if matches!(slab.try_set_len(inode_id, new_len)?, SlabSetLenOutcome::Updated) {
+                    return Ok(());
+                }
+            }
+        }
+
         let file = self.get_cached_rw(ws_id, inode_id)?;
         if new_len >= 64 * 1024 {
             file.set_sparse();
@@ -314,19 +581,27 @@ impl OverlayStore {
         Ok(())
     }
 
-    /// Deletes the loose overlay file for `(ws_id, inode_id)` if present.
+    /// Deletes the overlay payload for `(ws_id, inode_id)` (from staging slab with 0 NTFS syscalls,
+    /// or loose file if promoted).
     pub fn remove_file(&self, ws_id: u64, inode_id: u64) -> Result<()> {
+        if self.slab(ws_id)?.remove(inode_id)? {
+            return Ok(());
+        }
         self.evict_handle(ws_id, inode_id);
         let path = self.file_path(ws_id, inode_id);
-        if path.exists() {
-            fs::remove_file(path)?;
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         Ok(())
     }
 
-    /// Deletes all overlay files for a removed workspace.
+    /// Deletes all overlay files (including the staging slab) for a removed workspace.
     pub fn remove_workspace(&self, ws_id: u64) -> Result<()> {
         self.pool.lock().unwrap().evict_workspace(ws_id);
+        // Drop the workspace's open staging slab handle BEFORE removing its directory on Windows!
+        self.slabs.write().unwrap().remove(&ws_id);
         let dir = self.workspace_dir(ws_id);
         if dir.exists() {
             fs::remove_dir_all(dir)?;
