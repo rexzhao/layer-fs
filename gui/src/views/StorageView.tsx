@@ -272,7 +272,7 @@ export function StorageView({ store, activeMount, onMountsChanged, onToast }: Pr
                 <div
                   style={{ width: `${Math.max(dbW, 0.8)}%` }}
                   className="bg-slate-400 h-full"
-                  title={`meta.sqlite: ${fmtBytes(s.meta_db_bytes)}`}
+                  title={`meta.v2.sqlite: ${fmtBytes(s.meta_db_bytes)}`}
                 />
               )}
             </div>
@@ -293,7 +293,7 @@ export function StorageView({ store, activeMount, onMountsChanged, onToast }: Pr
               <span className="flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-xs bg-slate-400" />
                 <Database className="w-3 h-3 text-slate-400" />
-                meta.sqlite：{fmtBytes(s.meta_db_bytes)}
+                meta.v2.sqlite：{fmtBytes(s.meta_db_bytes)}
               </span>
             </div>
           </div>

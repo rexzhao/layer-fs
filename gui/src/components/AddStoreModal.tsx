@@ -46,6 +46,8 @@ export function AddStoreModal({
   const [packSizeMb, setPackSizeMb] = useState(128);
   const [unityPreset, setUnityPreset] = useState(true);
 
+  const [preview, setPreview] = useState<{ path: string; report: string } | null>(null);
+  const upgrade = mode === "existing" && preview?.path === path.trim() ? preview : null;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -97,6 +99,16 @@ export function AddStoreModal({
     setError(null);
     try {
       if (mode === "existing") {
+        if (upgrade) {
+          await api.upgradeStore(upgrade.path);
+          setPreview(null);
+        } else {
+          const report = await api.previewStoreUpgrade(path.trim());
+          if (report) {
+            setPreview({ path: path.trim(), report });
+            return;
+          }
+        }
         const cfg = await api.addExistingStore(
           path.trim(),
           name.trim() || undefined,
@@ -129,6 +141,7 @@ export function AddStoreModal({
           <div className="font-semibold text-slate-900">添加 / 初始化 Store</div>
           <button
             onClick={onClose}
+            disabled={busy}
             className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100"
           >
             <X className="w-4 h-4" />
@@ -300,6 +313,15 @@ export function AddStoreModal({
             </div>
           )}
 
+          {upgrade && (
+            <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 space-y-2">
+              <p>检测到 v1 库，试转换通过。请保持卸载状态，确认后将校验数据并原地升级至 v2。</p>
+              <p className="break-all">{upgrade.path}</p>
+              <p>{upgrade.report}</p>
+              <p>保留旧元数据。首次可写打开（包括挂载）前可用 migrate --rollback 回滚。需要独立副本请取消并用 migrate --to。</p>
+            </div>
+          )}
+
           {error && (
             <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700 whitespace-pre-wrap">
               {error}
@@ -322,7 +344,7 @@ export function AddStoreModal({
             disabled={busy}
             className="px-4 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 disabled:opacity-50"
           >
-            {busy ? "处理中..." : mode === "existing" ? "添加到列表" : "初始化并添加"}
+            {busy ? "处理中..." : upgrade ? "确认原地升级并添加" : mode === "existing" ? "添加到列表" : "初始化并添加"}
           </button>
         </div>
       </div>

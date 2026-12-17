@@ -178,14 +178,24 @@ impl WorkspaceSlab {
     /// Opens and replays the latest `staging-<gen>.slab` inside `ws_dir` (if any), cleaning up
     /// stale `.tmp` files, older generations, and any torn tail record from a prior crash.
     pub fn open(ws_dir: PathBuf) -> Result<Self> {
+        Self::load(ws_dir, false)
+    }
+
+    /// Migration must never repair, truncate or remove anything from the source.
+    pub(crate) fn inspect(ws_dir: PathBuf) -> Result<Self> {
+        Self::load(ws_dir, true)
+    }
+
+    fn load(ws_dir: PathBuf, readonly: bool) -> Result<Self> {
         let mut gens: Vec<u64> = Vec::new();
-        if let Ok(rd) = fs::read_dir(&ws_dir) {
-            for entry in rd.flatten() {
+        if ws_dir.try_exists()? {
+            for entry in fs::read_dir(&ws_dir)? {
+                let entry = entry?;
                 let path = entry.path();
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if name.starts_with("staging-") && name.ends_with(".tmp") {
+                if !readonly && name.starts_with("staging-") && name.ends_with(".tmp") {
                     let _ = fs::remove_file(&path);
                     continue;
                 }
@@ -196,7 +206,7 @@ impl WorkspaceSlab {
         }
         gens.sort_unstable();
         let latest_gen = gens.pop();
-        for old_gen in gens {
+        for old_gen in gens.into_iter().filter(|_| !readonly) {
             let _ = fs::remove_file(slab_file_path(&ws_dir, old_gen));
         }
 
@@ -214,12 +224,22 @@ impl WorkspaceSlab {
         };
 
         let path = slab_file_path(&ws_dir, gen);
-        let file = ParallelFile::open_existing_rw(&path)?;
+        let file = if readonly {
+            ParallelFile::open_read(&path)?
+        } else {
+            ParallelFile::open_existing_rw(&path)?
+        };
         let disk_len = file.len()?;
         let mut files: HashMap<u64, SlabFile> = HashMap::new();
         let mut valid_pos = SLAB_HEADER_BYTES;
 
         if disk_len < SLAB_HEADER_BYTES {
+            if readonly {
+                return Err(Error::Corrupt(format!(
+                    "short slab header in {}",
+                    path.display()
+                )));
+            }
             file.write_all_at(0, &encode_file_header())?;
             file.set_len(SLAB_HEADER_BYTES)?;
         } else {
@@ -285,6 +305,12 @@ impl WorkspaceSlab {
                 valid_pos = pos;
             }
             if valid_pos < disk_len {
+                if readonly {
+                    return Err(Error::Corrupt(format!(
+                        "invalid slab tail in {}",
+                        path.display()
+                    )));
+                }
                 let _ = file.set_len(valid_pos);
             }
         }

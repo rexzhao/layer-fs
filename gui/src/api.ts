@@ -27,6 +27,8 @@ import type {
 export const api = {
   getBootstrap: () => invoke<BootstrapPayload>("get_bootstrap"),
   refreshMounts: () => invoke<[ActiveMountInfo[], string[]]>("refresh_mounts"),
+  previewStoreUpgrade: (path: string) => invoke<string | null>("preview_store_upgrade", { path }),
+  upgradeStore: (path: string) => invoke<void>("upgrade_store", { path }),
   addExistingStore: (path: string, name?: string, mountPoint?: string) =>
     invoke<AppConfig>("add_existing_store", {
       path,

@@ -178,6 +178,32 @@ pub fn refresh_mounts() -> Result<(Vec<ActiveMountInfo>, Vec<String>), String> {
 }
 
 #[tauri::command]
+pub async fn preview_store_upgrade(path: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use fs_dedup::migrate::{self, Mode};
+        let root = PathBuf::from(path);
+        if migrate::status(&root).map_err(|e| e.to_string())? == "v1" {
+            return migrate::upgrade(&root, Mode::DryRun).map(Some).map_err(|e| e.to_string());
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn upgrade_store(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use fs_dedup::migrate::{self, Mode};
+        migrate::upgrade(Path::new(&path), Mode::InPlace)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub fn add_existing_store(
     state: State<'_, AppState>,
     path: String,

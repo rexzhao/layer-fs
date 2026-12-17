@@ -9,7 +9,7 @@ A streamlined **multi-workspace, deduplicating WinFsp filesystem** for large rep
   - **Chunk store**: variable-size chunking, BLAKE3 hashing, `zstd1`/`lz4`/`none` codecs
     (8 KiB incompressibility probe, automatic fallback to raw), sealed ~128 MiB packs with
     per-chunk extents, pack pinning, dead-byte accounting.
-  - **Metadata**: a single SQLite database (`meta.sqlite`) holding inodes, dentries,
+  - **Metadata**: a single SQLite database (`meta.v2.sqlite`) holding inodes, dentries,
     manifests, packs and workspace records; WAL checkpoints and dirty-metadata flushes run
     on a dedicated maintenance thread so long sweeps never starve foreground writes.
   - **Workspaces**: `main` plus arbitrary named workspaces; `clone` shares chunk manifests
@@ -57,15 +57,22 @@ dedupfs --store F:\my-store mount main Z: --cache 256M --dedup-interval 60 --ded
 dedupfs umount Z:
 ```
 
+## Store upgrade
+
+New stores use v2. Close all v1 clients before running `dedupfs migrate <store> --dry-run`.
+Use `--to <new-dir>` to keep an independent v1 store. In-place rollback expires on
+the first writable open. See the [upgrade and recovery guide](docs/store-v2.md).
+
 ## Commands
 
 ```
-STORE DISCOVERY (all commands except `init`):
+STORE DISCOVERY (except init and migrate):
   1. `--store <dir>` (anywhere on the command line)
   2. Current directory or nearest ancestor store
   3. `DEDUPFS_STORE` environment variable
 
 dedupfs init [dir] [--codec zstd1|lz4|none] [--pack-size 128M] [--exclude <pat>] [--no-dedup <pat>] [--unity-preset]
+dedupfs migrate <store> [--dry-run | --to <new-dir> | --status | --rollback]
 dedupfs config [--add-exclude <pat>] [--rm-exclude <pat>] [--add-no-dedup <pat>] [--rm-no-dedup <pat>] [--unity-preset]
 dedupfs import <source_dir> [target_path] [--name <ws>] [--to <target_path>] [--update] [--exclude <pat>] [--threads N]
 dedupfs cp <src> <dst> [--ws <name>] [--into] [-k] [--allow-self]   (store-internal zero-copy)
@@ -73,10 +80,10 @@ dedupfs create <ws>
 dedupfs clone [src_ws] <new_ws>
 dedupfs rm <ws>
 dedupfs list
-dedupfs stats
+dedupfs stats [--rebuild]
 dedupfs dedup [ws] [--idle 0]
 dedupfs gc [--threshold 30]
-dedupfs fsck [--fix]
+dedupfs fsck [--fix] [--verify-packs] [--verify-stats]
 dedupfs mount [ws] <mount_point> [-d|--daemon] [--net] [--unc \\server\share]
                [--cache 256M] [--dedup-interval 60] [--dedup-idle 30]
                [--info-timeout 5000|infinite] [--fast-read] [--post-cleanup-modified-only]
@@ -87,7 +94,8 @@ dedupfs umount <mount_point> [--force]
 
 ```
 <store>/
-  meta.sqlite[.wal]   inodes, dentries, manifests, packs, workspaces
+  store.json          format version, metadata location and options
+  meta.v2.sqlite      inodes, dentries, manifests, packs, workspaces and statistics
   packs/NNNNNNNN.pack sealed chunk packs (plus .lock)
   overlay/            per-workspace uncommitted (loose) file payloads
   mounts/             mount liveness locks + per-mount logs

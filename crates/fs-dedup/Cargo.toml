@@ -21,7 +21,7 @@ fs-windows.workspace = true
 fs-winfsp.workspace = true
 layerfs-win32-host = { path = "../../upstream/crates/layerfs-win32-host" }
 lz4_flex = "0.11"
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["functions"] }
 serde.workspace = true
 serde_json.workspace = true
 zstd-sys = "2"

@@ -782,10 +782,11 @@ fn metadata_only_point_lookup_and_combined_io_survive_cache_eviction() {
     assert!(store.get_cached_inode(ws, id).unwrap().entries.is_none());
     assert_eq!(ops.read_file(id, 1, &mut buf).unwrap(), 2);
     assert_eq!(&buf, b"bcUUUU");
-    assert!(store.get_cached_inode(ws, id).unwrap().entries.is_some());
+    assert!(store.get_cached_inode(ws, id).unwrap().inline_chunk_id > 0);
     store.invalidate_inode(ws, id);
     ops.open_entry_normalized(&path, Disposition::Open, OpenTarget::Any).unwrap();
-    assert!(store.get_cached_inode(ws, id).unwrap().entries.is_some());
+    let cached = store.get_cached_inode(ws, id).unwrap();
+    assert!(cached.inline_chunk_id > 0 && cached.entries.is_none() && cached.chunk_offsets.is_none());
     // SetBasicInfo can still be buffered when the first write turns a packed file into an overlay.
     ops.set_basic_info(id, BasicInfoUpdate {
         attributes: Some(Attributes(2)),
@@ -1938,7 +1939,7 @@ fn r4_n7_n9_n10_n11_cached_utf16_listing_sparse_once_dir_error_codes_and_clean_t
         std::fs::read(store.overlay().clean_marker_path(ws_id)).unwrap(),
         b"clean"
     );
-    let wal_path = store_dir.join("meta.sqlite-wal");
+    let wal_path = store_dir.join("meta.v2.sqlite-wal");
     if wal_path.exists() {
         assert_eq!(
             std::fs::metadata(&wal_path).unwrap().len(),
@@ -2188,16 +2189,16 @@ fn r6_q5_verify_reads_config_fsck_verify_packs_and_gc_rejects_corrupt_pack() {
         let conn = store.open_conn().unwrap();
         let manifest: Vec<u8> = conn
             .query_row(
-                "SELECT i.manifest FROM dentries d JOIN inodes i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
-                 WHERE d.display_name = X'6B6565702E62696E'",
+                "SELECT i.manifest FROM dentries d JOIN inode_payloads i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
+                 WHERE display_name(d.folded_name,d.case_mask) = X'6B6565702E62696E'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
         let (pid, off): (i64, i64) = conn
             .query_row(
-                "SELECT pack_id, offset FROM chunks WHERE hash = ?1",
-                rusqlite::params![&manifest[..32]],
+                "SELECT pack_id, offset FROM chunks WHERE chunk_id = ?1",
+                rusqlite::params![fs_dedup::meta::decode_manifest(&manifest).unwrap()[0].id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
@@ -2283,18 +2284,18 @@ fn r7_r1_r3_store_wide_unsealed_scrub_and_epoch_scoped_update_recovery() {
         let (ep2, manifest): (i64, Vec<u8>) = conn
             .query_row(
                 "SELECT i.import_epoch, i.manifest
-                 FROM dentries d JOIN inodes i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
-                 WHERE d.ws_id = ?1 AND d.display_name = X'6E65775F746F726E2E62696E'",
+                 FROM dentries d JOIN inode_payloads i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
+                 WHERE d.ws_id = ?1 AND display_name(d.folded_name,d.case_mask) = X'6E65775F746F726E2E62696E'",
                 rusqlite::params![ws1_id as i64],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
         assert!(ep2 > 0);
-        let first_hash = &manifest[..32];
+        let first_id = fs_dedup::meta::decode_manifest(&manifest).unwrap()[0].id;
         let (pid, off): (i64, i64) = conn
             .query_row(
-                "SELECT pack_id, offset FROM chunks WHERE hash = ?1",
-                rusqlite::params![first_hash],
+                "SELECT pack_id, offset FROM chunks WHERE chunk_id = ?1",
+                rusqlite::params![first_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
@@ -2568,7 +2569,6 @@ fn wal_checkpoint_escalates_and_caps_wal_under_active_writes() {
     let store = DedupStore::init(&store_dir, StoreConfig::default()).unwrap();
     store.create_workspace("ws").unwrap();
     let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
-    let ws_id = backend.ws_id();
 
     // Generate > 16,384 WAL frames (> 64 MiB) via repeated updates without waiting 60s idle.
     let f = backend
@@ -2576,6 +2576,7 @@ fn wal_checkpoint_escalates_and_caps_wal_under_active_writes() {
         .unwrap();
     let conn = store.open_conn().unwrap();
     let _ = conn.execute_batch("PRAGMA wal_autocheckpoint = 0;");
+    conn.execute_batch("CREATE TABLE wal_churn(id INTEGER PRIMARY KEY, data BLOB);").unwrap();
     let mut big_blob = vec![0xABu8; 512 * 1024]; // ~128 overflow pages per update -> ~140 updates > 17,900 frames
     for i in 0..140u64 {
         let tag = i.to_le_bytes();
@@ -2583,8 +2584,8 @@ fn wal_checkpoint_escalates_and_caps_wal_under_active_writes() {
             page[..8].copy_from_slice(&tag);
         }
         conn.execute(
-            "UPDATE inodes SET manifest = ?1, changed_ns = ?2 WHERE ws_id = ?3 AND inode_id = ?4",
-            rusqlite::params![big_blob.as_slice(), i as i64, ws_id as i64, f.file_id as i64],
+            "INSERT OR REPLACE INTO wal_churn VALUES (1, ?1)",
+            rusqlite::params![big_blob.as_slice()],
         )
         .unwrap();
     }
@@ -2956,7 +2957,7 @@ fn slab_crash_recovery_truncates_torn_tail_and_reconciles_sizes() {
     let _ = std::fs::remove_file(ws_dir.join(".clean"));
 
     {
-        let conn = rusqlite::Connection::open(tmp.0.join("meta.sqlite")).unwrap();
+        let conn = rusqlite::Connection::open(tmp.0.join("meta.v2.sqlite")).unwrap();
         conn.execute(
             "UPDATE inodes SET size = 0 WHERE ws_id = ?1 AND inode_id = ?2",
             rusqlite::params![ws_id as i64, id2 as i64],

@@ -8,6 +8,7 @@ pub mod copy;
 pub mod error;
 pub mod filter;
 pub mod meta;
+pub mod migrate;
 pub mod mount;
 pub mod overlay;
 pub mod pack;

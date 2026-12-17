@@ -209,7 +209,7 @@ fn lookup_child(
 
 fn stored_display(conn: &Connection, ws_id: u64, parent_id: u64, folded: &[u8]) -> Result<Vec<u8>> {
     conn.query_row(
-        "SELECT display_name FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 AND folded_name = ?3",
+        "SELECT display_name(folded_name,case_mask) FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 AND folded_name = ?3",
         params![ws_id as i64, parent_id as i64, folded],
         |r| r.get::<_, Vec<u8>>(0),
     )
@@ -273,7 +273,7 @@ type DirChild = (Vec<u8>, Vec<u8>, u64, u8);
 
 fn list_dir(conn: &Connection, ws_id: u64, dir_id: u64) -> Result<Vec<DirChild>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT display_name, child_id, kind FROM dentries WHERE ws_id = ?1 AND parent_id = ?2",
+        "SELECT display_name(folded_name,case_mask), child_id, kind FROM dentries WHERE ws_id = ?1 AND parent_id = ?2",
     )?;
     let rows = stmt.query_map(params![ws_id as i64, dir_id as i64], |r| {
         Ok((
@@ -301,8 +301,8 @@ fn create_dir(
     let ts = now_ns();
     let inode_id = alloc(conn, ws_id)?;
     conn.execute(
-        "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
-         VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?4, ?4, ?5, X'', 0, 0)",
+        "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, dirty_since_ns, pinned_overlay)
+         VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?4, ?4, ?5, 0, 0)",
         params![
             ws_id as i64,
             inode_id as i64,
@@ -312,8 +312,8 @@ fn create_dir(
         ],
     )?;
     conn.execute(
-        "INSERT INTO dentries (ws_id, parent_id, folded_name, display_name, child_id, kind)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO dentries (ws_id, parent_id, folded_name, case_mask, child_id, kind)
+         VALUES (?1, ?2, ?3, case_mask(?4), ?5, ?6)",
         params![
             ws_id as i64,
             parent_id as i64,
@@ -357,17 +357,19 @@ fn ensure_dir(
     Ok(cur)
 }
 
-fn manifest_ref_counts(manifest: &[u8]) -> Result<HashMap<Hash32, u64>> {
+fn manifest_ref_counts(conn: &Connection, manifest: &[u8]) -> Result<HashMap<Hash32, u64>> {
     let mut counts = HashMap::new();
     for entry in decode_manifest(manifest)? {
-        *counts.entry(entry.hash).or_insert(0) += 1;
+        *counts
+            .entry(crate::meta::chunk_hash(conn, entry.id)?)
+            .or_insert(0) += 1;
     }
     Ok(counts)
 }
 
 /// Adds `+n` references to every hash in `counts`, cancelling against durably queued releases first
 /// so a pending `-n` and this `+n` cannot later cancel each other into a wrong `-n`.
-fn add_counts(store: &DedupStore, conn: &Connection, counts: HashMap<Hash32, u64>) -> Result<()> {
+fn add_counts(conn: &Connection, counts: HashMap<Hash32, u64>) -> Result<()> {
     for (hash, add) in counts {
         let pending: Option<i64> = conn
             .query_row(
@@ -399,7 +401,7 @@ fn add_counts(store: &DedupStore, conn: &Connection, counts: HashMap<Hash32, u64
         }
         // The source inode references this chunk, so a missing location row is a corrupt store,
         // not a race: fail loudly instead of storing a manifest that cannot be read back.
-        if store.resolve_chunk_loc(conn, &hash)?.is_none() {
+        if crate::meta::get_chunk_loc(conn, &hash)?.is_none() {
             return Err(Error::Corrupt(format!(
                 "chunk {:02x?} is referenced by the source manifest but has no location row; \
                  run `dedupfs fsck` before copying",
@@ -450,11 +452,12 @@ fn copy_file(
     if src.storage_mode == STORAGE_CHUNKS {
         // Share the manifest verbatim: the payload is already in a pack, so the only state that
         // changes is one inode row, one dentry row and `refcount += 1` per chunk.
-        let counts = manifest_ref_counts(&src.manifest)?;
-        add_counts(store, conn, counts.clone())?;
+        let counts = manifest_ref_counts(conn, &src.manifest)?;
+        add_counts(conn, counts.clone())?;
+        let (inline, count) = crate::meta::store_manifest(conn, dst_ws, inode_id, &src.manifest)?;
         conn.execute(
-            "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?6, ?9, ?10, 0, ?11)",
+            "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, inline_chunk_id, chunk_count, dirty_since_ns, pinned_overlay)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?6, ?9, ?10, ?12, 0, ?11)",
             params![
                 dst_ws as i64,
                 inode_id as i64,
@@ -465,8 +468,9 @@ fn copy_file(
                 src.accessed_ns,
                 src.written_ns,
                 i64::from(STORAGE_CHUNKS),
-                src.manifest.as_slice(),
+                inline,
                 i64::from(pinned),
+                count,
             ],
         )?;
         ctx.summary.chunk_files += 1;
@@ -489,8 +493,8 @@ fn copy_file(
             store.overlay().set_len(dst_ws, inode_id, src.size)?;
         }
         conn.execute(
-            "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?6, ?9, X'', ?6, ?10)",
+            "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, dirty_since_ns, pinned_overlay)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?6, ?9, ?6, ?10)",
             params![
                 dst_ws as i64,
                 inode_id as i64,
@@ -508,8 +512,8 @@ fn copy_file(
     }
 
     conn.execute(
-        "INSERT INTO dentries (ws_id, parent_id, folded_name, display_name, child_id, kind)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO dentries (ws_id, parent_id, folded_name, case_mask, child_id, kind)
+         VALUES (?1, ?2, ?3, case_mask(?4), ?5, ?6)",
         params![
             dst_ws as i64,
             parent_id as i64,

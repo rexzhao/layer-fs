@@ -154,6 +154,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap,
             commands::refresh_mounts,
+            commands::preview_store_upgrade,
+            commands::upgrade_store,
             commands::add_existing_store,
             commands::init_new_store,
             commands::remove_store_from_list,

@@ -1,8 +1,8 @@
 //! `dedupfs` CLI — Unity-focused multi-workspace deduplicating WinFsp filesystem.
 //!
-//! Store discovery order (for all commands other than `init`):
+//! Store discovery order (except init and migrate):
 //!   1. Explicit `--store <dir>` / `--store=<dir>` flag (anywhere on the command line)
-//!   2. Current directory or nearest ancestor containing `store.json` + `meta.sqlite`
+//!   2. Current directory or nearest ancestor containing `store.json` + metadata database
 //!   3. `DEDUPFS_STORE` environment variable
 
 use fs_dedup::{
@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn is_store_dir(path: &Path) -> bool {
-    path.join("store.json").is_file() && path.join("meta.sqlite").is_file()
+    path.join("store.json").is_file()
+        && (path.join(fs_dedup::meta::META_FILE).is_file() || path.join("meta.sqlite").is_file())
 }
 
 fn discover_store(explicit: Option<&Path>) -> Result<PathBuf, String> {
@@ -78,12 +79,13 @@ fn fmt_bytes(b: u64) -> String {
 fn print_help() {
     println!(
         "dedupfs — streamlined multi-workspace deduplicating WinFsp filesystem\n\n\
-         STORE DISCOVERY (all commands except `init`):\n  \
+         STORE DISCOVERY (except init and migrate):\n  \
            1. `--store <dir>` (anywhere on the command line)\n  \
            2. Current directory or nearest ancestor store\n  \
            3. `DEDUPFS_STORE` environment variable\n\n\
          COMMANDS:\n  \
            dedupfs init [dir] [--codec zstd1|lz4|none] [--pack-size 128M] [--exclude <pat>] [--no-dedup <pat>] [--unity-preset]\n  \
+           dedupfs migrate <store> [--dry-run | --to <new-dir> | --status | --rollback]\n  \
            dedupfs config [--add-exclude <pat>] [--rm-exclude <pat>] [--add-no-dedup <pat>] [--rm-no-dedup <pat>] [--unity-preset]\n  \
            dedupfs import <source_dir> [target_path] [--name <ws>] [--to <target_path>] [--update] [--exclude <pat>] [--threads N]  (default ws: `main`)\n  \
            dedupfs cp <src> <dst> [--ws <name>] [--into] [-k] [--allow-self]  (store-internal zero-copy; destination must not exist; default ws: `main`)\n  \
@@ -91,10 +93,10 @@ fn print_help() {
            dedupfs clone [src_ws] <new_ws>  (default src_ws: `main`)\n  \
            dedupfs rm <ws>\n  \
            dedupfs list\n  \
-           dedupfs stats\n  \
+           dedupfs stats [--rebuild]\n  \
            dedupfs dedup [ws] [--idle 0]\n  \
            dedupfs gc [--threshold 30]\n  \
-           dedupfs fsck [--fix]\n  \
+           dedupfs fsck [--fix] [--verify-packs] [--verify-stats]\n  \
            dedupfs mount [ws] <mount_point> [-d|--daemon] [--net] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--fast-read]  (default ws: `main`)\n  \
            dedupfs umount <mount_point> [--force]"
     );
@@ -128,6 +130,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match args[0].as_str() {
+        "migrate" => {
+            use fs_dedup::migrate::{self, Mode};
+            let usage = "usage: dedupfs migrate <store> [--dry-run | --to <new-dir> | --status | --rollback]";
+            if explicit_store.is_some() || args.len() < 2 {
+                return Err(usage.into());
+            }
+            let root = Path::new(&args[1]);
+            match &args[2..] {
+                [] => println!(
+                    "{}\nv2 ready, rollback allowed until writable open",
+                    migrate::upgrade(root, Mode::InPlace)?
+                ),
+                [flag] if flag == "--dry-run" => {
+                    println!("dry run: {}", migrate::upgrade(root, Mode::DryRun)?)
+                }
+                [flag] if flag == "--status" => println!("{}", migrate::status(root)?),
+                [flag] if flag == "--rollback" => {
+                    migrate::rollback(root)?;
+                    println!("restored v1");
+                }
+                [flag, dst] if flag == "--to" => println!(
+                    "{}\nv2 copy ready at {dst}",
+                    migrate::upgrade(root, Mode::Copy(Path::new(dst)))?
+                ),
+                _ => return Err(usage.into()),
+            }
+        }
         "init" => {
             let mut cfg = StoreConfig::default();
             let mut pos: Vec<String> = Vec::new();
@@ -300,7 +329,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 })?
             } else {
-                DedupStore::open(&store_dir)?.config().clone()
+                DedupStore::read_config(&store_dir)?
             };
             println!("store          : {}", store_dir.display());
             println!("codec          : {}", cfg.codec.as_str());
@@ -662,8 +691,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("usage: dedupfs [--store <dir>] list".into());
             }
             let store_dir = discover_store(explicit_store.as_deref())?;
-            let store = DedupStore::open(&store_dir)?;
-            let list = store.list_workspaces()?;
+            let list = DedupStore::list_workspaces_readonly(&store_dir)?;
             println!(
                 "{:<4} {:<24} {:>10} {:>8} {:>12} {:>12}",
                 "ID", "Workspace", "Files", "Dirs", "Logical", "Overlay"
@@ -681,23 +709,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "stats" => {
-            if args.len() != 1 {
-                return Err("usage: dedupfs [--store <dir>] stats".into());
+            let rebuild = args.len() == 2 && args[1] == "--rebuild";
+            if args.len() != 1 && !rebuild {
+                return Err("usage: dedupfs [--store <dir>] stats [--rebuild]".into());
             }
             let store_dir = discover_store(explicit_store.as_deref())?;
-            let store = DedupStore::open(&store_dir)?;
-            let s = store.stats()?;
+            if rebuild {
+                DedupStore::open(&store_dir)?.rebuild_stats()?;
+            }
+            let config = DedupStore::read_config(&store_dir)?;
+            let s = DedupStore::read_stats_readonly(&store_dir)?;
             let physical = s.pack_disk_bytes + s.overlay_bytes + s.meta_db_bytes;
             let saved_pct = if s.total_logical_bytes == 0 {
                 0.0
             } else {
                 (1.0 - (physical as f64 / s.total_logical_bytes as f64)) * 100.0
             };
-            println!("store          : {}", store.root().display());
+            println!("store          : {}", store_dir.display());
             println!(
                 "config         : codec={}, pack_target={}",
-                store.config().codec.as_str(),
-                fmt_bytes(store.config().pack_target_bytes)
+                config.codec.as_str(),
+                fmt_bytes(config.pack_target_bytes)
             );
             println!("workspaces     : {}", s.workspaces);
             println!(
@@ -722,7 +754,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 s.overlay_files,
                 fmt_bytes(s.overlay_bytes)
             );
-            println!("meta.sqlite    : {}", fmt_bytes(s.meta_db_bytes));
+            println!("meta.v2.sqlite : {}", fmt_bytes(s.meta_db_bytes));
             println!(
                 "total physical : {} (net savings: {:.1}%)",
                 fmt_bytes(physical),
@@ -843,19 +875,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "fsck" => {
             let mut fix = false;
             let mut verify_packs = false;
+            let mut verify_stats = false;
             for arg in args.iter().skip(1) {
                 match arg.as_str() {
                     "--fix" => fix = true,
                     "--verify-packs" => verify_packs = true,
+                    "--verify-stats" => verify_stats = true,
                     other => {
                         return Err(format!(
-                            "unexpected argument {other:?}; usage: dedupfs [--store <dir>] fsck [--fix] [--verify-packs]"
+                            "unexpected argument {other:?}; usage: dedupfs [--store <dir>] fsck [--fix] [--verify-packs] [--verify-stats]"
                         )
                         .into());
                     }
                 }
             }
             let store_dir = discover_store(explicit_store.as_deref())?;
+            if verify_stats {
+                DedupStore::verify_stats_readonly(&store_dir)?;
+                println!("statistics verified");
+                if !fix && !verify_packs {
+                    return Ok(());
+                }
+            }
             let store = DedupStore::open(&store_dir)?;
             let sum = store.fsck_with_options(fix, verify_packs)?;
             println!(

@@ -7,12 +7,13 @@ use crate::chunker::{
 use crate::error::{Error, Result};
 use crate::filter::CompiledFilter;
 use crate::meta::{
-    begin_write_tx, cancel_pending_chunk_release, create_empty_workspace, decode_manifest,
-    encode_manifest, enqueue_pending_chunk_release, find_workspace_id, get_chunk_loc,
+    begin_write_tx, cancel_pending_chunk_release, chunk_hash, create_empty_workspace,
+    decode_manifest, encode_manifest, enqueue_pending_chunk_release, find_workspace_id,
     get_healthy_chunk_loc, is_hot_db_name, load_inode, next_pack_id, now_ns, open_meta_connection,
     open_readonly_meta_connection, release_manifest_chunks, replay_pending_chunk_releases,
-    upsert_chunk_ref, upsert_pack_updates, InodeRow, ManifestEntry, StoreConfig, StoreStats,
-    WorkspaceInfo, KIND_DIR, KIND_FILE, ROOT_INODE, STORAGE_CHUNKS, STORAGE_OVERLAY,
+    store_manifest, upsert_chunk_ref, upsert_pack_updates, ChunkRef, InodeRow, ManifestEntry,
+    StoreConfig, StoreStats, WorkspaceInfo, KIND_DIR, KIND_FILE, ROOT_INODE, STORAGE_CHUNKS,
+    STORAGE_OVERLAY,
 };
 use crate::overlay::OverlayStore;
 use crate::pack::{ChunkLoc, PackStore, DEFAULT_CACHE_BYTES, RECORD_HEADER_BYTES};
@@ -50,8 +51,9 @@ pub struct CachedInode {
     pub written_ns: i64,
     pub changed_ns: i64,
     pub storage_mode: u8,
+    pub inline_chunk_id: i64,
     /// Decoded chunk manifest (`None` for metadata-only opens, Stat and directory prefetch).
-    pub entries: Option<Arc<[ManifestEntry]>>,
+    pub entries: Option<Arc<[ChunkRef]>>,
     /// Prefix-sum byte start offsets for each entry in `entries` (enables O(log N) binary search).
     pub chunk_offsets: Option<Arc<[u64]>>,
     /// `true` when this inode has buffered `(size, written_ns)` writes not yet committed to SQLite.
@@ -60,7 +62,7 @@ pub struct CachedInode {
 }
 
 impl CachedInode {
-    pub fn build_offsets(entries: &[ManifestEntry]) -> Arc<[u64]> {
+    pub fn build_offsets(entries: &[ChunkRef]) -> Arc<[u64]> {
         let mut offsets = Vec::with_capacity(entries.len());
         let mut cur = 0u64;
         for e in entries {
@@ -71,16 +73,19 @@ impl CachedInode {
     }
 
     pub fn from_row(row: &InodeRow) -> Result<Self> {
-        let (entries, chunk_offsets) =
-            if row.storage_mode == STORAGE_CHUNKS && !row.manifest.is_empty() {
+        let (inline_chunk_id, entries, chunk_offsets) =
+            if row.manifest.len() == crate::meta::MANIFEST_ENTRY_BYTES {
+                let chunk = ChunkRef::decode(&row.manifest)?;
+                if u64::from(chunk.raw_len) != row.size {
+                    return Err(Error::Corrupt("inline chunk size mismatch".into()));
+                }
+                (chunk.id, None, None)
+            } else if row.manifest.is_empty() {
+                (0, None, None)
+            } else {
                 let decoded = decode_manifest(&row.manifest)?;
                 let offsets = Self::build_offsets(&decoded);
-                (Arc::from(decoded.into_boxed_slice()), offsets)
-            } else {
-                (
-                    Arc::from(Vec::new().into_boxed_slice()),
-                    Arc::from(Vec::new().into_boxed_slice()),
-                )
+                (0, Some(Arc::from(decoded)), Some(offsets))
             };
         Ok(Self {
             inode_id: row.inode_id,
@@ -92,8 +97,9 @@ impl CachedInode {
             written_ns: row.written_ns,
             changed_ns: row.changed_ns,
             storage_mode: row.storage_mode,
-            entries: Some(entries),
-            chunk_offsets: Some(chunk_offsets),
+            inline_chunk_id,
+            entries,
+            chunk_offsets,
             dirty: false,
         })
     }
@@ -244,14 +250,6 @@ struct ClockShard<K, V, S = std::collections::hash_map::RandomState> {
 }
 
 impl<K: Eq + std::hash::Hash + Copy, V, S: std::hash::BuildHasher> ClockShard<K, V, S> {
-    fn with_hasher(hasher: S) -> Self {
-        Self {
-            entries: Vec::new(),
-            index: HashMap::with_hasher(hasher),
-            cursor: 0,
-        }
-    }
-
     #[inline]
     fn len(&self) -> usize {
         self.entries.len()
@@ -335,7 +333,7 @@ impl<K: Eq + std::hash::Hash + Copy, V> ClockShard<K, V> {
 }
 
 type InodeCacheShard = RwLock<ClockShard<(u64, u64), Arc<CachedInode>>>;
-type ChunkLocCacheShard = RwLock<ClockShard<Hash32, ChunkLoc, Hash32BuildHasher>>;
+type ChunkLocCacheShard = RwLock<ClockShard<i64, (Hash32, ChunkLoc)>>;
 
 /// O(evicted) CLOCK partial eviction: scans directly from `shard.cursor` in the dense `entries`
 /// array, clearing ref bits on hot entries and swap-removing ~25% cold entries in O(1) each.
@@ -536,8 +534,12 @@ impl DedupStore {
     pub fn init(dir: impl AsRef<Path>, config: StoreConfig) -> Result<Arc<Self>> {
         let root = dir.as_ref().to_path_buf();
         let config_path = root.join("store.json");
-        let meta_path = root.join("meta.sqlite");
-        if config_path.exists() || meta_path.exists() {
+        let meta_path = root.join(crate::meta::META_FILE);
+        if config_path.exists()
+            || meta_path.exists()
+            || root.join("meta.sqlite").exists()
+            || root.join(crate::migrate::BACKUP).try_exists()?
+        {
             return Err(Error::AlreadyExists(format!(
                 "dedup store already exists at {}",
                 root.display()
@@ -547,12 +549,9 @@ impl DedupStore {
         fs::create_dir_all(root.join("overlay"))?;
         fs::create_dir_all(root.join("mounts"))?;
 
-        let json = serde_json::to_string_pretty(&config)
-            .map_err(|e| Error::Other(format!("serialize store.json: {e}")))?;
+        let json = crate::meta::config_json(&config)?;
+        crate::meta::init_meta(&meta_path)?;
         fs::write(&config_path, json)?;
-
-        let conn = open_meta_connection(&meta_path)?;
-        drop(conn);
         Self::open_with_cache(root, DEFAULT_CACHE_BYTES)
     }
 
@@ -566,17 +565,8 @@ impl DedupStore {
         let root = crate::meta::normalize_local_path(
             &fs::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf()),
         );
-        let config_path = root.join("store.json");
-        let meta_path = root.join("meta.sqlite");
-        if !config_path.exists() || !meta_path.exists() {
-            return Err(Error::NotFound(format!(
-                "no dedup store found at {}",
-                root.display()
-            )));
-        }
-        let raw_cfg = fs::read_to_string(&config_path)?;
-        let config: StoreConfig = serde_json::from_str(&raw_cfg)
-            .map_err(|e| Error::Corrupt(format!("invalid store.json: {e}")))?;
+        let config = Self::read_config(&root)?;
+        let meta_path = root.join(crate::meta::META_FILE);
         let conn = open_meta_connection(&meta_path)?;
         let next_id = next_pack_id(&conn)?;
         let packs = PackStore::open(
@@ -589,7 +579,7 @@ impl DedupStore {
         let overlay = OverlayStore::new(root.join("overlay"));
         let inode_locks = (0..INODE_LOCK_STRIPES).map(|_| RwLock::new(())).collect();
         let chunk_loc_cache = (0..META_CACHE_SHARDS)
-            .map(|_| RwLock::new(ClockShard::with_hasher(Hash32BuildHasher::default())))
+            .map(|_| RwLock::new(ClockShard::new()))
             .collect();
         let inode_cache = (0..META_CACHE_SHARDS)
             .map(|_| RwLock::new(ClockShard::new()))
@@ -625,18 +615,11 @@ impl DedupStore {
             &fs::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf()),
         );
         let config_path = root.join("store.json");
-        if !config_path.exists() {
-            return Err(Error::NotFound(format!(
-                "no dedup store found at {}",
-                root.display()
-            )));
-        }
-        let raw_cfg = fs::read_to_string(&config_path)?;
-        let mut config: StoreConfig = serde_json::from_str(&raw_cfg)
-            .map_err(|e| Error::Corrupt(format!("invalid store.json: {e}")))?;
+        let mut config = Self::read_config(&root)?;
+        open_readonly_meta_connection(&root.join(crate::meta::META_FILE))?;
+        crate::migrate::before_write(&root)?;
         mutate(&mut config);
-        let json = serde_json::to_string_pretty(&config)
-            .map_err(|e| Error::Other(format!("serialize store.json: {e}")))?;
+        let json = crate::meta::config_json(&config)?;
         let tmp_path = root.join("store.json.tmp");
         fs::write(&tmp_path, json)?;
         fs::rename(&tmp_path, &config_path)?;
@@ -698,31 +681,64 @@ impl DedupStore {
 
     /// Checks the sharded CLOCK RAM cache for a chunk's pack location without requiring a SQLite connection.
     #[inline]
-    pub fn get_cached_chunk_loc(&self, hash: &Hash32) -> Option<ChunkLoc> {
-        let shard = (hash[0] as usize) & (META_CACHE_SHARDS - 1);
-        let guard = self.chunk_loc_cache[shard].read().unwrap();
-        let (loc, ref_bit) = guard.get(hash)?;
+    pub fn get_cached_chunk_loc(&self, id: i64) -> Option<(Hash32, ChunkLoc)> {
+        let guard = self.chunk_loc_cache[id as usize & (META_CACHE_SHARDS - 1)]
+            .read()
+            .unwrap();
+        let (loc, ref_bit) = guard.get(&id)?;
         if !ref_bit.load(Ordering::Relaxed) {
             ref_bit.store(true, Ordering::Relaxed);
         }
         Some(*loc)
     }
 
-    /// Looks up a chunk's pack location using the sharded CLOCK RAM cache before falling back to SQLite.
-    pub fn resolve_chunk_loc(&self, conn: &Connection, hash: &Hash32) -> Result<Option<ChunkLoc>> {
-        if let Some(loc) = self.get_cached_chunk_loc(hash) {
-            return Ok(Some(loc));
+    pub fn resolve_chunk_loc(
+        &self,
+        conn: &Connection,
+        id: i64,
+    ) -> Result<Option<(Hash32, ChunkLoc)>> {
+        if let Some(hit) = self.get_cached_chunk_loc(id) {
+            return Ok(Some(hit));
         }
-        let shard = (hash[0] as usize) & (META_CACHE_SHARDS - 1);
-        let loc = get_chunk_loc(conn, hash)?;
-        if let Some(found) = loc {
-            let mut guard = self.chunk_loc_cache[shard].write().unwrap();
-            if guard.len() >= CHUNK_LOC_CACHE_PER_SHARD {
-                clock_evict_quarter(&mut guard, CHUNK_LOC_CACHE_PER_SHARD);
-            }
-            guard.insert(*hash, found);
+        let mut stmt = conn.prepare_cached(
+            "SELECT hash, pack_id, offset, raw_len, stored_len, codec, corrupt
+             FROM chunks WHERE chunk_id = ?1",
+        )?;
+        let row = stmt.query_row([id], |r| {
+            Ok((
+                r.get::<_, Hash32>(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u64,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get::<_, bool>(6)?,
+            ))
+        }).optional()?;
+        let Some((hash, pack_id, offset, raw_len, stored_len, codec, corrupt)) = row else {
+            return Ok(None);
+        };
+        if corrupt {
+            return Err(Error::Corrupt(format!("chunk {id} marked corrupt")));
         }
-        Ok(loc)
+        let found = (
+            hash,
+            ChunkLoc {
+                pack_id,
+                offset,
+                raw_len,
+                stored_len,
+                codec: Codec::from_u8(codec)?,
+            },
+        );
+        let mut guard = self.chunk_loc_cache[id as usize & (META_CACHE_SHARDS - 1)]
+            .write()
+            .unwrap();
+        if guard.len() >= CHUNK_LOC_CACHE_PER_SHARD {
+            clock_evict_quarter(&mut guard, CHUNK_LOC_CACHE_PER_SHARD);
+        }
+        guard.insert(id, found);
+        Ok(Some(found))
     }
 
     /// Reads a cached inode snapshot if present (shared read lock + lock-free CLOCK ref bit).
@@ -849,6 +865,8 @@ impl DedupStore {
                         continue;
                     }
                     if item.entries.is_none()
+                        && item.inline_chunk_id == 0
+                        && prev.inline_chunk_id == 0
                         && prev.storage_mode == item.storage_mode
                         && prev.size == item.size
                         && prev.written_ns == item.written_ns
@@ -1137,7 +1155,6 @@ impl DedupStore {
         }
 
         let mut dead_by_pack: HashMap<u64, u64> = HashMap::new();
-        let mut hashes = Vec::with_capacity(corrupt_chunks.len());
         {
             let mut conn = self.meta.lock().unwrap();
             let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
@@ -1152,7 +1169,6 @@ impl DedupStore {
                             if mark_corrupt.execute(params![hash.as_slice()])? > 0 {
                                 let rec = RECORD_HEADER_BYTES as u64 + u64::from(loc.stored_len);
                                 *dead_by_pack.entry(loc.pack_id).or_insert(0) += rec;
-                                hashes.push(hash);
                             }
                         }
                         let mut upd_pack = tx.prepare_cached(
@@ -1183,7 +1199,9 @@ impl DedupStore {
             let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
             commit_res?;
         }
-        self.invalidate_chunk_locs(&hashes);
+        if !corrupt_chunks.is_empty() {
+            self.clear_chunk_loc_cache();
+        }
         if !unsealed_pack_ids.is_empty() {
             // Ensure PackWriter never resumes a pack that was just sealed by scrub.
             self.sync_pack_writer_from_db()?;
@@ -1205,7 +1223,7 @@ impl DedupStore {
     }
 
     /// Acquires the exclusive `<store>/pack.lock` file and synchronizes `PackWriter`'s
-    /// `next_pack_id` and active unsealed pack directly from `meta.sqlite`.
+    /// `next_pack_id` and active unsealed pack directly from `meta.v2.sqlite`.
     /// Prevents independent `DedupStore` handles / processes from colliding on pack IDs.
     pub(crate) fn acquire_pack_write_lock(&self) -> Result<PackWriteGuard<'_>> {
         let lock_path = self.root.join("pack.lock");
@@ -1240,23 +1258,12 @@ impl DedupStore {
         })
     }
 
-    /// Evicts deleted chunk hashes from `chunk_loc_cache` so removed chunks are never served as stale hits.
-    pub fn invalidate_chunk_locs(&self, hashes: &[Hash32]) {
-        if hashes.is_empty() {
-            return;
-        }
-        let mut by_shard: [Vec<Hash32>; META_CACHE_SHARDS] = std::array::from_fn(|_| Vec::new());
-        for &h in hashes {
-            let shard = (h[0] as usize) & (META_CACHE_SHARDS - 1);
-            by_shard[shard].push(h);
-        }
-        for (shard_idx, list) in by_shard.into_iter().enumerate() {
-            if !list.is_empty() {
-                let mut guard = self.chunk_loc_cache[shard_idx].write().unwrap();
-                for h in list {
-                    guard.remove(&h);
-                }
-            }
+    pub fn invalidate_chunk_locs(&self, ids: &[i64]) {
+        for &id in ids {
+            self.chunk_loc_cache[id as usize & (META_CACHE_SHARDS - 1)]
+                .write()
+                .unwrap()
+                .remove(&id);
         }
     }
 
@@ -1312,24 +1319,28 @@ impl DedupStore {
 
         // Bulk copy inodes and dentries inside SQLite.
         tx.execute(
-            "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
-             SELECT ?1, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay
+            "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, inline_chunk_id, chunk_count, dirty_since_ns, pinned_overlay)
+             SELECT ?1, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, inline_chunk_id, chunk_count, dirty_since_ns, pinned_overlay
              FROM inodes WHERE ws_id = ?2",
             params![dst_ws_id as i64, src_ws_id as i64],
         )?;
         tx.execute(
-            "INSERT INTO dentries (ws_id, parent_id, folded_name, display_name, child_id, kind)
-             SELECT ?1, parent_id, folded_name, display_name, child_id, kind
+            "INSERT INTO dentries (ws_id, parent_id, folded_name, case_mask, child_id, kind)
+             SELECT ?1, parent_id, folded_name, case_mask, child_id, kind
              FROM dentries WHERE ws_id = ?2",
             params![dst_ws_id as i64, src_ws_id as i64],
         )?;
 
+        tx.execute(
+            "INSERT INTO inode_manifests SELECT ?1,inode_id,entries FROM inode_manifests WHERE ws_id=?2",
+            params![dst_ws_id as i64, src_ws_id as i64],
+        )?;
         // Copy any overlay loose files from src_ws_id to dst_ws_id, and increment refcounts for all Chunks manifests.
         let mut overlay_inodes = Vec::new();
-        let mut chunk_ref_adds: HashMap<Hash32, u64> = HashMap::new();
+        let mut chunk_ref_adds: HashMap<i64, u64> = HashMap::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT inode_id, storage_mode, manifest FROM inodes WHERE ws_id = ?1 AND kind = ?2",
+                "SELECT inode_id, storage_mode, manifest FROM inode_payloads WHERE ws_id = ?1 AND kind = ?2",
             )?;
             let rows = stmt.query_map(params![dst_ws_id as i64, i64::from(KIND_FILE)], |r| {
                 Ok((
@@ -1344,16 +1355,16 @@ impl DedupStore {
                     overlay_inodes.push(inode_id);
                 } else if !manifest.is_empty() {
                     for entry in decode_manifest(&manifest)? {
-                        *chunk_ref_adds.entry(entry.hash).or_insert(0) += 1;
+                        *chunk_ref_adds.entry(entry.id).or_insert(0) += 1;
                     }
                 }
             }
         }
         {
-            let mut inc =
-                tx.prepare_cached("UPDATE chunks SET refcount = refcount + ?1 WHERE hash = ?2")?;
-            for (hash, add) in chunk_ref_adds {
-                inc.execute(params![add as i64, hash.as_slice()])?;
+            let mut inc = tx
+                .prepare_cached("UPDATE chunks SET refcount = refcount + ?1 WHERE chunk_id = ?2")?;
+            for (id, add) in chunk_ref_adds {
+                inc.execute(params![add as i64, id])?;
             }
         }
         for inode_id in overlay_inodes {
@@ -1375,7 +1386,7 @@ impl DedupStore {
         let mut manifests = Vec::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT manifest FROM inodes WHERE ws_id = ?1 AND kind = ?2 AND storage_mode = ?3",
+                "SELECT manifest FROM inode_payloads WHERE ws_id = ?1 AND kind = ?2 AND storage_mode = ?3",
             )?;
             let rows = stmt.query_map(
                 params![ws_id as i64, i64::from(KIND_FILE), i64::from(STORAGE_CHUNKS)],
@@ -1466,14 +1477,8 @@ impl DedupStore {
     fn workspace_rows(conn: &Connection) -> Result<Vec<WorkspaceInfo>> {
         let mut stmt = conn.prepare(
             "SELECT w.ws_id, w.name, w.root_inode, w.created_ns,
-                    COALESCE(SUM(CASE WHEN i.kind = 1 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN i.kind = 2 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN i.kind = 1 THEN i.size ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN i.kind = 1 AND i.storage_mode = 1 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN i.kind = 1 AND i.storage_mode = 1 THEN i.size ELSE 0 END), 0)
-             FROM workspaces w
-             LEFT JOIN inodes i ON i.ws_id = w.ws_id
-             GROUP BY w.ws_id
+                    s.files, s.dirs, s.logical_bytes, s.overlay_files, s.overlay_bytes
+             FROM workspaces w JOIN workspace_stats s ON s.ws_id = w.ws_id
              ORDER BY w.ws_id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1501,13 +1506,30 @@ impl DedupStore {
         Self::query_stats(&self.meta.lock().unwrap(), &self.meta_path, None)
     }
 
+    pub fn verify_stats_readonly(dir: impl AsRef<Path>) -> Result<()> {
+        let (_, conn) = Self::open_readonly_meta_for_dir(dir)?;
+        crate::meta::verify_stats(&conn)
+    }
+
+    pub fn rebuild_stats(&self) -> Result<()> {
+        let mut conn = self.meta.lock().unwrap();
+        let tx = begin_write_tx(&mut conn)?;
+        tx.execute_batch(
+            "DELETE FROM workspace_stats;
+             INSERT INTO workspace_stats SELECT * FROM counted_workspaces;
+             DELETE FROM store_stats;
+             INSERT INTO store_stats SELECT * FROM counted_store;",
+        )?;
+        crate::meta::verify_stats(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn query_stats(
         conn: &Connection,
         meta_path: &Path,
         rows: Option<&[WorkspaceInfo]>,
     ) -> Result<StoreStats> {
-        // The GUI already has every workspace aggregate. Standalone stats keeps the
-        // cheaper ungrouped scan instead of paying for a join it does not need.
         let (workspaces, total_files, total_logical, overlay_files, overlay_bytes) =
             if let Some(rows) = rows {
                 (
@@ -1519,12 +1541,9 @@ impl DedupStore {
                 )
             } else {
                 conn.query_row(
-                    "SELECT (SELECT COUNT(*) FROM workspaces),
-                            COALESCE(SUM(CASE WHEN kind = 1 THEN 1 ELSE 0 END), 0),
-                            COALESCE(SUM(CASE WHEN kind = 1 THEN size ELSE 0 END), 0),
-                            COALESCE(SUM(CASE WHEN kind = 1 AND storage_mode = 1 THEN 1 ELSE 0 END), 0),
-                            COALESCE(SUM(CASE WHEN kind = 1 AND storage_mode = 1 THEN size ELSE 0 END), 0)
-                     FROM inodes",
+                    "SELECT COUNT(*), COALESCE(SUM(files),0), COALESCE(SUM(logical_bytes),0),
+                            COALESCE(SUM(overlay_files),0), COALESCE(SUM(overlay_bytes),0)
+                     FROM workspace_stats",
                     [],
                     |r| {
                         Ok((
@@ -1538,7 +1557,7 @@ impl DedupStore {
                 )?
             };
         let (unique_chunks, unique_raw, stored_chunk): (i64, i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(raw_len), 0), COALESCE(SUM(stored_len), 0) FROM chunks",
+            "SELECT unique_chunks, raw_bytes, stored_bytes FROM store_stats WHERE id=1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
@@ -1564,7 +1583,7 @@ impl DedupStore {
         })
     }
 
-    /// Reads `<store>/store.json` without opening `meta.sqlite` or touching any locks.
+    /// Reads `<store>/store.json` without opening `meta.v2.sqlite` or touching any locks.
     pub fn read_config(dir: impl AsRef<Path>) -> Result<StoreConfig> {
         let root = crate::meta::normalize_local_path(
             &fs::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf()),
@@ -1576,24 +1595,19 @@ impl DedupStore {
                 root.display()
             )));
         }
+        crate::migrate::check_readable(&root)?;
         let raw_cfg = fs::read_to_string(&config_path)?;
-        serde_json::from_str(&raw_cfg)
-            .map_err(|e| Error::Corrupt(format!("invalid store.json: {e}")))
+        crate::meta::parse_config(&raw_cfg)
     }
 
-    /// Opens a fast read-only SQLite connection directly against `<store>/meta.sqlite` without
+    /// Opens a fast read-only SQLite connection directly against `<store>/meta.v2.sqlite` without
     /// acquiring write locks or running startup recovery (safe while a mount is live).
     fn open_readonly_meta_for_dir(dir: impl AsRef<Path>) -> Result<(PathBuf, Connection)> {
         let root = crate::meta::normalize_local_path(
             &fs::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf()),
         );
-        let meta_path = root.join("meta.sqlite");
-        if !root.join("store.json").exists() || !meta_path.exists() {
-            return Err(Error::NotFound(format!(
-                "no dedup store found at {}",
-                root.display()
-            )));
-        }
+        let meta_path = root.join(crate::meta::META_FILE);
+        Self::read_config(&root)?;
         let conn = open_readonly_meta_connection(&meta_path)?;
         Ok((meta_path, conn))
     }
@@ -1701,7 +1715,7 @@ impl DedupStore {
         }
         let prefix = rel_path.trim_matches(['/', '\\']).replace('\\', "/");
         let mut stmt = conn.prepare(
-            "SELECT d.display_name, d.kind, COALESCE(i.size, 0), COALESCE(i.storage_mode, 0), COALESCE(i.written_ns, 0)
+            "SELECT display_name(d.folded_name,d.case_mask), d.kind, COALESCE(i.size, 0), COALESCE(i.storage_mode, 0), COALESCE(i.written_ns, 0)
              FROM dentries d
              LEFT JOIN inodes i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
              WHERE d.ws_id = ?1 AND d.parent_id = ?2",
@@ -1821,13 +1835,16 @@ impl DedupStore {
             if cursor >= end {
                 break;
             }
-            let loc = get_chunk_loc(conn, &entry.hash)?.ok_or_else(|| {
+            let (hash, loc) = self.resolve_chunk_loc(conn, entry.id)?.ok_or_else(|| {
                 Error::Corrupt(format!(
                     "missing chunk in index for inode {}",
                     inode.inode_id
                 ))
             })?;
-            let raw = self.packs.read_chunk(&entry.hash, loc)?;
+            if entry.raw_len != loc.raw_len {
+                return Err(Error::Corrupt("manifest chunk length mismatch".into()));
+            }
+            let raw = self.packs.read_chunk(&hash, loc)?;
             let slice_start = offset.saturating_sub(cursor) as usize;
             let slice_end = (end.min(chunk_end) - cursor) as usize;
             out.extend_from_slice(&raw[slice_start..slice_end]);
@@ -2121,7 +2138,7 @@ impl DedupStore {
                         // Persist deferred chunk releases atomically inside the same transaction
                         // as the inode delete so a crash/failure never drifts refcounts.
                         for e in decode_manifest(&row.manifest)? {
-                            enqueue_pending_chunk_release(tx, &e.hash, 1)?;
+                            enqueue_pending_chunk_release(tx, &chunk_hash(tx, e.id)?, 1)?;
                         }
                     } else if row.storage_mode == STORAGE_OVERLAY {
                         overlay_to_delete.push(node_id);
@@ -2196,13 +2213,13 @@ impl DedupStore {
                         let new_id = initial_next_inode;
                         initial_next_inode += 1;
                         tx.execute(
-                            "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
-                             VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?4, ?4, ?5, X'', 0, 0)",
+                            "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, dirty_since_ns, pinned_overlay)
+                             VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?4, ?4, ?5, 0, 0)",
                             params![ws_id as i64, new_id as i64, i64::from(KIND_DIR), ts, i64::from(STORAGE_CHUNKS)],
                         )?;
                         tx.execute(
-                            "INSERT INTO dentries (ws_id, parent_id, folded_name, display_name, child_id, kind)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            "INSERT INTO dentries (ws_id, parent_id, folded_name, case_mask, child_id, kind)
+                             VALUES (?1, ?2, ?3, case_mask(?4), ?5, ?6)",
                             params![ws_id as i64, cur as i64, folded.as_slice(), seg.as_slice(), new_id as i64, i64::from(KIND_DIR)],
                         )?;
                         cur = new_id;
@@ -2234,13 +2251,13 @@ impl DedupStore {
                     let new_id = initial_next_inode;
                     initial_next_inode += 1;
                     tx.execute(
-                        "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
-                         VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?4, ?4, ?5, X'', 0, 0)",
+                        "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, dirty_since_ns, pinned_overlay)
+                         VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?4, ?4, ?5, 0, 0)",
                         params![ws_id as i64, new_id as i64, i64::from(KIND_DIR), ts, i64::from(STORAGE_CHUNKS)],
                     )?;
                     tx.execute(
-                        "INSERT INTO dentries (ws_id, parent_id, folded_name, display_name, child_id, kind)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        "INSERT INTO dentries (ws_id, parent_id, folded_name, case_mask, child_id, kind)
+                         VALUES (?1, ?2, ?3, case_mask(?4), ?5, ?6)",
                         params![ws_id as i64, cur as i64, last_folded.as_slice(), last_disp.as_slice(), new_id as i64, i64::from(KIND_DIR)],
                     )?;
                     // Target directory is brand new and empty -> use the fastest fresh-import path!
@@ -2770,7 +2787,8 @@ impl DedupStore {
                                 if let Some(old_row) = load_inode(&tx, ws_id, item.inode_id)? {
                                     if !old_row.manifest.is_empty() {
                                         for e in decode_manifest(&old_row.manifest)? {
-                                            *old_refs.entry(e.hash).or_insert(0) += 1;
+                                            *old_refs.entry(chunk_hash(&tx, e.id)?).or_insert(0) +=
+                                                1;
                                         }
                                     }
                                 }
@@ -2820,12 +2838,18 @@ impl DedupStore {
 
                     {
                         let mut ins_inode = tx.prepare_cached(
-                            "INSERT OR REPLACE INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay, import_epoch)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                            "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, inline_chunk_id, chunk_count, dirty_since_ns, pinned_overlay, import_epoch)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?15, ?12, ?13, ?14)
+                             ON CONFLICT(ws_id,inode_id) DO UPDATE SET
+                               size=excluded.size, attributes=excluded.attributes, created_ns=excluded.created_ns,
+                               accessed_ns=excluded.accessed_ns, written_ns=excluded.written_ns, changed_ns=excluded.changed_ns,
+                               storage_mode=excluded.storage_mode, inline_chunk_id=excluded.inline_chunk_id,
+                               chunk_count=excluded.chunk_count, dirty_since_ns=excluded.dirty_since_ns,
+                               pinned_overlay=excluded.pinned_overlay, import_epoch=excluded.import_epoch",
                         )?;
                         let mut ins_dentry = tx.prepare_cached(
-                            "INSERT OR REPLACE INTO dentries (ws_id, parent_id, folded_name, display_name, child_id, kind)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            "INSERT OR REPLACE INTO dentries (ws_id, parent_id, folded_name, case_mask, child_id, kind)
+                             VALUES (?1, ?2, ?3, case_mask(?4), ?5, ?6)",
                         )?;
                         for item in &cb.files {
                             let dirty_since = if item.storage_mode == STORAGE_OVERLAY {
@@ -2833,11 +2857,8 @@ impl DedupStore {
                             } else {
                                 0
                             };
-                            let manifest_blob = if item.entries.is_empty() {
-                                Vec::new()
-                            } else {
-                                encode_manifest(&item.entries)
-                            };
+                            let blob = encode_manifest(&tx, &item.entries)?;
+                            let (inline, count) = store_manifest(&tx, ws_id, item.inode_id, &blob)?;
                             ins_inode.execute(params![
                                 ws_id as i64,
                                 item.inode_id as i64,
@@ -2849,10 +2870,11 @@ impl DedupStore {
                                 item.written_ns,
                                 item.written_ns,
                                 i64::from(item.storage_mode),
-                                manifest_blob.as_slice(),
+                                inline,
                                 dirty_since,
                                 i64::from(item.pinned_overlay),
                                 current_epoch,
+                                count,
                             ])?;
                             ins_dentry.execute(params![
                                 ws_id as i64,
@@ -2923,12 +2945,12 @@ impl DedupStore {
             let tx = begin_write_tx(&mut conn)?;
             {
                 let mut ins_inode = tx.prepare_cached(
-                    "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
-                     VALUES (?1, ?2, ?3, 0, 0, ?4, ?5, ?5, ?5, ?6, X'', 0, 0)",
+                    "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, dirty_since_ns, pinned_overlay)
+                     VALUES (?1, ?2, ?3, 0, 0, ?4, ?5, ?5, ?5, ?6, 0, 0)",
                 )?;
                 let mut ins_dentry = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO dentries (ws_id, parent_id, folded_name, display_name, child_id, kind)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT OR REPLACE INTO dentries (ws_id, parent_id, folded_name, case_mask, child_id, kind)
+                     VALUES (?1, ?2, ?3, case_mask(?4), ?5, ?6)",
                 )?;
                 for &(parent_id, inode_id, ref disp, ref folded, c_ns, w_ns) in pending.iter() {
                     ins_inode.execute(params![
@@ -2973,7 +2995,7 @@ impl DedupStore {
                     flush_dirs(&mut pending_dirs)?;
                     let ro = walker_ro_conn.as_ref().unwrap();
                     let mut stmt = ro.prepare_cached(
-                        "SELECT d.folded_name, d.display_name, d.child_id, d.kind, i.size, i.written_ns, i.attributes, i.storage_mode, i.import_epoch
+                        "SELECT d.folded_name, display_name(d.folded_name,d.case_mask), d.child_id, d.kind, i.size, i.written_ns, i.attributes, i.storage_mode, i.import_epoch
                          FROM dentries d
                          JOIN inodes i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
                          WHERE d.ws_id = ?1 AND d.parent_id = ?2",
@@ -3108,7 +3130,7 @@ impl DedupStore {
                                 if p.display_name != display_name {
                                     let conn = self.meta.lock().unwrap();
                                     conn.execute(
-                                        "UPDATE dentries SET display_name = ?1 WHERE ws_id = ?2 AND parent_id = ?3 AND folded_name = ?4",
+                                        "UPDATE dentries SET case_mask = case_mask(?1) WHERE ws_id = ?2 AND parent_id = ?3 AND folded_name = ?4",
                                         params![display_name.as_slice(), ws_id as i64, parent_id as i64, folded_name.as_slice()],
                                     )?;
                                 }
@@ -3179,7 +3201,7 @@ impl DedupStore {
                                     if p.display_name != display_name {
                                         let conn = self.meta.lock().unwrap();
                                         conn.execute(
-                                            "UPDATE dentries SET display_name = ?1 WHERE ws_id = ?2 AND parent_id = ?3 AND folded_name = ?4",
+                                            "UPDATE dentries SET case_mask = case_mask(?1) WHERE ws_id = ?2 AND parent_id = ?3 AND folded_name = ?4",
                                             params![display_name.as_slice(), ws_id as i64, parent_id as i64, folded_name.as_slice()],
                                         )?;
                                     }
@@ -3496,7 +3518,7 @@ impl DedupStore {
         let mut resolve_rel_path = |ws_id: u64, inode_id: u64| -> Option<String> {
             let mut stmt = ro_conn
                 .prepare_cached(
-                    "SELECT parent_id, display_name FROM dentries INDEXED BY idx_dentries_child
+                    "SELECT parent_id, display_name(folded_name,case_mask) FROM dentries INDEXED BY idx_dentries_child
                      WHERE ws_id = ?1 AND child_id = ?2 LIMIT 1",
                 )
                 .ok()?;
@@ -3696,12 +3718,6 @@ impl DedupStore {
                 batch_pack_updates.extend(pw.take_pack_updates());
             }
 
-            // Pre-encode manifests outside all locks.
-            let manifests: Vec<Vec<u8>> = survivors
-                .iter()
-                .map(|item| encode_manifest(&item.entries))
-                .collect();
-
             // Pre-compute ascending stripe lock indices for the survivor set (deadlock-free
             // against single-stripe foreground threads).
             let mut stripe_indices: Vec<usize> = survivors
@@ -3825,16 +3841,20 @@ impl DedupStore {
 
                         {
                             let mut upd = tx.prepare_cached(
-                                "UPDATE inodes SET storage_mode = ?1, manifest = ?2, dirty_since_ns = 0
+                                "UPDATE inodes SET storage_mode = ?1, inline_chunk_id = ?2, chunk_count = ?5, dirty_since_ns = 0
                                  WHERE ws_id = ?3 AND inode_id = ?4",
                             )?;
                             for &i in &valid_idx {
                                 let item = &survivors[i];
+                                let blob = encode_manifest(&tx, &item.entries)?;
+                                let (inline, count) =
+                                    store_manifest(&tx, item.ws_id, item.inode_id, &blob)?;
                                 upd.execute(params![
                                     i64::from(STORAGE_CHUNKS),
-                                    manifests[i].as_slice(),
+                                    inline,
                                     item.ws_id as i64,
                                     item.inode_id as i64,
+                                    count,
                                 ])?;
                             }
                         }
@@ -4244,7 +4264,7 @@ impl DedupStore {
             }
         }
 
-        // Flush WAL checkpoint so meta.sqlite stays tidy after GC.
+        // Flush WAL checkpoint so meta.v2.sqlite stays tidy after GC.
         {
             let conn = self.meta.lock().unwrap();
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -4296,21 +4316,43 @@ impl DedupStore {
         };
 
         // 1. Scan all chunk-backed file manifests within one consistent transaction snapshot.
-        let mut actual_refs: HashMap<Hash32, u64> = HashMap::new();
+        let invalid: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inode_manifests m LEFT JOIN inodes i USING(ws_id,inode_id)
+                WHERE i.chunk_count IS NULL OR i.chunk_count<=1 OR length(m.entries)<>12*i.chunk_count)",
+            [], |r| r.get(0),
+        )?;
+        if invalid {
+            return Err(Error::Corrupt(
+                "orphan or invalid multi-chunk manifest".into(),
+            ));
+        }
+        let mut actual_refs: HashMap<i64, (u64, u32)> = HashMap::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT manifest FROM inodes WHERE kind = ?1 AND storage_mode = ?2 AND length(manifest) > 0",
+                "SELECT manifest, size FROM inode_payloads WHERE kind = ?1 AND storage_mode = ?2 AND (chunk_count > 0 OR size > 0)",
             )?;
             let rows = stmt.query_map(
                 params![i64::from(KIND_FILE), i64::from(STORAGE_CHUNKS)],
-                |r| r.get::<_, Vec<u8>>(0),
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)),
             )?;
             for row in rows {
-                let blob = row?;
+                let (blob, size) = row?;
                 summary.files_scanned += 1;
+                let mut total = 0i64;
                 for entry in decode_manifest(&blob)? {
-                    *actual_refs.entry(entry.hash).or_insert(0) += 1;
+                    let (refs, len) = actual_refs.entry(entry.id).or_insert((0, entry.raw_len));
+                    if *len != entry.raw_len {
+                        return Err(Error::Corrupt(format!(
+                            "conflicting lengths for chunk {}",
+                            entry.id
+                        )));
+                    }
+                    *refs += 1;
+                    total += i64::from(entry.raw_len);
                     summary.chunk_refs_counted += 1;
+                }
+                if total != size {
+                    return Err(Error::Corrupt("manifest size mismatch".into()));
                 }
             }
         }
@@ -4319,10 +4361,10 @@ impl DedupStore {
         let mut ref_fixes: Vec<(Hash32, u64)> = Vec::new();
         let mut orphans_to_delete: Vec<Hash32> = Vec::new();
         let mut pack_live: HashMap<u64, u64> = HashMap::new();
-        let mut present_hashes: HashSet<Hash32> = HashSet::new();
+        let mut present_ids: HashSet<i64> = HashSet::new();
         {
             let mut stmt = tx
-                .prepare("SELECT hash, pack_id, stored_len, refcount, corrupt FROM chunks")?;
+                .prepare("SELECT hash, pack_id, stored_len, refcount, corrupt, chunk_id, raw_len FROM chunks")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
@@ -4330,17 +4372,22 @@ impl DedupStore {
                     r.get::<_, i64>(2)? as u64,
                     r.get::<_, i64>(3)? as u64,
                     r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, u32>(6)?,
                 ))
             })?;
             for row in rows {
-                let (h_bytes, pack_id, stored_len, db_refs, corrupt) = row?;
+                let (h_bytes, pack_id, stored_len, db_refs, corrupt, id, raw_len) = row?;
                 if h_bytes.len() != 32 {
                     continue;
                 }
                 let hash: Hash32 = h_bytes.try_into().unwrap();
                 summary.total_chunks += 1;
-                present_hashes.insert(hash);
-                let real_refs = actual_refs.get(&hash).copied().unwrap_or(0);
+                present_ids.insert(id);
+                let (real_refs, len) = actual_refs.get(&id).copied().unwrap_or((0, raw_len));
+                if raw_len != len {
+                    return Err(Error::Corrupt(format!("length mismatch for chunk {id}")));
+                }
                 if real_refs == 0 {
                     summary.orphan_chunks += 1;
                     orphans_to_delete.push(hash);
@@ -4359,8 +4406,8 @@ impl DedupStore {
             }
         }
 
-        for hash in actual_refs.keys() {
-            if !present_hashes.contains(hash) {
+        for id in actual_refs.keys() {
+            if !present_ids.contains(id) {
                 summary.missing_chunks += 1;
             }
         }

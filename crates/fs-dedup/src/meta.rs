@@ -1,7 +1,7 @@
-//! Lightweight SQLite metadata database (`meta.sqlite`) and `store.json` config.
+//! Lightweight SQLite metadata database (`meta.v2.sqlite`) and `store.json` config.
 //!
 //! Stores ONLY directory trees, inode metadata, inline compact chunk manifests
-//! (`[hash32 | raw_len_u32] * N`), chunk index (`hash -> pack_id, offset, refcount`),
+//! (`[chunk_id_i64 | raw_len_u32] * N`), chunk index (`hash -> pack_id, offset, refcount`),
 //! and pack accounting (`live_bytes`, `dead_bytes`). File payloads NEVER live in SQLite.
 
 use crate::chunker::{Codec, Hash32};
@@ -39,7 +39,44 @@ pub(crate) fn normalize_local_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-pub const STORE_FORMAT_VERSION: u32 = 1;
+pub const STORE_FORMAT_VERSION: u32 = 2;
+pub const META_FILE: &str = "meta.v2.sqlite";
+
+pub(crate) fn config_json(cfg: &StoreConfig) -> Result<String> {
+    if cfg.version != STORE_FORMAT_VERSION {
+        return Err(Error::InvalidInput("unsupported store version".into()));
+    }
+    let mut options = serde_json::to_value(cfg).map_err(|e| Error::Other(e.to_string()))?;
+    options.as_object_mut().unwrap().remove("version");
+    Ok(serde_json::json!({
+        "format": "dedupfs", "version": STORE_FORMAT_VERSION,
+        "metadata": {"database": META_FILE}, "options": options,
+    })
+    .to_string())
+}
+
+pub(crate) fn parse_config(raw: &str) -> Result<StoreConfig> {
+    let mut doc: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| Error::Corrupt(format!("invalid store.json: {e}")))?;
+    if doc["version"] == 1 {
+        return Err(Error::InvalidInput(
+            "v1 store: run dedupfs migrate <store> --dry-run".into(),
+        ));
+    }
+    if doc["format"] != "dedupfs"
+        || doc["version"] != STORE_FORMAT_VERSION
+        || doc["metadata"]["database"] != META_FILE
+        || !doc["options"].is_object()
+    {
+        return Err(Error::InvalidInput(
+            "invalid or unsupported store format".into(),
+        ));
+    }
+    let mut options = doc["options"].take();
+    options["version"] = STORE_FORMAT_VERSION.into();
+    serde_json::from_value(options).map_err(|e| Error::Corrupt(format!("invalid store.json: {e}")))
+}
+
 pub const DEFAULT_WORKSPACE: &str = "main";
 pub const ROOT_INODE: u64 = 0;
 
@@ -121,7 +158,7 @@ pub struct StoreStats {
     pub meta_db_bytes: u64,
 }
 
-/// One inode row loaded from `meta.sqlite`.
+/// One inode row loaded from `meta.v2.sqlite`.
 #[derive(Clone, Debug)]
 pub struct InodeRow {
     pub inode_id: u64,
@@ -145,33 +182,133 @@ pub struct ManifestEntry {
     pub raw_len: u32,
 }
 
-pub const MANIFEST_ENTRY_BYTES: usize = 36;
-
-/// Encodes chunk manifest entries as tightly packed 36-byte records (`hash[32] || raw_len_le[4]`).
-pub fn encode_manifest(entries: &[ManifestEntry]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(entries.len() * MANIFEST_ENTRY_BYTES);
-    for e in entries {
-        out.extend_from_slice(&e.hash);
-        out.extend_from_slice(&e.raw_len.to_le_bytes());
-    }
-    out
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkRef {
+    pub id: i64,
+    pub raw_len: u32,
 }
 
-/// Decodes a packed manifest blob.
-pub fn decode_manifest(blob: &[u8]) -> Result<Vec<ManifestEntry>> {
+pub const MANIFEST_ENTRY_BYTES: usize = 12;
+
+impl ChunkRef {
+    pub(crate) fn decode(rec: &[u8]) -> Result<Self> {
+        let id = i64::from_le_bytes(rec[..8].try_into().unwrap());
+        let raw_len = u32::from_le_bytes(rec[8..].try_into().unwrap());
+        if id <= 0 || raw_len == 0 {
+            return Err(Error::Corrupt("invalid chunk reference".into()));
+        }
+        Ok(Self { id, raw_len })
+    }
+
+    pub(crate) fn append(self, blob: &mut Vec<u8>) {
+        blob.extend_from_slice(&self.id.to_le_bytes());
+        blob.extend_from_slice(&self.raw_len.to_le_bytes());
+    }
+}
+
+pub fn decode_manifest(blob: &[u8]) -> Result<Vec<ChunkRef>> {
     if blob.len() % MANIFEST_ENTRY_BYTES != 0 {
-        return Err(Error::Corrupt(format!(
-            "invalid manifest blob length {}",
-            blob.len()
-        )));
+        return Err(Error::Corrupt("invalid manifest length".into()));
     }
-    let mut out = Vec::with_capacity(blob.len() / MANIFEST_ENTRY_BYTES);
-    for rec in blob.chunks_exact(MANIFEST_ENTRY_BYTES) {
-        let hash: Hash32 = rec[0..32].try_into().unwrap();
-        let raw_len = u32::from_le_bytes(rec[32..36].try_into().unwrap());
-        out.push(ManifestEntry { hash, raw_len });
+    blob.chunks_exact(MANIFEST_ENTRY_BYTES)
+        .map(ChunkRef::decode)
+        .collect()
+}
+
+pub(crate) fn encode_manifest(conn: &Connection, entries: &[ManifestEntry]) -> Result<Vec<u8>> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(out)
+    let mut stmt = conn
+        .prepare_cached("SELECT chunk_id FROM chunks WHERE hash=?1 AND raw_len=?2 AND corrupt=0")?;
+    let mut blob = Vec::with_capacity(entries.len() * MANIFEST_ENTRY_BYTES);
+    for e in entries {
+        let id = stmt.query_row(params![e.hash, e.raw_len], |r| r.get(0))?;
+        ChunkRef {
+            id,
+            raw_len: e.raw_len,
+        }
+        .append(&mut blob);
+    }
+    Ok(blob)
+}
+
+pub(crate) fn chunk_hash(conn: &Connection, id: i64) -> Result<Hash32> {
+    Ok(conn
+        .prepare_cached("SELECT hash FROM chunks WHERE chunk_id=?1")?
+        .query_row([id], |r| r.get(0))?)
+}
+
+/// Called in the same transaction as the owning inode insert/update.
+pub(crate) fn store_manifest(
+    conn: &Connection,
+    ws: u64,
+    inode: u64,
+    blob: &[u8],
+) -> Result<(i64, i64)> {
+    let n = blob.len() / MANIFEST_ENTRY_BYTES;
+    let inline = if n == 1 {
+        i64::from_le_bytes(blob[..8].try_into().unwrap())
+    } else {
+        0
+    };
+    if n > 1 {
+        conn.prepare_cached("INSERT OR REPLACE INTO inode_manifests VALUES (?1, ?2, ?3)")?
+            .execute(params![ws as i64, inode as i64, blob])?;
+    }
+    Ok((inline, n as i64))
+}
+
+pub(crate) fn case_mask(name: &[u8]) -> Vec<u8> {
+    let mut mask = Vec::new();
+    for (index, byte) in name.iter().enumerate() {
+        if byte.is_ascii_lowercase() {
+            mask.resize(index / 8 + 1, 0);
+            mask[index / 8] |= 1 << (index % 8);
+        }
+    }
+    mask
+}
+
+pub(crate) fn display_name(folded: &[u8], mask: &[u8]) -> Result<Vec<u8>> {
+    let mut name = folded.to_vec();
+    for (index, &byte) in mask.iter().enumerate() {
+        let mut bits = byte;
+        while bits != 0 {
+            let offset = index * 8 + bits.trailing_zeros() as usize;
+            let c = name
+                .get_mut(offset)
+                .filter(|c| c.is_ascii_uppercase())
+                .ok_or_else(|| Error::Corrupt("invalid case mask".into()))?;
+            c.make_ascii_lowercase();
+            bits &= bits - 1;
+        }
+    }
+    Ok(name)
+}
+
+pub(crate) fn register_functions(conn: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_INNOCUOUS;
+    conn.create_scalar_function("case_mask", 1, flags, |ctx| {
+        Ok(case_mask(ctx.get_raw(0).as_blob()?))
+    })?;
+    conn.create_scalar_function("display_name", 2, flags, |ctx| {
+        display_name(ctx.get_raw(0).as_blob()?, ctx.get_raw(1).as_blob()?)
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
+    })?;
+    conn.create_scalar_function("inline_ref", 2, flags, |ctx| {
+        let mut bytes = Vec::with_capacity(MANIFEST_ENTRY_BYTES);
+        ChunkRef {
+            id: ctx.get(0)?,
+            raw_len: ctx.get(1)?,
+        }
+        .append(&mut bytes);
+        Ok(bytes)
+    })?;
+    Ok(())
 }
 
 /// Returns `true` for hot Unity / SVN / Git database or lock files that should stay pinned in
@@ -220,7 +357,8 @@ CREATE TABLE IF NOT EXISTS packs (
 );
 
 CREATE TABLE IF NOT EXISTS chunks (
-    hash        BLOB PRIMARY KEY,
+    chunk_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    hash        BLOB NOT NULL UNIQUE CHECK(length(hash)=32),
     pack_id     INTEGER NOT NULL,
     offset      INTEGER NOT NULL,
     raw_len     INTEGER NOT NULL,
@@ -228,7 +366,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     codec       INTEGER NOT NULL,
     refcount    INTEGER NOT NULL,
     corrupt     INTEGER NOT NULL DEFAULT 0
-) WITHOUT ROWID;
+);
 
 CREATE INDEX IF NOT EXISTS idx_chunks_pack ON chunks(pack_id);
 
@@ -251,12 +389,36 @@ CREATE TABLE IF NOT EXISTS inodes (
     written_ns     INTEGER NOT NULL,
     changed_ns     INTEGER NOT NULL,
     storage_mode   INTEGER NOT NULL,
-    manifest       BLOB NOT NULL,
+    inline_chunk_id INTEGER NOT NULL DEFAULT 0,
+    chunk_count     INTEGER NOT NULL DEFAULT 0,
     dirty_since_ns INTEGER NOT NULL,
     pinned_overlay INTEGER NOT NULL,
     import_epoch   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (ws_id, inode_id),
+    CHECK (chunk_count >= 0 AND ((chunk_count = 1 AND inline_chunk_id > 0)
+        OR (chunk_count <> 1 AND inline_chunk_id = 0))),
+    CHECK (chunk_count = 0 OR (kind = 1 AND storage_mode = 0 AND size > 0))
+) WITHOUT ROWID;
+
+CREATE TABLE inode_manifests (
+    ws_id INTEGER NOT NULL, inode_id INTEGER NOT NULL,
+    entries BLOB NOT NULL CHECK(length(entries) >= 24 AND length(entries) % 12 = 0),
     PRIMARY KEY (ws_id, inode_id)
 ) WITHOUT ROWID;
+
+CREATE TRIGGER drop_manifest AFTER DELETE ON inodes WHEN OLD.chunk_count > 1 BEGIN
+    DELETE FROM inode_manifests WHERE ws_id=OLD.ws_id AND inode_id=OLD.inode_id;
+END;
+CREATE TRIGGER clear_manifest AFTER UPDATE OF chunk_count ON inodes
+WHEN OLD.chunk_count > 1 AND NEW.chunk_count <= 1 BEGIN
+    DELETE FROM inode_manifests WHERE ws_id=OLD.ws_id AND inode_id=OLD.inode_id;
+END;
+
+CREATE VIEW inode_payloads AS
+SELECT i.*, CASE i.chunk_count WHEN 0 THEN X'' WHEN 1 THEN inline_ref(i.inline_chunk_id,i.size)
+    ELSE (SELECT entries FROM inode_manifests m WHERE m.ws_id=i.ws_id AND m.inode_id=i.inode_id
+          AND length(entries)=12*i.chunk_count) END AS manifest
+FROM inodes i;
 
 CREATE INDEX IF NOT EXISTS idx_inodes_overlay
     ON inodes(ws_id, storage_mode, pinned_overlay, dirty_since_ns)
@@ -266,7 +428,7 @@ CREATE TABLE IF NOT EXISTS dentries (
     ws_id        INTEGER NOT NULL,
     parent_id    INTEGER NOT NULL,
     folded_name  BLOB NOT NULL,
-    display_name BLOB NOT NULL,
+    case_mask    BLOB NOT NULL,
     child_id     INTEGER NOT NULL,
     kind         INTEGER NOT NULL,
     PRIMARY KEY (ws_id, parent_id, folded_name)
@@ -297,11 +459,58 @@ pub(crate) fn begin_write_tx(conn: &mut Connection) -> rusqlite::Result<rusqlite
     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
 }
 
-/// Opens and configures `meta.sqlite` with fast WAL settings tuned for metadata-only workloads.
+pub(crate) fn init_meta(path: &Path) -> Result<()> {
+    let conn = Connection::open(normalize_local_path(path))?;
+    create_schema(&conn)
+}
+
+pub(crate) fn create_schema(conn: &Connection) -> Result<()> {
+    register_functions(conn)?;
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    conn.execute_batch(SCHEMA_SQL)?;
+    conn.execute_batch(include_str!("stats.sql"))?;
+    conn.pragma_update(None, "user_version", STORE_FORMAT_VERSION)?;
+    conn.execute_batch("COMMIT;")?;
+    Ok(())
+}
+
+pub(crate) fn verify_stats(conn: &Connection) -> Result<()> {
+    let drift: bool = conn.query_row(
+        "SELECT EXISTS(SELECT * FROM counted_workspaces EXCEPT SELECT * FROM workspace_stats)
+             OR EXISTS(SELECT * FROM workspace_stats EXCEPT SELECT * FROM counted_workspaces)
+             OR EXISTS(SELECT * FROM counted_store EXCEPT SELECT * FROM store_stats)
+             OR EXISTS(SELECT * FROM store_stats EXCEPT SELECT * FROM counted_store)",
+        [],
+        |r| r.get(0),
+    )?;
+    if drift {
+        return Err(Error::Corrupt(
+            "statistics mismatch, run dedupfs stats --rebuild".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_format(conn: &Connection) -> Result<()> {
+    let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version != STORE_FORMAT_VERSION {
+        return Err(Error::InvalidInput(format!(
+            "unsupported SQLite format {version}"
+        )));
+    }
+    Ok(())
+}
+
+/// Opens and configures `meta.v2.sqlite` with fast WAL settings tuned for metadata-only workloads.
 pub fn open_meta_connection(path: &Path) -> Result<Connection> {
     let path = normalize_local_path(path);
-    let conn = Connection::open(&path)?;
+    let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    check_format(&conn)?;
+    if let Some(root) = path.parent() {
+        crate::migrate::before_write(root)?;
+    }
+    register_functions(&conn)?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;\
          PRAGMA synchronous = NORMAL;\
@@ -313,24 +522,6 @@ pub fn open_meta_connection(path: &Path) -> Result<Connection> {
          PRAGMA temp_store = MEMORY;\
          PRAGMA foreign_keys = OFF;",
     )?;
-    conn.execute_batch(SCHEMA_SQL)?;
-    // Forward-compatible schema migrations for existing stores.
-    let _ = conn.execute(
-        "ALTER TABLE chunks ADD COLUMN corrupt INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = conn.execute(
-        "ALTER TABLE inodes ADD COLUMN import_epoch INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = conn.execute(
-        "ALTER TABLE import_state ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = conn.execute(
-        "ALTER TABLE import_state ADD COLUMN scrubbed INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
     conn.set_prepared_statement_cache_capacity(64);
     Ok(conn)
 }
@@ -344,6 +535,8 @@ pub fn open_readonly_meta_connection(path: &Path) -> Result<Connection> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    check_format(&conn)?;
+    register_functions(&conn)?;
     // 4 GiB OS mmap already caches hot SQLite pages in shared OS memory; keep per-conn
     // private page cache at 16 MiB so 16 RO connections use ~256 MiB max instead of 2+ GiB.
     conn.execute_batch(
@@ -479,8 +672,8 @@ pub fn cancel_pending_chunk_release(
 }
 
 /// Applies and clears all durably queued `pending_chunk_releases` inside `tx`, returning the
-/// list of chunk hashes whose refcount dropped to 0 and were removed from `chunks`.
-pub fn replay_pending_chunk_releases(tx: &rusqlite::Transaction<'_>) -> Result<Vec<Hash32>> {
+/// list of chunk IDs whose refcount dropped to 0 and were removed from `chunks`.
+pub fn replay_pending_chunk_releases(tx: &rusqlite::Transaction<'_>) -> Result<Vec<i64>> {
     let mut rows_to_apply: Vec<(Hash32, u64)> = Vec::new();
     {
         let mut stmt = tx.prepare("SELECT hash, count FROM pending_chunk_releases")?;
@@ -500,8 +693,8 @@ pub fn replay_pending_chunk_releases(tx: &rusqlite::Transaction<'_>) -> Result<V
     }
     let mut deleted = Vec::new();
     for (hash, count) in rows_to_apply {
-        if decrement_chunk_refs(tx, &hash, count)? {
-            deleted.push(hash);
+        if let Some(id) = decrement_chunk_refs(tx, &hash, count)? {
+            deleted.push(id);
         }
     }
     tx.execute("DELETE FROM pending_chunk_releases", [])?;
@@ -510,24 +703,24 @@ pub fn replay_pending_chunk_releases(tx: &rusqlite::Transaction<'_>) -> Result<V
 
 /// Decrements a chunk's refcount by `dec_refs`; if refcount reaches `<= 0`, deletes the row
 /// from `chunks`, updates `packs.live_bytes` / `dead_bytes` (only when `corrupt == 0`, since
-/// corrupt rows already accounted their bytes as dead when flagged), and returns `Ok(true)`.
+/// corrupt rows already accounted their bytes as dead when flagged), and returns the deleted ID.
 pub fn decrement_chunk_refs(
     tx: &rusqlite::Transaction<'_>,
     hash: &Hash32,
     dec_refs: u64,
-) -> Result<bool> {
+) -> Result<Option<i64>> {
     if dec_refs == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     let mut dec_stmt = tx.prepare_cached(
-        "UPDATE chunks SET refcount = refcount - ?1 WHERE hash = ?2 RETURNING refcount, pack_id, stored_len, corrupt",
+        "UPDATE chunks SET refcount = refcount - ?1 WHERE hash = ?2 RETURNING refcount, pack_id, stored_len, corrupt, chunk_id",
     )?;
-    let info: Option<(i64, i64, i64, i64)> = dec_stmt
+    let info: Option<(i64, i64, i64, i64, i64)> = dec_stmt
         .query_row(params![dec_refs as i64, hash.as_slice()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .optional()?;
-    if let Some((refcount, pack_id, stored_len, corrupt)) = info {
+    if let Some((refcount, pack_id, stored_len, corrupt, id)) = info {
         if refcount <= 0 {
             let mut del_stmt = tx.prepare_cached("DELETE FROM chunks WHERE hash = ?1")?;
             del_stmt.execute(params![hash.as_slice()])?;
@@ -538,27 +731,27 @@ pub fn decrement_chunk_refs(
                 )?;
                 pack_dead_stmt.execute(params![record_bytes, pack_id])?;
             }
-            return Ok(true);
+            return Ok(Some(id));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Decrements chunk refcounts for every chunk in `manifest_blob`; chunks whose refcount hits 0
 /// are removed from `chunks` and accounted as `dead_bytes` in `packs`.
-/// Returns the list of chunk hashes deleted from `chunks` so callers can evict `chunk_loc_cache`.
+/// Returns the list of chunk IDs deleted from `chunks` so callers can evict `chunk_loc_cache`.
 pub fn release_manifest_chunks(
     tx: &rusqlite::Transaction<'_>,
     manifest_blob: &[u8],
-) -> Result<Vec<Hash32>> {
+) -> Result<Vec<i64>> {
     if manifest_blob.is_empty() {
         return Ok(Vec::new());
     }
     let entries = decode_manifest(manifest_blob)?;
     let mut deleted = Vec::new();
     for entry in entries {
-        if decrement_chunk_refs(tx, &entry.hash, 1)? {
-            deleted.push(entry.hash);
+        if let Some(id) = decrement_chunk_refs(tx, &chunk_hash(tx, entry.id)?, 1)? {
+            deleted.push(id);
         }
     }
     Ok(deleted)
@@ -687,8 +880,8 @@ pub fn create_empty_workspace(tx: &rusqlite::Transaction<'_>, name: &str) -> Res
     )?;
     let ws_id = tx.last_insert_rowid() as u64;
     tx.execute(
-        "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
-         VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?4, ?4, ?5, X'', 0, 0)",
+        "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, dirty_since_ns, pinned_overlay)
+         VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?4, ?4, ?5, 0, 0)",
         params![ws_id as i64, ROOT_INODE as i64, i64::from(KIND_DIR), ts, i64::from(STORAGE_CHUNKS)],
     )?;
     Ok(ws_id)
@@ -710,7 +903,7 @@ pub fn find_workspace_id(conn: &Connection, name: &str) -> Result<u64> {
 pub fn load_inode(conn: &Connection, ws_id: u64, inode_id: u64) -> Result<Option<InodeRow>> {
     let mut stmt = conn.prepare_cached(
         "SELECT inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay
-         FROM inodes WHERE ws_id = ?1 AND inode_id = ?2",
+         FROM inode_payloads WHERE ws_id = ?1 AND inode_id = ?2",
     )?;
     stmt.query_row(params![ws_id as i64, inode_id as i64], |r| {
         Ok(InodeRow {

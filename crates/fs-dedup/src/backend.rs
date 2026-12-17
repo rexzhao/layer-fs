@@ -684,7 +684,7 @@ impl DedupWorkspaceBackend {
     ) -> OpsResult<Option<DentryVal>> {
         let mut stmt = conn
             .prepare_cached(
-                "SELECT child_id, kind, display_name FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 AND folded_name = ?3",
+                "SELECT child_id, kind, display_name(folded_name,case_mask) FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 AND folded_name = ?3",
             )
             .map_err(map_sql)?;
         stmt.query_row(params![self.ws_id as i64, parent_id as i64, folded], |r| {
@@ -965,7 +965,7 @@ impl DedupWorkspaceBackend {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns,
-                            changed_ns, storage_mode FROM inodes WHERE ws_id = ?1 AND inode_id = ?2",
+                            changed_ns, storage_mode, inline_chunk_id FROM inodes WHERE ws_id = ?1 AND inode_id = ?2",
                 )
                 .map_err(map_sql)?;
             stmt.query_row(params![self.ws_id as i64, inode_id as i64], metadata_row)
@@ -1053,16 +1053,15 @@ impl DedupWorkspaceBackend {
                 if copied >= limit {
                     break;
                 }
-                let loc = self
+                let (hash, loc) = self
                     .store
-                    .resolve_chunk_loc(&ro_conn, &entry.hash)
+                    .resolve_chunk_loc(&ro_conn, entry.id)
                     .map_err(map_err)?
                     .ok_or_else(|| OpsError::Other("missing chunk during CoW".into()))?;
-                let raw = self
-                    .store
-                    .packs()
-                    .read_chunk(&entry.hash, loc)
-                    .map_err(map_err)?;
+                if loc.raw_len != entry.raw_len {
+                    return Err(OpsError::Other("chunk length mismatch during CoW".into()));
+                }
+                let raw = self.store.packs().read_chunk(&hash, loc).map_err(map_err)?;
                 let take = ((limit - copied) as usize).min(raw.len());
                 self.store
                     .overlay()
@@ -1093,7 +1092,7 @@ impl DedupWorkspaceBackend {
             execute_cached(
                 &tx,
                 "UPDATE inodes SET size = ?1, written_ns = ?2, changed_ns = ?2,
-                                   storage_mode = ?3, manifest = X'', dirty_since_ns = ?2,
+                                   storage_mode = ?3, inline_chunk_id = 0, chunk_count = 0, dirty_since_ns = ?2,
                                    attributes = ?6, created_ns = ?7, accessed_ns = ?8
                  WHERE ws_id = ?4 AND inode_id = ?5",
                 params![
@@ -1177,7 +1176,7 @@ impl DedupWorkspaceBackend {
             let conn = self.ro_pool.get()?;
             let sql = format!(
                 "SELECT inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns,
-                        changed_ns, storage_mode FROM inodes WHERE ws_id = ? AND inode_id IN ({})",
+                        changed_ns, storage_mode, inline_chunk_id FROM inodes WHERE ws_id = ? AND inode_id IN ({})",
                 std::iter::repeat_n("?", missing.len()).collect::<Vec<_>>().join(",")
             );
             let mut stmt = conn.prepare_cached(&sql).map_err(map_sql)?;
@@ -1258,9 +1257,9 @@ impl DedupWorkspaceBackend {
 
         let mut stmt = conn
             .prepare_cached(
-                "SELECT d.folded_name, d.display_name, d.kind, d.child_id,
+                "SELECT d.folded_name, display_name(d.folded_name,d.case_mask), d.kind, d.child_id,
                         i.size, i.attributes, i.created_ns, i.accessed_ns, i.written_ns, i.changed_ns,
-                        i.storage_mode
+                        i.storage_mode, i.inline_chunk_id
                  FROM dentries d
                  JOIN inodes i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
                  WHERE d.ws_id = ?1 AND d.parent_id = ?2",
@@ -1280,6 +1279,7 @@ impl DedupWorkspaceBackend {
                     r.get::<_, i64>(8)?,
                     r.get::<_, i64>(9)?,
                     r.get::<_, i64>(10)? as u8,
+                    r.get::<_, i64>(11)?,
                 ))
             })
             .map_err(map_sql)?;
@@ -1307,6 +1307,7 @@ impl DedupWorkspaceBackend {
             written_ns,
             changed_ns,
             storage_mode,
+            inline_chunk_id,
         ) in raw_rows
         {
             let mut cached_inode = CachedInode {
@@ -1319,6 +1320,7 @@ impl DedupWorkspaceBackend {
                 written_ns,
                 changed_ns,
                 storage_mode,
+                inline_chunk_id,
                 entries: None,
                 chunk_offsets: None,
                 dirty: false,
@@ -1410,6 +1412,7 @@ impl DedupWorkspaceBackend {
                     written_ns: row.written_ns,
                     changed_ns: row.changed_ns,
                     storage_mode: STORAGE_OVERLAY,
+                    inline_chunk_id: 0,
                     entries: None,
                     chunk_offsets: None,
                     dirty: false,
@@ -1458,6 +1461,7 @@ fn metadata_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CachedInode> {
         written_ns: r.get(6)?,
         changed_ns: r.get(7)?,
         storage_mode: r.get(8)?,
+        inline_chunk_id: r.get(9)?,
         entries: None,
         chunk_offsets: None,
         dirty: false,
@@ -1599,8 +1603,8 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                     let inode_id = self.alloc_inode(&tx)?;
                     execute_cached(
                         &tx,
-                        "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
-                         VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?4, ?4, ?5, X'', ?4, ?6)",
+                        "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, dirty_since_ns, pinned_overlay)
+                         VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?4, ?4, ?5, ?4, ?6)",
                         params![
                             self.ws_id as i64,
                             inode_id as i64,
@@ -1613,8 +1617,8 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                     .map_err(map_sql)?;
                     execute_cached(
                         &tx,
-                        "INSERT INTO dentries (ws_id, parent_id, folded_name, display_name, child_id, kind)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        "INSERT INTO dentries (ws_id, parent_id, folded_name, case_mask, child_id, kind)
+                         VALUES (?1, ?2, ?3, case_mask(?4), ?5, ?6)",
                         params![
                             self.ws_id as i64,
                             parent_id as i64,
@@ -1650,6 +1654,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                             written_ns: ts,
                             changed_ns: ts,
                             storage_mode: STORAGE_OVERLAY,
+                            inline_chunk_id: 0,
                             entries: Some(Arc::from(Vec::new().into_boxed_slice())),
                             chunk_offsets: Some(Arc::from(Vec::new().into_boxed_slice())),
                             dirty: false,
@@ -1720,7 +1725,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                     execute_cached(
                         &tx,
                         "UPDATE inodes SET size = 0, attributes = ?1, written_ns = ?2, changed_ns = ?2,
-                                           storage_mode = ?3, manifest = X'', dirty_since_ns = ?2,
+                                           storage_mode = ?3, inline_chunk_id = 0, chunk_count = 0, dirty_since_ns = ?2,
                                            created_ns = ?6, accessed_ns = ?7
                          WHERE ws_id = ?4 AND inode_id = ?5",
                         params![
@@ -1754,6 +1759,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                             written_ns: ts,
                             changed_ns: ts,
                             storage_mode: STORAGE_OVERLAY,
+                            inline_chunk_id: 0,
                             entries: Some(Arc::from(Vec::new().into_boxed_slice())),
                             chunk_offsets: Some(Arc::from(Vec::new().into_boxed_slice())),
                             dirty: false,
@@ -1843,7 +1849,13 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             let cached = match self.store.get_cached_inode(self.ws_id, file_id) {
                 Some(hit) if hit.kind == KIND_DIR => return Err(OpsError::IsADirectory),
                 Some(hit) if offset >= hit.size => return Ok(0),
-                Some(hit) if hit.storage_mode == STORAGE_OVERLAY || hit.entries.is_some() => hit,
+                Some(hit)
+                    if hit.storage_mode == STORAGE_OVERLAY
+                        || hit.inline_chunk_id != 0
+                        || hit.entries.is_some() =>
+                {
+                    hit
+                }
                 _ => {
                     // Load full row including `manifest` BLOB lazily on first actual file read.
                     let conn = ro_conn.insert(self.ro_pool.get()?);
@@ -1876,7 +1888,16 @@ impl WorkspaceOps for DedupWorkspaceBackend {
 
             let to_read = (cached.size - offset).min(dst.len() as u64) as usize;
             let end = offset + to_read as u64;
-            let entries = cached.entries.as_deref().unwrap_or(&[]);
+            let single;
+            let entries = if cached.inline_chunk_id != 0 {
+                single = [crate::meta::ChunkRef {
+                    id: cached.inline_chunk_id,
+                    raw_len: cached.size as u32,
+                }];
+                &single[..]
+            } else {
+                cached.entries.as_deref().unwrap_or(&[])
+            };
             let offsets = cached.chunk_offsets.as_deref().unwrap_or(&[]);
 
             // O(log N) binary search for the first chunk containing `offset`.
@@ -1898,7 +1919,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                 if cursor >= end {
                     break;
                 }
-                let loc = match self.store.get_cached_chunk_loc(&entry.hash) {
+                let (hash, loc) = match self.store.get_cached_chunk_loc(entry.id) {
                     Some(hit) => hit,
                     None => {
                         let conn_ref = match &ro_conn {
@@ -1906,7 +1927,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                             None => ro_conn.insert(self.ro_pool.get()?),
                         };
                         self.store
-                            .resolve_chunk_loc(conn_ref, &entry.hash)
+                            .resolve_chunk_loc(conn_ref, entry.id)
                             .map_err(map_err)?
                             .ok_or_else(|| {
                                 OpsError::Other(format!(
@@ -1915,9 +1936,12 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                             })?
                     }
                 };
+                if loc.raw_len != entry.raw_len {
+                    return Err(OpsError::Other("chunk length mismatch".into()));
+                }
                 let slice_start = offset.saturating_sub(cursor) as usize;
                 let slice_end = (end.min(chunk_end) - cursor) as usize;
-                spans.push((entry.hash, loc, slice_start, slice_end));
+                spans.push((hash, loc, slice_start, slice_end));
                 cursor = chunk_end;
             }
             (to_read, spans)
@@ -1998,6 +2022,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                         written_ns: ts,
                         changed_ns: ts,
                         storage_mode: STORAGE_OVERLAY,
+                        inline_chunk_id: 0,
                         entries: hit.entries.clone(),
                         chunk_offsets: hit.chunk_offsets.clone(),
                         dirty: true,
@@ -2056,6 +2081,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                     written_ns: ts,
                     changed_ns: ts,
                     storage_mode: STORAGE_OVERLAY,
+                    inline_chunk_id: 0,
                     entries: Some(Arc::from(Vec::new().into_boxed_slice())),
                     chunk_offsets: Some(Arc::from(Vec::new().into_boxed_slice())),
                     dirty: false,
@@ -2078,6 +2104,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                     written_ns: ts,
                     changed_ns: ts,
                     storage_mode: STORAGE_OVERLAY,
+                    inline_chunk_id: 0,
                     entries: Some(Arc::from(Vec::new().into_boxed_slice())),
                     chunk_offsets: Some(Arc::from(Vec::new().into_boxed_slice())),
                     dirty: true,
@@ -2226,7 +2253,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                 let tx = begin_write_tx(&mut conn).map_err(map_sql)?;
                 execute_cached(
                     &tx,
-                    "UPDATE dentries SET display_name = ?1 WHERE ws_id = ?2 AND parent_id = ?3 AND folded_name = ?4",
+                    "UPDATE dentries SET case_mask = case_mask(?1) WHERE ws_id = ?2 AND parent_id = ?3 AND folded_name = ?4",
                     params![
                         dst_disp.as_slice(),
                         self.ws_id as i64,
@@ -2323,8 +2350,8 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         .map_err(map_sql)?;
         execute_cached(
             &tx,
-            "INSERT INTO dentries (ws_id, parent_id, folded_name, display_name, child_id, kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO dentries (ws_id, parent_id, folded_name, case_mask, child_id, kind)
+             VALUES (?1, ?2, ?3, case_mask(?4), ?5, ?6)",
             params![
                 self.ws_id as i64,
                 dst_parent as i64,
@@ -3032,8 +3059,8 @@ impl DedupWorkspaceBackend {
         let inode_id = self.alloc_inode(&tx)?;
         execute_cached(
             &tx,
-            "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, manifest, dirty_since_ns, pinned_overlay)
-             VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?4, ?4, ?5, X'', 0, 0)",
+            "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, dirty_since_ns, pinned_overlay)
+             VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?4, ?4, ?5, 0, 0)",
             params![
                 self.ws_id as i64,
                 inode_id as i64,
@@ -3045,8 +3072,8 @@ impl DedupWorkspaceBackend {
         .map_err(map_sql)?;
         execute_cached(
             &tx,
-            "INSERT INTO dentries (ws_id, parent_id, folded_name, display_name, child_id, kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO dentries (ws_id, parent_id, folded_name, case_mask, child_id, kind)
+             VALUES (?1, ?2, ?3, case_mask(?4), ?5, ?6)",
             params![
                 self.ws_id as i64,
                 parent_id as i64,
@@ -3073,6 +3100,7 @@ impl DedupWorkspaceBackend {
                 written_ns: ts,
                 changed_ns: ts,
                 storage_mode: STORAGE_CHUNKS,
+                inline_chunk_id: 0,
                 entries: Some(Arc::from(Vec::new().into_boxed_slice())),
                 chunk_offsets: Some(Arc::from(Vec::new().into_boxed_slice())),
                 dirty: false,
@@ -3290,7 +3318,7 @@ impl DedupWorkspaceBackend {
                  )
                  SELECT t.inode_id, t.kind, COALESCE(i.size, 0), COALESCE(i.storage_mode, 0), COALESCE(i.manifest, x'')
                  FROM tree t
-                 LEFT JOIN inodes i ON i.ws_id = ?1 AND i.inode_id = t.inode_id",
+                 LEFT JOIN inode_payloads i ON i.ws_id = ?1 AND i.inode_id = t.inode_id",
             )?;
             let rows = stmt.query_map(params![self.ws_id as i64, target_id as i64], |r| {
                 Ok(NodeToDelete {
@@ -3306,7 +3334,7 @@ impl DedupWorkspaceBackend {
             }
         } else {
             let (size, storage_mode, manifest): (i64, i64, Vec<u8>) = tx.query_row(
-                "SELECT size, storage_mode, manifest FROM inodes WHERE ws_id = ?1 AND inode_id = ?2",
+                "SELECT size, storage_mode, manifest FROM inode_payloads WHERE ws_id = ?1 AND inode_id = ?2",
                 params![self.ws_id as i64, target_id as i64],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
@@ -3347,16 +3375,18 @@ impl DedupWorkspaceBackend {
                 } else if !n.manifest.is_empty() {
                     let entries = decode_manifest(&n.manifest)?;
                     for entry in entries {
-                        *chunk_decs.entry(entry.hash).or_insert(0) += 1;
+                        *chunk_decs
+                            .entry(crate::meta::chunk_hash(&tx, entry.id)?)
+                            .or_insert(0) += 1;
                     }
                 }
             }
         }
 
-        let mut deleted_chunks: Vec<Hash32> = Vec::new();
+        let mut deleted_chunks: Vec<i64> = Vec::new();
         for (hash, dec) in &chunk_decs {
-            if decrement_chunk_refs(&tx, hash, *dec)? {
-                deleted_chunks.push(*hash);
+            if let Some(id) = decrement_chunk_refs(&tx, hash, *dec)? {
+                deleted_chunks.push(id);
             }
         }
         summary.released_chunks = deleted_chunks.len() as u64;

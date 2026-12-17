@@ -598,7 +598,7 @@ fn p5_import_state_persists_completed_epoch_for_o1_lookup() {
         let b_epoch: i64 = conn
             .query_row(
                 "SELECT i.import_epoch FROM dentries d JOIN inodes i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
-                 WHERE d.ws_id = ?1 AND d.display_name = X'622E62696E'",
+                 WHERE d.ws_id = ?1 AND display_name(d.folded_name,d.case_mask) = X'622E62696E'",
                 rusqlite::params![ws1_id as i64],
                 |r| r.get(0),
             )
@@ -753,15 +753,15 @@ fn t2_gc_skips_missing_pack_file_and_compacts_remaining_healthy_packs() {
         let conn = store.open_conn().unwrap();
         let manifest: Vec<u8> = conn
             .query_row(
-                "SELECT i.manifest FROM dentries d JOIN inodes i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
-                 WHERE d.display_name = X'70315F6B6565702E62696E'",
+                "SELECT i.manifest FROM dentries d JOIN inode_payloads i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
+                 WHERE display_name(d.folded_name,d.case_mask) = X'70315F6B6565702E62696E'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
         conn.query_row(
-            "SELECT pack_id FROM chunks WHERE hash = ?1",
-            rusqlite::params![&manifest[..32]],
+            "SELECT pack_id FROM chunks WHERE chunk_id = ?1",
+            rusqlite::params![fs_dedup::meta::decode_manifest(&manifest).unwrap()[0].id],
             |r| Ok(r.get::<_, i64>(0)? as u64),
         )
         .unwrap()
