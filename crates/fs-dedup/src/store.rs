@@ -100,7 +100,7 @@ impl CachedInode {
 }
 
 /// Live progress snapshot reported during `import_dir` / `import_dir_update`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct ImportProgress {
     pub files: u64,
     pub unchanged_files: u64,
@@ -157,6 +157,27 @@ pub struct GcSummary {
     pub moved_chunks: u64,
     pub reclaimed_disk_bytes: u64,
     pub skipped_corrupt_packs: u64,
+}
+
+/// One directory entry returned by read-only store browsing.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct StoreDirEntry {
+    pub name: String,
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub storage_mode: u8,
+    pub modified_ns: i64,
+}
+
+/// Aggregate file/directory/byte summary for one subtree inside a workspace.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct SubtreeSummary {
+    pub files: u64,
+    pub dirs: u64,
+    pub logical_bytes: u64,
+    pub overlay_files: u64,
+    pub overlay_bytes: u64,
 }
 
 /// Summary returned by `fsck` / `fsck_with_options`.
@@ -1463,6 +1484,288 @@ impl DedupStore {
             pack_disk_bytes: pack_disk as u64,
             pack_dead_bytes: pack_dead as u64,
             meta_db_bytes,
+        })
+    }
+
+    /// Reads `<store>/store.json` without opening `meta.sqlite` or touching any locks.
+    pub fn read_config(dir: impl AsRef<Path>) -> Result<StoreConfig> {
+        let root = crate::meta::normalize_local_path(
+            &fs::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf()),
+        );
+        let config_path = root.join("store.json");
+        if !config_path.exists() {
+            return Err(Error::NotFound(format!(
+                "no dedup store found at {}",
+                root.display()
+            )));
+        }
+        let raw_cfg = fs::read_to_string(&config_path)?;
+        serde_json::from_str(&raw_cfg)
+            .map_err(|e| Error::Corrupt(format!("invalid store.json: {e}")))
+    }
+
+    /// Opens a fast read-only SQLite connection directly against `<store>/meta.sqlite` without
+    /// acquiring write locks or running startup recovery (safe while a mount is live).
+    fn open_readonly_meta_for_dir(dir: impl AsRef<Path>) -> Result<(PathBuf, Connection)> {
+        let root = crate::meta::normalize_local_path(
+            &fs::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf()),
+        );
+        let meta_path = root.join("meta.sqlite");
+        if !root.join("store.json").exists() || !meta_path.exists() {
+            return Err(Error::NotFound(format!(
+                "no dedup store found at {}",
+                root.display()
+            )));
+        }
+        let conn = open_readonly_meta_connection(&meta_path)?;
+        Ok((meta_path, conn))
+    }
+
+    /// Lists workspace names only using a lock-free read-only SQLite connection (O(workspaces),
+    /// without scanning `inodes`).
+    pub fn list_workspace_names_readonly(dir: impl AsRef<Path>) -> Result<Vec<String>> {
+        let (_meta_path, conn) = Self::open_readonly_meta_for_dir(dir)?;
+        let mut stmt = conn.prepare("SELECT name FROM workspaces ORDER BY ws_id ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Lists workspaces using a lock-free read-only SQLite connection.
+    pub fn list_workspaces_readonly(dir: impl AsRef<Path>) -> Result<Vec<WorkspaceInfo>> {
+        let (_meta_path, conn) = Self::open_readonly_meta_for_dir(dir)?;
+        let mut stmt = conn.prepare(
+            "SELECT w.ws_id, w.name, w.root_inode, w.created_ns,
+                    COALESCE(SUM(CASE WHEN i.kind = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN i.kind = 2 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN i.kind = 1 THEN i.size ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN i.kind = 1 AND i.storage_mode = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN i.kind = 1 AND i.storage_mode = 1 THEN i.size ELSE 0 END), 0)
+             FROM workspaces w
+             LEFT JOIN inodes i ON i.ws_id = w.ws_id
+             GROUP BY w.ws_id
+             ORDER BY w.ws_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(WorkspaceInfo {
+                ws_id: r.get::<_, i64>(0)? as u64,
+                name: r.get(1)?,
+                root_inode: r.get::<_, i64>(2)? as u64,
+                created_ns: r.get(3)?,
+                files: r.get::<_, i64>(4)? as u64,
+                dirs: r.get::<_, i64>(5)? as u64,
+                logical_bytes: r.get::<_, i64>(6)? as u64,
+                overlay_files: r.get::<_, i64>(7)? as u64,
+                overlay_bytes: r.get::<_, i64>(8)? as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Computes aggregate store statistics using a lock-free read-only SQLite connection.
+    pub fn read_stats_readonly(dir: impl AsRef<Path>) -> Result<StoreStats> {
+        let (meta_path, conn) = Self::open_readonly_meta_for_dir(dir)?;
+        let workspaces: i64 = conn.query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))?;
+        let (total_files, total_logical, overlay_files, overlay_bytes): (i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(CASE WHEN kind = 1 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN kind = 1 THEN size ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN kind = 1 AND storage_mode = 1 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN kind = 1 AND storage_mode = 1 THEN size ELSE 0 END), 0)
+                 FROM inodes",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        let (unique_chunks, unique_raw, stored_chunk): (i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(raw_len), 0), COALESCE(SUM(stored_len), 0) FROM chunks",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let (pack_count, pack_disk, pack_dead): (i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0), COALESCE(SUM(dead_bytes), 0) FROM packs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let meta_db_bytes = fs::metadata(&meta_path).map_or(0, |m| m.len());
+        Ok(StoreStats {
+            workspaces: workspaces as u64,
+            total_files: total_files as u64,
+            total_logical_bytes: total_logical as u64,
+            overlay_files: overlay_files as u64,
+            overlay_bytes: overlay_bytes as u64,
+            unique_chunks: unique_chunks as u64,
+            unique_raw_bytes: unique_raw as u64,
+            stored_chunk_bytes: stored_chunk as u64,
+            pack_count: pack_count as u64,
+            pack_disk_bytes: pack_disk as u64,
+            pack_dead_bytes: pack_dead as u64,
+            meta_db_bytes,
+        })
+    }
+
+    fn resolve_rel_inode_readonly(
+        conn: &Connection,
+        ws_id: u64,
+        rel_path: &str,
+    ) -> Result<Option<(u64, u8)>> {
+        let mut cur_id = ROOT_INODE;
+        let mut cur_kind = KIND_DIR;
+        for seg in rel_path.split(['/', '\\']) {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(Error::InvalidInput(
+                    "`..` is not allowed in store paths".to_owned(),
+                ));
+            }
+            if cur_kind != KIND_DIR {
+                return Ok(None);
+            }
+            let folded = fold_bytes(seg.as_bytes());
+            let found: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT child_id, kind FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 AND folded_name = ?3",
+                    params![ws_id as i64, cur_id as i64, folded.as_slice()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match found {
+                Some((cid, k)) => {
+                    cur_id = cid as u64;
+                    cur_kind = k as u8;
+                }
+                None => return Ok(None),
+            }
+        }
+        Ok(Some((cur_id, cur_kind)))
+    }
+
+    /// Checks whether `rel_path` exists in `ws_name` (`None` = missing, `Some(true)` = dir, `Some(false)` = file).
+    pub fn path_exists_readonly(
+        dir: impl AsRef<Path>,
+        ws_name: &str,
+        rel_path: &str,
+    ) -> Result<Option<bool>> {
+        let (_meta_path, conn) = Self::open_readonly_meta_for_dir(dir)?;
+        let ws_id = find_workspace_id(&conn, ws_name)?;
+        Ok(Self::resolve_rel_inode_readonly(&conn, ws_id, rel_path)?
+            .map(|(_, kind)| kind == KIND_DIR))
+    }
+
+    /// Lists direct children of `rel_path` (empty string for workspace root) using a read-only connection.
+    pub fn list_dir_readonly(
+        dir: impl AsRef<Path>,
+        ws_name: &str,
+        rel_path: &str,
+    ) -> Result<Vec<StoreDirEntry>> {
+        let (_meta_path, conn) = Self::open_readonly_meta_for_dir(dir)?;
+        let ws_id = find_workspace_id(&conn, ws_name)?;
+        let Some((dir_inode, kind)) = Self::resolve_rel_inode_readonly(&conn, ws_id, rel_path)? else {
+            return Err(Error::NotFound(format!("path `{rel_path}` not found in `{ws_name}`")));
+        };
+        if kind != KIND_DIR {
+            return Err(Error::InvalidInput(format!("`{rel_path}` is not a directory")));
+        }
+        let prefix = rel_path.trim_matches(['/', '\\']).replace('\\', "/");
+        let mut stmt = conn.prepare(
+            "SELECT d.display_name, d.kind, COALESCE(i.size, 0), COALESCE(i.storage_mode, 0), COALESCE(i.written_ns, 0)
+             FROM dentries d
+             LEFT JOIN inodes i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
+             WHERE d.ws_id = ?1 AND d.parent_id = ?2",
+        )?;
+        let rows = stmt.query_map(params![ws_id as i64, dir_inode as i64], |r| {
+            let raw_name: Vec<u8> = r.get(0)?;
+            let name = String::from_utf8_lossy(&raw_name).into_owned();
+            let k: i64 = r.get(1)?;
+            let size: i64 = r.get(2)?;
+            let storage_mode: i64 = r.get(3)?;
+            let modified_ns: i64 = r.get(4)?;
+            let entry_rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            Ok(StoreDirEntry {
+                name,
+                rel_path: entry_rel,
+                is_dir: k as u8 == KIND_DIR,
+                size: size.max(0) as u64,
+                storage_mode: storage_mode.max(0) as u8,
+                modified_ns,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+        Ok(out)
+    }
+
+    /// Computes aggregate file/dir/logical/overlay totals under `rel_path` using a read-only SQLite CTE.
+    pub fn subtree_summary_readonly(
+        dir: impl AsRef<Path>,
+        ws_name: &str,
+        rel_path: &str,
+    ) -> Result<SubtreeSummary> {
+        let (_meta_path, conn) = Self::open_readonly_meta_for_dir(dir)?;
+        let ws_id = find_workspace_id(&conn, ws_name)?;
+        let Some((target_inode, kind)) = Self::resolve_rel_inode_readonly(&conn, ws_id, rel_path)? else {
+            return Err(Error::NotFound(format!("path `{rel_path}` not found in `{ws_name}`")));
+        };
+        if kind != KIND_DIR {
+            let (size, storage_mode): (i64, i64) = conn.query_row(
+                "SELECT size, storage_mode FROM inodes WHERE ws_id = ?1 AND inode_id = ?2",
+                params![ws_id as i64, target_inode as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let sz = size.max(0) as u64;
+            let is_ov = storage_mode as u8 == STORAGE_OVERLAY;
+            return Ok(SubtreeSummary {
+                files: 1,
+                dirs: 0,
+                logical_bytes: sz,
+                overlay_files: u64::from(is_ov),
+                overlay_bytes: if is_ov { sz } else { 0 },
+            });
+        }
+        let (files, dirs, logical, ov_files, ov_bytes): (i64, i64, i64, i64, i64) = conn.query_row(
+            "WITH RECURSIVE tree(inode_id, kind) AS (
+                 SELECT child_id, kind FROM dentries WHERE ws_id = ?1 AND parent_id = ?2
+                 UNION ALL
+                 SELECT d.child_id, d.kind
+                 FROM dentries d
+                 JOIN tree t ON d.parent_id = t.inode_id
+                 WHERE d.ws_id = ?1 AND t.kind = 2
+             )
+             SELECT COALESCE(SUM(CASE WHEN t.kind = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN t.kind = 2 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN t.kind = 1 THEN i.size ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN t.kind = 1 AND i.storage_mode = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN t.kind = 1 AND i.storage_mode = 1 THEN i.size ELSE 0 END), 0)
+             FROM tree t
+             LEFT JOIN inodes i ON i.ws_id = ?1 AND i.inode_id = t.inode_id",
+            params![ws_id as i64, target_inode as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        Ok(SubtreeSummary {
+            files: files.max(0) as u64,
+            dirs: dirs.max(0) as u64,
+            logical_bytes: logical.max(0) as u64,
+            overlay_files: ov_files.max(0) as u64,
+            overlay_bytes: ov_bytes.max(0) as u64,
         })
     }
 

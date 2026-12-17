@@ -13,10 +13,12 @@
 //!   automatic Copy-on-Write materialization and per-inode stripe locking shared with
 //!   background cold-file deduplication.
 
+use crate::chunker::Hash32;
 use crate::error::Error;
 use crate::meta::{
-    begin_write_tx, find_workspace_id, is_hot_db_name, load_inode, now_ns, release_manifest_chunks,
-    InodeRow, KIND_DIR, KIND_FILE, ROOT_INODE, STORAGE_CHUNKS, STORAGE_OVERLAY,
+    begin_write_tx, decode_manifest, decrement_chunk_refs, find_workspace_id, is_hot_db_name,
+    load_inode, now_ns, release_manifest_chunks, InodeRow, KIND_DIR, KIND_FILE, ROOT_INODE,
+    STORAGE_CHUNKS, STORAGE_OVERLAY,
 };
 use crate::store::{CachedInode, DedupStore};
 use fs_semantics::attributes::{report as report_attributes, validate as validate_attributes};
@@ -218,6 +220,21 @@ impl DentryShardMap {
                     self.evict_cursor = 0;
                 }
             }
+        }
+    }
+
+    fn remove_dir(&mut self, dir_id: u64) {
+        let Some(idx) = self.index.remove(&dir_id) else {
+            return;
+        };
+        let (_, removed) = self.entries.swap_remove(idx);
+        self.total = self.total.saturating_sub(removed.entries.len());
+        if idx < self.entries.len() {
+            let moved_id = self.entries[idx].0;
+            self.index.insert(moved_id, idx);
+        }
+        if self.entries.is_empty() || self.evict_cursor >= self.entries.len() {
+            self.evict_cursor = 0;
         }
     }
 }
@@ -582,6 +599,12 @@ impl DedupWorkspaceBackend {
         if added {
             guard.total += 1;
         }
+    }
+
+    fn evict_dir_cache(&self, dir_id: u64) {
+        let mut guard = self.dentry_shard(dir_id).write().unwrap();
+        guard.mut_gen = guard.mut_gen.wrapping_add(1);
+        guard.remove_dir(dir_id);
     }
 
     /// Drops a cached dentry so the next lookup re-reads it from SQLite.
@@ -3150,6 +3173,231 @@ impl DedupWorkspaceBackend {
         }
         Ok(summary)
     }
+
+    /// Store-internal fast recursive removal of a file or directory tree in a single SQLite
+    /// transaction, decrementing chunk refcounts, invalidating live mount caches, and removing
+    /// local overlay files. Refuses to delete if any inode inside the subtree has an open handle.
+    pub fn remove_tree(
+        &self,
+        rel_path: &str,
+        is_open: impl Fn(u64) -> bool,
+    ) -> crate::Result<RemoveSummary> {
+        let trimmed = rel_path.trim();
+        let bytes = trimmed.as_bytes();
+        let looks_like_os = matches!(bytes.first(), Some(b'/') | Some(b'\\'))
+            || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
+        if looks_like_os {
+            return Err(Error::InvalidInput(format!(
+                "remove path {rel_path:?} must be workspace-relative"
+            )));
+        }
+
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        for seg in trimmed.split(['/', '\\']) {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(Error::InvalidInput(
+                    "`..` is not allowed in remove paths".to_owned(),
+                ));
+            }
+            parts.push(fold_bytes(seg.as_bytes()));
+        }
+        if parts.is_empty() {
+            return Err(Error::InvalidInput(
+                "refusing to remove workspace root directory".to_owned(),
+            ));
+        }
+
+        self.flush_all_dirty()
+            .map_err(|e| Error::Other(format!("{e:?}")))?;
+
+        let mut conn = self.store.lock_meta();
+        let tx = begin_write_tx(&mut conn)?;
+
+        let mut parent_id = ROOT_INODE;
+        let mut target_id = ROOT_INODE;
+        let mut target_kind = KIND_DIR;
+        for (idx, folded) in parts.iter().enumerate() {
+            let found: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT child_id, kind FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 AND folded_name = ?3",
+                    params![self.ws_id as i64, target_id as i64, folded.as_slice()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((cid, kind)) = found else {
+                return Err(Error::NotFound(format!(
+                    "path `{rel_path}` not found in `{}`",
+                    self.ws_name
+                )));
+            };
+            if idx + 1 == parts.len() {
+                parent_id = target_id;
+                target_id = cid as u64;
+                target_kind = kind as u8;
+            } else {
+                if kind as u8 != KIND_DIR {
+                    return Err(Error::NotFound(format!(
+                        "parent of `{rel_path}` is not a directory"
+                    )));
+                }
+                target_id = cid as u64;
+                target_kind = kind as u8;
+            }
+        }
+        let target_folded = parts.last().unwrap().clone();
+
+        struct NodeToDelete {
+            inode_id: u64,
+            kind: u8,
+            size: u64,
+            storage_mode: u8,
+            manifest: Vec<u8>,
+        }
+
+        let mut nodes: Vec<NodeToDelete> = Vec::new();
+        if target_kind == KIND_DIR {
+            let mut stmt = tx.prepare(
+                "WITH RECURSIVE tree(inode_id, kind) AS (
+                     SELECT ?2, 2
+                     UNION ALL
+                     SELECT d.child_id, d.kind
+                     FROM dentries d
+                     JOIN tree t ON d.parent_id = t.inode_id
+                     WHERE d.ws_id = ?1 AND t.kind = 2
+                 )
+                 SELECT t.inode_id, t.kind, COALESCE(i.size, 0), COALESCE(i.storage_mode, 0), COALESCE(i.manifest, x'')
+                 FROM tree t
+                 LEFT JOIN inodes i ON i.ws_id = ?1 AND i.inode_id = t.inode_id",
+            )?;
+            let rows = stmt.query_map(params![self.ws_id as i64, target_id as i64], |r| {
+                Ok(NodeToDelete {
+                    inode_id: r.get::<_, i64>(0)? as u64,
+                    kind: r.get::<_, i64>(1)? as u8,
+                    size: r.get::<_, i64>(2)?.max(0) as u64,
+                    storage_mode: r.get::<_, i64>(3)?.max(0) as u8,
+                    manifest: r.get::<_, Vec<u8>>(4)?,
+                })
+            })?;
+            for row in rows {
+                nodes.push(row?);
+            }
+        } else {
+            let (size, storage_mode, manifest): (i64, i64, Vec<u8>) = tx.query_row(
+                "SELECT size, storage_mode, manifest FROM inodes WHERE ws_id = ?1 AND inode_id = ?2",
+                params![self.ws_id as i64, target_id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            nodes.push(NodeToDelete {
+                inode_id: target_id,
+                kind: KIND_FILE,
+                size: size.max(0) as u64,
+                storage_mode: storage_mode.max(0) as u8,
+                manifest,
+            });
+        }
+
+        let open_count = nodes.iter().filter(|n| is_open(n.inode_id)).count();
+        if open_count > 0 {
+            return Err(Error::Other(format!(
+                "目标内有 {open_count} 个文件或目录正被其他程序打开占用，请先关闭占用程序后再删除"
+            )));
+        }
+
+        let mut summary = RemoveSummary::default();
+        let mut chunk_decs: HashMap<Hash32, u64> = HashMap::new();
+        let mut dir_inodes: Vec<u64> = Vec::new();
+        let mut overlay_inodes: Vec<u64> = Vec::new();
+        let mut all_inodes: Vec<u64> = Vec::with_capacity(nodes.len());
+
+        for n in &nodes {
+            all_inodes.push(n.inode_id);
+            if n.kind == KIND_DIR {
+                summary.dirs += 1;
+                dir_inodes.push(n.inode_id);
+            } else {
+                summary.files += 1;
+                summary.bytes = summary.bytes.saturating_add(n.size);
+                if n.storage_mode == STORAGE_OVERLAY {
+                    summary.overlay_files += 1;
+                    summary.overlay_bytes = summary.overlay_bytes.saturating_add(n.size);
+                    overlay_inodes.push(n.inode_id);
+                } else if !n.manifest.is_empty() {
+                    let entries = decode_manifest(&n.manifest)?;
+                    for entry in entries {
+                        *chunk_decs.entry(entry.hash).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        let mut deleted_chunks: Vec<Hash32> = Vec::new();
+        for (hash, dec) in &chunk_decs {
+            if decrement_chunk_refs(&tx, hash, *dec)? {
+                deleted_chunks.push(*hash);
+            }
+        }
+        summary.released_chunks = deleted_chunks.len() as u64;
+
+        tx.execute(
+            "DELETE FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 AND folded_name = ?3",
+            params![self.ws_id as i64, parent_id as i64, target_folded.as_slice()],
+        )?;
+
+        {
+            let mut del_dentry_stmt =
+                tx.prepare_cached("DELETE FROM dentries WHERE ws_id = ?1 AND parent_id = ?2")?;
+            for &dir_id in &dir_inodes {
+                del_dentry_stmt.execute(params![self.ws_id as i64, dir_id as i64])?;
+            }
+        }
+
+        {
+            let mut del_inode_stmt =
+                tx.prepare_cached("DELETE FROM inodes WHERE ws_id = ?1 AND inode_id = ?2")?;
+            for &inode_id in &all_inodes {
+                del_inode_stmt.execute(params![self.ws_id as i64, inode_id as i64])?;
+            }
+        }
+
+        let ts = now_ns();
+        tx.execute(
+            "UPDATE inodes SET written_ns = ?1, changed_ns = ?1 WHERE ws_id = ?2 AND inode_id = ?3",
+            params![ts, self.ws_id as i64, parent_id as i64],
+        )?;
+
+        tx.commit()?;
+        drop(conn);
+
+        self.touch_dir_cache(parent_id, ts);
+        self.store.invalidate_chunk_locs(&deleted_chunks);
+        self.invalidate_dentry(parent_id, &target_folded);
+        for &dir_id in &dir_inodes {
+            self.evict_dir_cache(dir_id);
+        }
+        for &inode_id in &all_inodes {
+            self.clear_dirty(inode_id);
+            self.store.invalidate_inode(self.ws_id, inode_id);
+        }
+        for inode_id in overlay_inodes {
+            let _ = self.store.overlay().remove_file(self.ws_id, inode_id);
+        }
+
+        Ok(summary)
+    }
+}
+
+/// Summary of one store-internal recursive remove (`remove_tree`).
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct RemoveSummary {
+    pub files: u64,
+    pub dirs: u64,
+    pub bytes: u64,
+    pub overlay_files: u64,
+    pub overlay_bytes: u64,
+    pub released_chunks: u64,
 }
 
 /// Which flavour of path a copy was called with.

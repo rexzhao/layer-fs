@@ -15,14 +15,18 @@ pub mod parallel_io;
 pub mod slab;
 pub mod store;
 
-pub use backend::DedupWorkspaceBackend;
+pub use backend::{DedupWorkspaceBackend, RemoveSummary};
 pub use chunker::Codec;
 pub use copy::{CopyOptions, CopySummary};
 pub use error::{Error, Result};
 pub use filter::{UNITY_IMPORT_EXCLUDE_PRESET, UNITY_NO_DEDUP_PRESET};
 pub use meta::{StoreConfig, StoreStats, WorkspaceInfo, DEFAULT_WORKSPACE};
-pub use mount::{request_umount, run_mount, spawn_daemon_mount, MountOptions};
+pub use mount::{
+    list_active_mounts, live_rm, mount_log_paths, request_umount, run_mount, spawn_daemon_mount,
+    spawn_daemon_mount_with_exe, store_mount_logs, ActiveMountInfo, MountOptions,
+};
 pub use pack::{DEFAULT_CACHE_BYTES, DEFAULT_PACK_TARGET_BYTES};
 pub use store::{
-    DedupStore, DedupSummary, FsckSummary, GcSummary, ImportProgress, ImportSummary,
+    DedupStore, DedupSummary, FsckSummary, GcSummary, ImportProgress, ImportSummary, StoreDirEntry,
+    SubtreeSummary,
 };

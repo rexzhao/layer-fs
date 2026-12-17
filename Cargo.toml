@@ -5,6 +5,14 @@ members = [
     "crates/fs-windows",
     "crates/fs-winfsp",
     "crates/fs-dedup",
+    "crates/fs-dedup-gui",
+    "upstream/crates/layerfs-win32-host",
+]
+default-members = [
+    "crates/fs-semantics",
+    "crates/fs-windows",
+    "crates/fs-winfsp",
+    "crates/fs-dedup",
     "upstream/crates/layerfs-win32-host",
 ]
 

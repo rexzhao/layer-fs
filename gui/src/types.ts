@@ -1,0 +1,240 @@
+export type StoreTab = "drive" | "storage" | "settings";
+
+export interface MountPrefs {
+  mountPoint: string;
+  net: boolean;
+  uncPrefix: string | null;
+  cacheMb: number;
+  dedupIntervalSecs: number;
+  dedupIdleSecs: number;
+  fastRead: boolean;
+}
+
+export interface StoreEntry {
+  id: string;
+  name: string;
+  path: string;
+  activeWorkspace: string;
+  mountPrefs: MountPrefs;
+}
+
+export interface AppConfig {
+  stores: StoreEntry[];
+  selectedStoreId: string | null;
+  dedupfsExeOverride: string | null;
+}
+
+export interface ActiveMountInfo {
+  pid: number;
+  store: string;
+  workspace: string;
+  mount_point: string;
+  pipe_name: string;
+  log_path: string;
+  prev_log_path: string;
+}
+
+export interface BootstrapPayload {
+  config: AppConfig;
+  activeMounts: ActiveMountInfo[];
+  winfspReady: boolean;
+  dedupfsExe: string | null;
+  availableDriveLetters: string[];
+}
+
+export interface StoreConfig {
+  version: number;
+  codec: "zstd1" | "lz4" | "none" | string;
+  pack_target_bytes: number;
+  volume_size_bytes: number;
+  import_exclude: string[];
+  no_dedup: string[];
+  verify_reads: boolean;
+}
+
+export interface StoreStats {
+  workspaces: number;
+  total_files: number;
+  total_logical_bytes: number;
+  overlay_files: number;
+  overlay_bytes: number;
+  unique_chunks: number;
+  unique_raw_bytes: number;
+  stored_chunk_bytes: number;
+  pack_count: number;
+  pack_disk_bytes: number;
+  pack_dead_bytes: number;
+  meta_db_bytes: number;
+}
+
+export interface WorkspaceInfo {
+  ws_id: number;
+  name: string;
+  root_inode: number;
+  created_ns: number;
+  files: number;
+  dirs: number;
+  logical_bytes: number;
+  overlay_files: number;
+  overlay_bytes: number;
+}
+
+export interface StoreOverview {
+  stats: StoreStats;
+  config: StoreConfig;
+  workspaces: WorkspaceInfo[];
+  activeMount: ActiveMountInfo | null;
+}
+
+export interface StoreSettingsMeta {
+  config: StoreConfig;
+  workspaceNames: string[];
+}
+
+export interface StoreDirEntry {
+  name: string;
+  rel_path: string;
+  is_dir: boolean;
+  size: number;
+  storage_mode: number;
+  modified_ns: number;
+}
+
+export interface VcsInfo {
+  kind: "git" | "svn" | string;
+  branch: string;
+  repoRootUrl: string | null;
+  currentUrl: string | null;
+}
+
+export interface DirEntryWithVcs {
+  entry: StoreDirEntry;
+  vcs: VcsInfo | null;
+  mountedOsPath: string | null;
+}
+
+export interface SubtreeSummary {
+  files: number;
+  dirs: number;
+  logical_bytes: number;
+  overlay_files: number;
+  overlay_bytes: number;
+}
+
+export interface CopyResult {
+  mode: "live" | "offline" | string;
+  elapsedSecs: number;
+  summaryText: string;
+  details: string[];
+  dstMountedPath: string | null;
+  vcs: VcsInfo | null;
+}
+
+export interface DeleteResult {
+  mode: "live" | "offline" | string;
+  elapsedSecs: number;
+  summaryText: string;
+}
+
+export interface DedupSummary {
+  scanned: number;
+  deduped_files: number;
+  skipped_busy: number;
+  skipped_changed: number;
+  skipped_filtered: number;
+  raw_bytes: number;
+  new_unique_bytes: number;
+  stored_bytes: number;
+  reclaimed_overlay_bytes: number;
+}
+
+export interface DedupResult {
+  mode: "live" | "offline" | string;
+  message: string;
+  summary: DedupSummary | null;
+}
+
+export interface GcSummary {
+  deleted_empty_packs: number;
+  compacted_packs: number;
+  moved_chunks: number;
+  reclaimed_disk_bytes: number;
+  skipped_corrupt_packs: number;
+}
+
+export interface FsckSummary {
+  files_scanned: number;
+  chunk_refs_counted: number;
+  total_chunks: number;
+  missing_chunks: number;
+  mismatched_refcounts: number;
+  orphan_chunks: number;
+  pack_accounting_fixed: number;
+  verified_chunks: number;
+  corrupt_chunks: number;
+  fixed: boolean;
+}
+
+export interface ImportProgress {
+  files: number;
+  unchanged_files: number;
+  updated_files: number;
+  removed_entries: number;
+  excluded_entries: number;
+  dirs: number;
+  logical_bytes: number;
+  new_unique_bytes: number;
+  stored_bytes: number;
+  overlay_pinned_files: number;
+  errors: number;
+}
+
+export interface ImportProgressEvent {
+  elapsedSecs: number;
+  mbPerSec: number;
+  progress: ImportProgress;
+}
+
+export interface ImportSummary {
+  workspace: string;
+  ws_id: number;
+  files: number;
+  unchanged_files: number;
+  updated_files: number;
+  removed_entries: number;
+  excluded_entries: number;
+  dirs: number;
+  logical_bytes: number;
+  new_unique_chunks: number;
+  new_unique_bytes: number;
+  stored_bytes: number;
+  overlay_pinned_files: number;
+  errors: number;
+  elapsed_secs: number;
+}
+
+export interface UnityPresets {
+  importExclude: string[];
+  noDedup: string[];
+}
+
+export interface FilterTestResult {
+  excluded: boolean;
+  matchedExclude: string[];
+  noDedup: boolean;
+  matchedNoDedup: string[];
+  hotDbPinned: boolean;
+}
+
+export interface LogFileItem {
+  name: string;
+  path: string;
+  sizeBytes: number;
+  isPrev: boolean;
+}
+
+export interface InstallWinfspResult {
+  installed: boolean;
+  method: string;
+  message: string;
+}

@@ -6,3 +6,8 @@
 
 # DSH session state (mailbox, harness)
 /.pi/
+
+# GUI frontend & Tauri generated build artifacts
+/gui/node_modules/
+/gui/dist/
+/crates/fs-dedup-gui/gen/

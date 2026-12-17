@@ -58,7 +58,7 @@ pub struct CopyOptions {
 }
 
 /// Counters for one copy.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct CopySummary {
     pub files: u64,
     pub dirs: u64,

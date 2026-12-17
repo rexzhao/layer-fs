@@ -109,6 +109,87 @@ struct MountRecord {
     pipe_name: String,
 }
 
+/// Snapshot of a currently live `dedupfs mount` daemon discovered via its control pipe.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ActiveMountInfo {
+    pub pid: u32,
+    pub store: String,
+    pub workspace: String,
+    pub mount_point: String,
+    pub pipe_name: String,
+    pub log_path: String,
+    pub prev_log_path: String,
+}
+
+/// Returns `(current_log_path, prev_log_path)` for a `(store_dir, mount_point)` pair.
+pub fn mount_log_paths(store_dir: &Path, mount_point: &Path) -> (PathBuf, PathBuf) {
+    let dir = store_dir.join("mounts");
+    let key = mount_key(mount_point);
+    (
+        dir.join(format!("mount-{key}.log")),
+        dir.join(format!("mount-{key}.prev.log")),
+    )
+}
+
+/// Lists all existing mount log files (`mount-*.log` and `mount-*.prev.log`) inside `<store>/mounts`.
+pub fn store_mount_logs(store_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(store_dir.join("mounts")) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("log") {
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Enumerates every live `dedupfs mount` process currently responding on its control pipe.
+pub fn list_active_mounts() -> Vec<ActiveMountInfo> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(mounts_dir()) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(rec) = serde_json::from_str::<MountRecord>(&raw) else {
+            continue;
+        };
+        #[cfg(windows)]
+        {
+            if win_pipe::send_command(&rec.pipe_name, "ping").is_err() {
+                continue;
+            }
+        }
+        let (log_path, prev_log_path) =
+            mount_log_paths(Path::new(&rec.store), Path::new(&rec.mount_point));
+        out.push(ActiveMountInfo {
+            pid: rec.pid,
+            store: rec.store,
+            workspace: rec.workspace,
+            mount_point: rec.mount_point,
+            pipe_name: rec.pipe_name,
+            log_path: log_path.to_string_lossy().into_owned(),
+            prev_log_path: prev_log_path.to_string_lossy().into_owned(),
+        });
+    }
+    out.sort_by(|a, b| {
+        a.mount_point
+            .to_ascii_lowercase()
+            .cmp(&b.mount_point.to_ascii_lowercase())
+    });
+    out
+}
+
 fn mounts_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -300,6 +381,27 @@ pub fn live_cp(
     Err(Error::Other("mount control pipe is Windows-only".into()))
 }
 
+/// Runs a store-internal fast recursive remove **inside** a live mount's process so open handles
+/// are checked and in-memory dentry/inode caches are invalidated atomically.
+#[cfg(windows)]
+pub fn live_rm(pipe_name: &str, rel_path: &str) -> Result<String> {
+    let request = format!("rm\t{rel_path}");
+    let reply = win_pipe::send_command(pipe_name, &request)?;
+    if let Some(err) = reply.strip_prefix("ERR ") {
+        return Err(Error::Other(err.trim().to_owned()));
+    }
+    if let Some(ok) = reply.strip_prefix("OK ") {
+        return Ok(ok.trim().to_owned());
+    }
+    Err(Error::Other(format!("unexpected rm reply {reply:?}")))
+}
+
+/// Non-Windows stub: the mount control pipe is Windows-only.
+#[cfg(not(windows))]
+pub fn live_rm(_pipe_name: &str, _rel_path: &str) -> Result<String> {
+    Err(Error::Other("mount control pipe is Windows-only".into()))
+}
+
 fn volume_info(total_size: u64) -> VolumeInfo {
     let label_str = "dedupfs";
     let mut volume_label = [0u16; 32];
@@ -333,6 +435,21 @@ fn write_ready_signal(payload: &str) {
 /// and returns the ready status summary.
 #[cfg(windows)]
 pub fn spawn_daemon_mount(
+    store_dir: &Path,
+    ws_name: &str,
+    mount_point: &Path,
+    opts: &MountOptions,
+) -> Result<String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| Error::Other(format!("locate current dedupfs binary: {e}")))?;
+    spawn_daemon_mount_with_exe(&exe, store_dir, ws_name, mount_point, opts)
+}
+
+/// Like [`spawn_daemon_mount`], but launches an explicit `dedupfs.exe` binary path (used by
+/// external callers such as `fs-dedup-gui` so mounts run in an independent daemon process).
+#[cfg(windows)]
+pub fn spawn_daemon_mount_with_exe(
+    exe: &Path,
     store_dir: &Path,
     ws_name: &str,
     mount_point: &Path,
@@ -399,9 +516,7 @@ pub fn spawn_daemon_mount(
     }
     let _ready_cleanup = ReadyCleanup(ready_path.clone());
 
-    let exe = std::env::current_exe()
-        .map_err(|e| Error::Other(format!("locate current dedupfs binary: {e}")))?;
-    let mut cmd = Command::new(&exe);
+    let mut cmd = Command::new(exe);
     cmd.arg("--store")
         .arg(store_dir)
         .arg("mount")
@@ -522,6 +637,18 @@ pub fn spawn_daemon_mount(
     Err(Error::Other("background WinFsp mount is Windows-only".into()))
 }
 
+/// Non-Windows stub for `spawn_daemon_mount_with_exe`.
+#[cfg(not(windows))]
+pub fn spawn_daemon_mount_with_exe(
+    _exe: &Path,
+    _store_dir: &Path,
+    _ws_name: &str,
+    _mount_point: &Path,
+    _opts: &MountOptions,
+) -> Result<String> {
+    Err(Error::Other("background WinFsp mount is Windows-only".into()))
+}
+
 fn install_mount_panic_hook() {
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
@@ -602,7 +729,7 @@ fn run_mount_inner(
     }
     let _rec_cleanup = MountRecordCleanup(rec_path.clone());
 
-    let backend = DedupWorkspaceBackend::open(Arc::clone(&store), ws_name)?;
+    let backend = Arc::new(DedupWorkspaceBackend::open(Arc::clone(&store), ws_name)?);
     let ws_id = backend.ws_id();
 
     let library = default_library();
@@ -689,7 +816,8 @@ fn run_mount_inner(
     let serve_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let serve_error_inner = Arc::clone(&serve_error);
 
-    let dyn_backend: DynOps = Box::new(backend);
+    let dyn_backend: DynOps = Box::new(Arc::clone(&backend));
+    let pipe_backend = Arc::clone(&backend);
 
     let report = mount_serving_with_options(
         &library,
@@ -873,6 +1001,7 @@ fn run_mount_inner(
                 let p_name = pipe_name.clone();
                 let p_adapter = Arc::clone(&adapter);
                 let p_store = Arc::clone(&store);
+                let p_backend = Arc::clone(&pipe_backend);
                 let p_ws = ws_name_owned.clone();
                 let p_stop = Arc::clone(&stop_pair);
                 let p_flag = Arc::clone(&stop_flag);
@@ -884,6 +1013,7 @@ fn run_mount_inner(
                         &p_ws,
                         &p_store,
                         &p_adapter,
+                        Some(p_backend),
                         &p_stop,
                         &p_flag,
                         &p_busy,
@@ -1073,6 +1203,7 @@ pub(crate) mod win_pipe {
         ws_name: &str,
         store: &Arc<DedupStore>,
         adapter: &Arc<fs_winfsp::DynAdapter>,
+        rm_backend: Option<Arc<super::DedupWorkspaceBackend>>,
         stop_pair: &Arc<(Mutex<bool>, Condvar)>,
         stop_flag: &Arc<AtomicBool>,
         dedup_in_progress: &Arc<AtomicBool>,
@@ -1186,6 +1317,28 @@ pub(crate) mod win_pipe {
                 cp_handles.push(std::thread::spawn(move || {
                     let _guard = c_lock.lock().unwrap_or_else(|e| e.into_inner());
                     let response = cp_via_pipe(&c_adapter, &req);
+                    reply_and_disconnect(&mut pipe_file, &response);
+                }));
+                continue;
+            }
+
+            if let Some(rel) = cmd.strip_prefix("rm\t") {
+                let rel_owned = rel.to_owned();
+                let c_adapter = Arc::clone(adapter);
+                let c_backend = rm_backend.clone();
+                let c_lock = Arc::clone(&cp_lock);
+                cp_handles.push(std::thread::spawn(move || {
+                    let _guard = c_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let response = match c_backend {
+                        Some(ref b) => match b.remove_tree(&rel_owned, |inode| c_adapter.has_open_handles(inode)) {
+                            Ok(s) => format!(
+                                "OK files={} dirs={} bytes={} overlay_bytes={} released_chunks={}\n",
+                                s.files, s.dirs, s.bytes, s.overlay_bytes, s.released_chunks
+                            ),
+                            Err(e) => format!("ERR {e}\n"),
+                        },
+                        None => "ERR fast rm is not supported by this mount backend\n".to_owned(),
+                    };
                     reply_and_disconnect(&mut pipe_file, &response);
                 }));
                 continue;
@@ -1564,6 +1717,7 @@ pub(crate) mod win_pipe {
                     "ws",
                     &s_store,
                     &s_adapter,
+                    None,
                     &s_stop_pair,
                     &s_stop_flag,
                     &s_dedup,
