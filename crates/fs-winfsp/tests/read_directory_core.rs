@@ -292,6 +292,16 @@ fn read_directory_shell_caches_snapshot_across_pages() {
         fn read_dir(&self, dir_id: u64) -> OpsResult<Vec<DirEntry>> {
             self.0.read_dir(dir_id)
         }
+        fn try_fill_dir_first_page(
+            &self,
+            _dir_id: u64,
+            out: &mut fs_winfsp::dir_buffer::DirBuffer<'_>,
+        ) -> OpsResult<Option<bool>> {
+            // An incomplete direct fill must fall back to a snapshot before returning page one.
+            let dot = fs_winfsp::file_info::file_info(&info(Kind::Directory)).unwrap();
+            assert!(out.push(&[u16::from(b'.')], &dot));
+            Ok(Some(false))
+        }
         fn get_info(&self, file_id: u64) -> OpsResult<NodeInfo> {
             self.0.get_info(file_id)
         }
@@ -388,6 +398,10 @@ fn read_directory_shell_caches_snapshot_across_pages() {
             break;
         }
         pages += 1;
+        if pages == 1 {
+            mock.create_or_open(&OpsPath::new(b"/sub/zz_new.txt"), Disposition::Create)
+                .unwrap();
+        }
         marker = Some(names.last().unwrap().encode_utf16().collect());
         collected.extend(names);
     }
@@ -396,6 +410,7 @@ fn read_directory_shell_caches_snapshot_across_pages() {
     assert_eq!(collected.len(), 42, "`.` + `..` + 40 files");
     assert_eq!(collected[0], ".");
     assert_eq!(collected[1], "..");
+    assert_eq!(collected.last().unwrap(), "item_39.txt");
 
     let read_dir_calls = mock
         .calls()
@@ -410,6 +425,8 @@ fn read_directory_shell_caches_snapshot_across_pages() {
     // Restart scan (`marker = None`) refreshes the snapshot cleanly.
     let (transferred, _) = read_shell_page(None);
     assert!(transferred > 0);
+    let last: Vec<u16> = "item_39.txt".encode_utf16().collect();
+    assert_eq!(read_shell_page(Some(&last)).1, ["zz_new.txt"]);
     let read_dir_calls_after_restart = mock
         .calls()
         .into_iter()

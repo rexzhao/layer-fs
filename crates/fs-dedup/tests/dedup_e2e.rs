@@ -44,18 +44,18 @@ fn dedup_backend_satisfies_all_winfsp_contract_scenarios() {
         f(&backend);
     };
 
-    run_one("rename", fs_winfsp::scenarios::scenario_identity_across_rename);
+    run_one("rename", fs_winfsp::scenarios::scenario_identity_across_rename::<DedupWorkspaceBackend>);
     run_one(
         "supersede",
-        fs_winfsp::scenarios::scenario_supersede_truncates_in_place,
+        fs_winfsp::scenarios::scenario_supersede_truncates_in_place::<DedupWorkspaceBackend>,
     );
-    run_one("removal", fs_winfsp::scenarios::scenario_removal_cases);
-    run_one("readdir", fs_winfsp::scenarios::scenario_read_dir_by_id);
+    run_one("removal", fs_winfsp::scenarios::scenario_removal_cases::<DedupWorkspaceBackend>);
+    run_one("readdir", fs_winfsp::scenarios::scenario_read_dir_by_id::<DedupWorkspaceBackend>);
     run_one(
         "nonempty",
-        fs_winfsp::scenarios::scenario_remove_non_empty_directory,
+        fs_winfsp::scenarios::scenario_remove_non_empty_directory::<DedupWorkspaceBackend>,
     );
-    run_one("case", fs_winfsp::scenarios::scenario_case_insensitive_names);
+    run_one("case", fs_winfsp::scenarios::scenario_case_insensitive_names::<DedupWorkspaceBackend>);
 }
 
 #[test]
@@ -730,6 +730,165 @@ fn directory_filters_exclude_on_import_and_skip_dedup_at_runtime() {
 }
 
 #[test]
+fn overview_matches_standalone_queries_with_empty_packed_and_overlay_workspaces() {
+    let tmp = TempDir::new("overview");
+    let dir = tmp.0.join("store");
+    let store = DedupStore::init(&dir, StoreConfig::default()).unwrap();
+    let check = || {
+        let (stats, rows) = DedupStore::read_overview_readonly(&dir).unwrap();
+        let expected = DedupStore::read_stats_readonly(&dir).unwrap();
+        let workspaces = DedupStore::list_workspaces_readonly(&dir).unwrap();
+        assert_eq!(serde_json::to_value(stats).unwrap(), serde_json::to_value(expected).unwrap());
+        assert_eq!(serde_json::to_value(rows).unwrap(), serde_json::to_value(workspaces).unwrap());
+    };
+    check();
+    store.create_workspace("empty").unwrap();
+    let src = tmp.0.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("packed"), b"packed bytes").unwrap();
+    store.import_dir(&src, "other", 1, None).unwrap();
+    let backend = DedupWorkspaceBackend::open(store.clone(), "other").unwrap();
+    let f = backend.create_or_open(&OpsPath::new(b"/loose"), Disposition::Create).unwrap();
+    backend.write(f.file_id, 0, b"new").unwrap();
+    backend.flush().unwrap();
+    check();
+    let (stats, rows) = DedupStore::read_overview_readonly(&dir).unwrap();
+    assert_eq!((rows.len(), stats.total_files, stats.overlay_bytes), (2, 2, 3));
+    assert!(stats.unique_chunks > 0);
+}
+
+#[test]
+fn metadata_only_point_lookup_and_combined_io_survive_cache_eviction() {
+    use fs_winfsp::ops::{Attributes, BasicInfoUpdate, OpenTarget, OpsError};
+    use std::sync::Arc;
+
+    let tmp = TempDir::new("combined_io");
+    let src = tmp.0.join("src");
+    std::fs::create_dir_all(src.join("Sub")).unwrap();
+    std::fs::write(src.join("Sub").join("Data"), b"abc").unwrap();
+    let store = DedupStore::init(tmp.0.join("store"), StoreConfig::default()).unwrap();
+    store.import_dir(&src, "ws", 1, None).unwrap();
+    let backend = Arc::new(DedupWorkspaceBackend::open(store.clone(), "ws").unwrap());
+    let ws = backend.ws_id();
+    let ops: Box<dyn WorkspaceOps + Send + Sync> = Box::new(backend);
+    let path = OpsPath::new(b"\\sUB/data");
+    let id = ops.lookup_info(&path).unwrap().file_id;
+    let (opened, canonical) = ops.open_entry_normalized(&path, Disposition::Open, OpenTarget::FileOnly).unwrap();
+    assert_eq!(canonical.as_deref(), Some("\\Sub\\Data"));
+    assert_eq!(opened.file_id, id);
+    assert_eq!(ops.lookup_info(&OpsPath::new(b"/missing/../data")), Err(OpsError::InvalidParameter));
+    let mut buf = [0x55; 6];
+    assert_eq!(ops.read_file(id, 3, &mut buf).unwrap(), 0);
+    assert!(store.get_cached_inode(ws, id).unwrap().entries.is_none());
+    assert_eq!(ops.read_file(id, 1, &mut buf).unwrap(), 2);
+    assert_eq!(&buf, b"bcUUUU");
+    assert!(store.get_cached_inode(ws, id).unwrap().entries.is_some());
+    store.invalidate_inode(ws, id);
+    ops.open_entry_normalized(&path, Disposition::Open, OpenTarget::Any).unwrap();
+    assert!(store.get_cached_inode(ws, id).unwrap().entries.is_some());
+    // SetBasicInfo can still be buffered when the first write turns a packed file into an overlay.
+    ops.set_basic_info(id, BasicInfoUpdate {
+        attributes: Some(Attributes(2)),
+        created: Some(90),
+        accessed: Some(91),
+        ..Default::default()
+    }).unwrap();
+    let (at, n, info) = ops.write_with_info(id, None, b"def").unwrap();
+    assert_eq!((at, n, info.size), (3, 3, 6));
+    ops.flush_file(id).unwrap();
+    store.invalidate_inode(ws, id);
+    assert_eq!(info, ops.get_info(id).unwrap());
+    let (at, n, info) = ops.write_with_info(id, Some(1), b"!").unwrap();
+    assert_eq!((at, n, info.size), (1, 1, 6));
+    let update = BasicInfoUpdate {
+        attributes: Some(Attributes(2)),
+        created: Some(100),
+        changed: Some(200),
+        ..Default::default()
+    };
+    let changed = ops.set_basic_info(id, update).unwrap();
+    assert_eq!(changed.attributes.0 & 2, 2);
+    assert_eq!((changed.times.created, changed.times.changed), (100, 200));
+    assert_eq!(changed.times.written, info.times.written);
+    ops.flush_file(id).unwrap();
+    store.invalidate_inode(ws, id);
+    assert_eq!(ops.get_info(id).unwrap(), changed);
+    assert_eq!(ops.read_file(id, 0, &mut buf).unwrap(), 6);
+    assert_eq!(&buf, b"a!cdef");
+
+    ops.set_basic_info(id, BasicInfoUpdate {
+        attributes: Some(Attributes(32)),
+        accessed: Some(300),
+        ..Default::default()
+    }).unwrap();
+    ops.create_or_open(&path, Disposition::Overwrite).unwrap();
+    store.invalidate_inode(ws, id);
+    let truncated = ops.get_info(id).unwrap();
+    assert_eq!((truncated.size, truncated.attributes.0, truncated.times.accessed), (0, 32, 300));
+}
+
+#[test]
+fn combined_read_observes_eof_during_concurrent_truncation() {
+    let tmp = TempDir::new("read_truncate");
+    let store = DedupStore::init(tmp.0.join("store"), StoreConfig::default()).unwrap();
+    store.create_workspace("ws").unwrap();
+    let backend = DedupWorkspaceBackend::open(store, "ws").unwrap();
+    let id = backend
+        .create_or_open(&OpsPath::new(b"/data"), Disposition::Create)
+        .unwrap()
+        .file_id;
+    backend.write(id, 0, b"abcd").unwrap();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..100 {
+                backend.set_size(id, 2).unwrap();
+                backend.write(id, 2, b"cd").unwrap();
+            }
+        });
+        start.wait();
+        for _ in 0..200 {
+            let mut buf = [0x55; 6];
+            let n = backend.read_file(id, 1, &mut buf).unwrap();
+            assert!(n == 1 || n == 3);
+            assert_eq!(&buf[..n], &b"bcd"[..n]);
+            assert!(buf[n..].iter().all(|&b| b == 0x55));
+        }
+    });
+}
+
+#[test]
+fn sparse_listing_repair_preserves_names_and_dirty_metadata() {
+    let tmp = TempDir::new("sparse_listing");
+    let store = DedupStore::init(tmp.0.join("store"), StoreConfig::default()).unwrap();
+    store.create_workspace("ws").unwrap();
+    let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+    let dir = backend.mkdir(&OpsPath::new(b"/dir")).unwrap();
+    for i in 0..64 {
+        let name = format!("/dir/item{i:02}");
+        backend.create_or_open(&OpsPath::new(name.as_bytes()), Disposition::Create).unwrap();
+    }
+    let first = backend.read_dir_utf16_cached(dir).unwrap();
+    let id = first[10].1.file_id;
+    backend.write(id, 0, b"dirty").unwrap();
+    for index in [3, 10, 63] {
+        store.invalidate_inode(backend.ws_id(), first[index].1.file_id);
+    }
+    let next = backend.read_dir_utf16_cached(dir).unwrap();
+    assert_eq!(next.len(), first.len());
+    assert_eq!(next[10].1.size, 5);
+    for (left, right) in first.iter().zip(next.iter()) {
+        assert!(std::sync::Arc::ptr_eq(&left.0, &right.0));
+        assert_eq!(left.1.file_id, right.1.file_id);
+    }
+    // Many missing rows use the JOIN, still honoring unflushed metadata and ordering.
+    store.invalidate_workspace_inodes(backend.ws_id());
+    let cold = backend.read_dir_utf16_cached(dir).unwrap();
+    assert_eq!(cold, next);
+}
+
+#[test]
 fn read_dir_prefetches_metadata_without_manifest_and_read_lazy_loads_bytes() {
     let tmp = TempDir::new("lazy_manifest");
     let store_dir = tmp.0.join("store");
@@ -1276,7 +1435,13 @@ fn r3_atomic_concurrent_write_append_has_no_lost_records() {
                         for (k, slot) in rec[2..].iter_mut().enumerate() {
                             *slot = ((tid * 17 + iter * 31 + k) & 0xff) as u8;
                         }
-                        let (at, written) = b.write_append(fid, &rec).unwrap();
+                        let (at, written) = if iter % 2 == 0 {
+                            b.write_append(fid, &rec).unwrap()
+                        } else {
+                            let (at, n, info) = b.write_with_info(fid, None, &rec).unwrap();
+                            assert_eq!(info.size, at + n as u64);
+                            (at, n)
+                        };
                         assert_eq!(written, rec_len);
                         offs.lock().unwrap().push(at);
                     }

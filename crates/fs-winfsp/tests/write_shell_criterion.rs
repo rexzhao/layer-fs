@@ -293,6 +293,15 @@ fn constrained_io_trims_instead_of_growing_the_file() {
 }
 
 #[test]
+fn empty_and_fully_constrained_writes_never_reach_the_backend() {
+    let request = fixture(b"abcd", true);
+    assert_eq!(write(&request, 9, b"", false, false), (0, 0, 4));
+    assert_eq!(write(&request, 9, b"x", false, true), (0, 0, 4));
+    assert_eq!(write(&request, u64::MAX, b"x", true, true), (0, 0, 4));
+    assert_eq!(request.store.calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn a_backend_that_accepts_and_drops_the_bytes_is_caught() {
     let request = fixture(b"0123456789", false);
     let before = write_disagreement_count();

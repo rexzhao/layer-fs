@@ -403,8 +403,8 @@ pub async fn get_store_overview(
     tauri::async_runtime::spawn_blocking(move || {
         let p = PathBuf::from(&entry.path);
         let config = DedupStore::read_config(&p).map_err(|e| e.to_string())?;
-        let stats = DedupStore::read_stats_readonly(&p).map_err(|e| e.to_string())?;
-        let workspaces = DedupStore::list_workspaces_readonly(&p).map_err(|e| e.to_string())?;
+        let (stats, workspaces) =
+            DedupStore::read_overview_readonly(&p).map_err(|e| e.to_string())?;
         let active_mount = find_active_mount_for_entry(&entry);
         Ok(StoreOverview {
             stats,

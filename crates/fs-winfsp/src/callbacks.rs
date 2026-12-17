@@ -84,11 +84,15 @@ pub unsafe fn read_directory_shell(
         );
         return 0;
     }
-    // SAFETY: the caller guarantees `context` came from our own `Box<EntryContext>`.
-    let Some(entry) = entry_of(context) else {
-        return NOT_IMPLEMENTED;
-    };
     let context_id = context as usize as u64;
+    // Look up the handle and its snapshot in one shard read, not two per continuation.
+    let (entry, snapshot) = {
+        let guard = read_shard(shard_index_for_id(context_id));
+        let Some(shared) = guard.contexts.get(&context_id) else {
+            return NOT_IMPLEMENTED;
+        };
+        (shared.entry, shared.dir_snapshot.clone())
+    };
     let Some(adapter) = adapter else {
         // No mount: an empty page. A miss must never fall back to another mount's listing (352).
         if !bytes_transferred.is_null() {
@@ -105,10 +109,14 @@ pub unsafe fn read_directory_shell(
         // SAFETY: `buffer` is valid for `length` bytes per the caller's contract.
         let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), length as usize) };
         let mut out = crate::dir_buffer::DirBuffer::new(bytes);
-        if let Ok(Some(_)) = adapter
+        // A partial first page must be served from the same snapshot as the continuation.
+        if let Ok(Some(true)) = adapter
             .backend()
             .try_fill_dir_first_page(entry.file_id, &mut out)
         {
+            if snapshot.is_some() {
+                store_dir_snapshot(context_id, None);
+            }
             if !bytes_transferred.is_null() {
                 // SAFETY: writable out-pointer per WinFsp's contract.
                 unsafe {
@@ -122,42 +130,31 @@ pub unsafe fn read_directory_shell(
         }
     }
 
-    // Cache the sorted directory snapshot on the open directory handle (`Shared::dir_snapshot`):
-    // - On the first page (`marker.is_null()`), only store the snapshot if the listing did not
-    //   finish with an EOF sentinel on page 1 (single-page directories never need a page 2).
-    // - On pages 2..N (`!marker.is_null()`), reuse the cached `Arc<Vec<ListEntry>>` in O(1)
-    //   instead of re-scanning and re-sorting the entire directory on every WinFsp page!
     if !marker.is_null() {
-        let entries = if let Some(cached) = cached_dir_snapshot(context_id) {
-            cached
-        } else {
-            let fresh = list_entries(adapter, entry.file_id);
-            store_dir_snapshot(context_id, std::sync::Arc::clone(&fresh));
-            fresh
-        };
-        // SAFETY: the caller's contract covers every pointer handed through.
-        let (status, _) =
-            unsafe { read_directory_from_inner(&entries, buffer, marker, length, bytes_transferred) };
-        return status;
+        if let Some(entries) = snapshot {
+            // SAFETY: the caller's contract covers every pointer handed through.
+            return unsafe {
+                read_directory_from_inner(&entries, buffer, marker, length, bytes_transferred).0
+            };
+        }
     }
 
-    let fresh = list_entries(adapter, entry.file_id);
+    let fresh = match adapter.backend().read_dir_utf16_cached(entry.file_id) {
+        Ok(entries) => entries,
+        Err(err) => return crate::error::to_status_of(&err).code() as i32,
+    };
     // SAFETY: the caller's contract covers every pointer handed through.
     let (status, eof_written) =
         unsafe { read_directory_from_inner(&fresh, buffer, marker, length, bytes_transferred) };
     if !eof_written {
-        store_dir_snapshot(context_id, fresh);
+        store_dir_snapshot(context_id, Some(fresh));
+    } else if snapshot.is_some() {
+        store_dir_snapshot(context_id, None);
     }
     status
 }
 
-/// One directory as `Arc<Vec<ListEntry>>`, fetched via the backend's cached UTF-16 listing (N7).
-fn list_entries(adapter: &crate::DynAdapter, dir_id: u64) -> std::sync::Arc<Vec<ListEntry>> {
-    adapter
-        .backend()
-        .read_dir_utf16_cached(dir_id)
-        .unwrap_or_else(|_| std::sync::Arc::new(Vec::new()))
-}
+
 
 /// The `GetDirInfoByName` **shell** (`winfsp.h:852`, slot 24): resolves a single child name inside
 /// an open parent directory in O(1) without enumerating the directory.
@@ -795,24 +792,10 @@ fn write_shard(idx: usize) -> std::sync::RwLockWriteGuard<'static, ContextTables
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn cached_dir_snapshot(context_id: u64) -> Option<std::sync::Arc<Vec<ListEntry>>> {
-    if context_id == 0 {
-        return None;
-    }
-    let guard = read_shard(shard_index_for_id(context_id));
-    guard
-        .contexts
-        .get(&context_id)
-        .and_then(|shared| shared.dir_snapshot.clone())
-}
-
-fn store_dir_snapshot(context_id: u64, snapshot: std::sync::Arc<Vec<ListEntry>>) {
-    if context_id == 0 {
-        return;
-    }
+fn store_dir_snapshot(context_id: u64, snapshot: Option<std::sync::Arc<Vec<ListEntry>>>) {
     let mut guard = write_shard(shard_index_for_id(context_id));
     if let Some(shared) = guard.contexts.get_mut(&context_id) {
-        shared.dir_snapshot = Some(snapshot);
+        shared.dir_snapshot = snapshot;
     }
 }
 
@@ -994,7 +977,12 @@ pub fn clear_contexts() {
 /// nowhere: the same entry would be addressed by two different keys (measured — a single-door version left the create chain broken *and* reddened a
 /// mount test that had been green).
 fn fsd_path(units: &[u16]) -> String {
-    String::from_utf16_lossy(units).replace('\\', "/")
+    let mut path = String::with_capacity(units.len());
+    for ch in char::decode_utf16(units.iter().copied()) {
+        let ch = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+        path.push(if ch == '\\' { '/' } else { ch });
+    }
+    path
 }
 
 /// Whether the EOF-on-closed fallback is enabled (`LAYER_FS_EOF_ON_CLOSED=1`).
@@ -1230,14 +1218,15 @@ unsafe fn write_normalized_name(
     if buf_ptr.is_null() || cap_bytes == 0 {
         return;
     }
-    let units: Vec<u16> = normalized.encode_utf16().collect();
-    let byte_len = units.len().saturating_mul(2);
+    let byte_len = normalized.encode_utf16().count().saturating_mul(2);
     if byte_len == 0 || byte_len > cap_bytes || byte_len > usize::from(u16::MAX) {
         return;
     }
-    // SAFETY: `buf_ptr` is valid for `cap_bytes >= units.len() * 2` bytes; WinFsp expects no NUL.
+    // SAFETY: the whole name fits. Never partially write a name into a short buffer.
     unsafe {
-        std::ptr::copy_nonoverlapping(units.as_ptr(), buf_ptr, units.len());
+        for (index, unit) in normalized.encode_utf16().enumerate() {
+            buf_ptr.add(index).write_unaligned(unit);
+        }
         (*open_info_out).normalized_name_size = byte_len as u16;
     }
 }
@@ -1291,7 +1280,11 @@ unsafe fn open_like(
         (false, true) => crate::ops::OpenTarget::FileOnly,
         (false, false) => crate::ops::OpenTarget::Any,
     };
-    let (outcome, normalized_name) = if open_info_out.is_some() {
+    // SAFETY: open_like receives a valid OpenFileInfo when this optional output is present.
+    let wants_name = open_info_out.is_some_and(|out| unsafe {
+        !(*out).normalized_name.is_null() && (*out).normalized_name_size != 0
+    });
+    let (outcome, normalized_name) = if wants_name {
         match adapter.backend().open_entry_normalized(
             &crate::ops::Path::new(path.as_bytes()),
             disposition,
@@ -1576,17 +1569,9 @@ pub unsafe fn set_basic_info_shell(
     let Some(adapter) = adapter else {
         return NOT_IMPLEMENTED;
     };
-    if file_attributes != INVALID_FILE_ATTRIBUTES {
-        // The adapter accepts only the four writable bits; `DIRECTORY`/`NORMAL` are derived, so masking them off here is what keeps a caller that
-        // passes the ordinary "normal file" value from being refused.
-        let writable = file_attributes & fs_semantics::attributes::WRITABLE;
-        if let Err(err) = adapter
-            .backend()
-            .set_attributes(entry.file_id, crate::ops::Attributes(writable))
-        {
-            return crate::error::to_status_of(&err).code() as i32;
-        }
-    }
+    // NORMAL and DIRECTORY are derived, not writable.
+    let attributes = (file_attributes != INVALID_FILE_ATTRIBUTES)
+        .then_some(crate::ops::Attributes(file_attributes & fs_semantics::attributes::WRITABLE));
     // Windows FILETIME (100ns ticks since 1601) -> Unix nanoseconds (`i64`).
     // Sentinels: `0`, `u64::MAX` (-1: disable auto-update), `u64::MAX - 1` (-2: re-enable auto-update) all mean "leave alone".
     let as_time = |raw: u64| -> Result<Option<i64>, i32> {
@@ -1614,19 +1599,12 @@ pub unsafe fn set_basic_info_shell(
         Ok(t) => t,
         Err(status) => return status,
     };
-    if created.is_some() || accessed.is_some() || written.is_some() || changed.is_some() {
-        if let Err(err) = adapter
-            .backend()
-            .set_times(entry.file_id, accessed, written, changed, created)
-        {
-            return crate::error::to_status_of(&err).code() as i32;
-        }
-    }
+    let update = crate::ops::BasicInfoUpdate { attributes, created, accessed, written, changed };
+    let info = match adapter.backend().set_basic_info(entry.file_id, update) {
+        Ok(info) => info,
+        Err(err) => return crate::error::to_status_of(&err).code() as i32,
+    };
     if !out.is_null() {
-        let info = match adapter.backend().get_info(entry.file_id) {
-            Ok(info) => info,
-            Err(err) => return crate::error::to_status_of(&err).code() as i32,
-        };
         let Ok(record) = crate::file_info::file_info(&info) else {
             return NOT_IMPLEMENTED;
         };
@@ -1873,14 +1851,7 @@ pub unsafe fn read_shell(
     let Some(adapter) = adapter else {
         return NOT_IMPLEMENTED;
     };
-    // **Clamp to what the entry actually holds.** Both backends answer a read with a full-length buffer (they zero-pad), so a request
-    // past EOF would come back "full" and Windows would ask again at the next offset — forever, which is how the first version of this
-    // shell ended in an out-of-memory panic. Asking the size first makes EOF visible **without** changing the backends' documented
-    // "padding is the caller's job" contract: at EOF `want` becomes 0 and the answer is a genuine zero-byte read.
-    let size = match adapter.backend().get_info(entry.file_id) {
-        Ok(info) => info.size,
-        Err(err) => return crate::error::to_status_of(&err).code() as i32,
-    };
+    // Do not construct a slice from a possibly null buffer for an empty request.
     if length == 0 {
         if !bytes_transferred.is_null() {
             // SAFETY: writable out-pointer per WinFsp's contract.
@@ -1888,28 +1859,21 @@ pub unsafe fn read_shell(
         }
         return 0;
     }
-    if offset >= size {
-        // WinFsp Read contract (`memfs.cpp:1455`, `passthrough.c:327`): reading at or past EOF
-        // returns `STATUS_END_OF_FILE` (`0xC0000011`) with 0 bytes transferred.
-        if !bytes_transferred.is_null() {
-            // SAFETY: writable out-pointer per WinFsp's contract.
-            unsafe { std::ptr::write(bytes_transferred, 0) };
+    // SAFETY: length is positive and buffer is writable for exactly that many bytes.
+    let out = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), length as usize) };
+    let taken = match adapter.backend().read_file(entry.file_id, offset, out) {
+        Ok(0) => {
+            if !bytes_transferred.is_null() {
+                // SAFETY: writable out-pointer per WinFsp's contract.
+                unsafe { std::ptr::write(bytes_transferred, 0) };
+            }
+            return OURS_END_OF_FILE;
         }
-        return OURS_END_OF_FILE;
-    }
-    let remaining = size - offset;
-    let len = (length as u64).min(remaining) as usize;
-    // SAFETY: `buffer` is valid for `length >= len` bytes per the caller's contract.
-    let out = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), len) };
-    let taken = match adapter.backend().read_into(entry.file_id, offset, out) {
-        Ok(n) => n.min(len),
+        Ok(n) => n.min(out.len()),
         // A directory cannot be read through a file handle: that is a typed refusal, not an empty read.
         Err(crate::ops::OpsError::IsADirectory) => return NOT_IMPLEMENTED,
         Err(err) => return crate::error::to_status_of(&err).code() as i32,
     };
-    if taken < len {
-        out[taken..].fill(0);
-    }
     if !bytes_transferred.is_null() {
         // SAFETY: writable out-pointer per WinFsp's contract.
         unsafe { std::ptr::write(bytes_transferred, u32::try_from(taken).unwrap_or(u32::MAX)) };
@@ -2064,49 +2028,44 @@ pub unsafe fn write_shell(
     let Some(adapter) = adapter else {
         return NOT_IMPLEMENTED;
     };
-    let before = match adapter.backend().get_info(entry.file_id) {
-        Ok(info) => info,
-        Err(err) => return crate::error::to_status_of(&err).code() as i32,
-    };
-    // `WriteToEndOfFile` is signalled by `Offset == u64::MAX`; the header says so explicitly.
-    let at = if write_to_end_of_file {
-        before.size
-    } else {
-        offset
-    };
+    let verify = verify_writes_enabled();
     let mut len = length as usize;
-    if constrained_io {
-        // "Must not extend the file": keep whatever fits and report how much was taken. Reporting success while growing the file
-        // would break the one promise this flag makes.
-        let room = before.size.saturating_sub(at);
-        len = len.min(usize::try_from(room).unwrap_or(usize::MAX));
-    }
-    // SAFETY: `buffer` is valid for `length >= len` bytes per the caller's contract.
-    let bytes = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), len) };
-    let (at, written) = if write_to_end_of_file && !constrained_io {
-        match adapter.backend().write_append(entry.file_id, bytes) {
-            Ok((append_at, written)) => (append_at, written.min(len)),
+    let mut at = (!write_to_end_of_file).then_some(offset);
+    let before = if constrained_io || verify || len == 0 {
+        let info = match adapter.backend().get_info(entry.file_id) {
+            Ok(info) => info,
             Err(err) => return crate::error::to_status_of(&err).code() as i32,
+        };
+        if constrained_io {
+            let offset = *at.get_or_insert(info.size);
+            len = info.size.saturating_sub(offset).min(len as u64) as usize;
         }
+        Some(info)
     } else {
-        match adapter.backend().write(entry.file_id, at, bytes) {
-            Ok(written) => (at, written.min(len)),
+        None
+    };
+    let previous_size = before.as_ref().map_or(0, |info| info.size);
+    // A constrained write past EOF or a zero-length request must not materialize an
+    // overlay, advance the timestamp or extend the file to the caller's offset.
+    let (at, written, after) = if len == 0 {
+        (0, 0, before.expect("zero length always checked above"))
+    } else {
+        // SAFETY: buffer is non-null and valid for length >= len bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), len) };
+        match adapter.backend().write_with_info(entry.file_id, at, bytes) {
+            Ok((at, n, info)) => (at, n.min(len), info),
             Err(err) => return crate::error::to_status_of(&err).code() as i32,
         }
     };
-    let after = match adapter.backend().get_info(entry.file_id) {
-        Ok(info) => info,
-        Err(err) => return crate::error::to_status_of(&err).code() as i32,
-    };
-    // Optional read-back verification (diagnostic/test mode only): doing an unlocked read+memcmp on every
-    // production write doubles I/O cost and produces false positives under concurrent writers.
-    if verify_writes_enabled() {
+    if verify && written > 0 {
+        // SAFETY: the returned count was clamped to the input slice above.
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), written) };
         let echo = match adapter.backend().read(entry.file_id, at, written) {
             Ok(bytes) => bytes,
             Err(err) => return crate::error::to_status_of(&err).code() as i32,
         };
-        let expected = before.size.max(at.saturating_add(written as u64));
-        if echo.as_slice() != &bytes[..written.min(bytes.len())] || after.size != expected {
+        let expected = previous_size.max(at.saturating_add(written as u64));
+        if echo.as_slice() != bytes || after.size != expected {
             WRITE_DISAGREEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return NOT_IMPLEMENTED;
         }
@@ -2126,7 +2085,6 @@ pub unsafe fn write_shell(
             Err(_) => return NOT_IMPLEMENTED,
         }
     }
-    let _ = at;
     0
 }
 

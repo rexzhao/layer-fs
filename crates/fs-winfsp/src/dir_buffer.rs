@@ -29,6 +29,12 @@ impl<'a> DirBuffer<'a> {
         self.written
     }
 
+    /// False if even minimum-sized records cannot fit on this page.
+    #[must_use]
+    pub fn can_fit_records(&self, count: usize) -> bool {
+        count <= (self.bytes.len() - self.written) / dir_info::aligned(dir_info::record_size(0))
+    }
+
     /// Resets the write cursor to zero (used if a zero-alloc fast path falls back before return).
     pub fn reset(&mut self) {
         self.written = 0;

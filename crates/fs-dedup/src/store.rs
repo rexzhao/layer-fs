@@ -50,7 +50,7 @@ pub struct CachedInode {
     pub written_ns: i64,
     pub changed_ns: i64,
     pub storage_mode: u8,
-    /// Decoded chunk manifest (`None` when prefetched by `read_dir` without reading `manifest` BLOBs).
+    /// Decoded chunk manifest (`None` for metadata-only opens, Stat and directory prefetch).
     pub entries: Option<Arc<[ManifestEntry]>>,
     /// Prefix-sum byte start offsets for each entry in `entries` (enables O(log N) binary search).
     pub chunk_offsets: Option<Arc<[u64]>>,
@@ -277,13 +277,20 @@ impl<K: Eq + std::hash::Hash + Copy, V, S: std::hash::BuildHasher> ClockShard<K,
     }
 
     fn insert(&mut self, key: K, val: V) {
+        self.insert_with_priority(key, val, true);
+    }
+
+    // Directory prefetch is probationary: a scan is not evidence of point-lookup demand.
+    fn insert_with_priority(&mut self, key: K, val: V, referenced: bool) {
         if let Some(&slot) = self.index.get(&key) {
             self.entries[slot].1 = val;
-            self.entries[slot].2.store(true, Ordering::Relaxed);
+            if referenced {
+                self.entries[slot].2.store(true, Ordering::Relaxed);
+            }
             return;
         }
         let slot = self.entries.len();
-        self.entries.push((key, val, AtomicBool::new(true)));
+        self.entries.push((key, val, AtomicBool::new(referenced)));
         self.index.insert(key, slot);
     }
 
@@ -695,7 +702,9 @@ impl DedupStore {
         let shard = (hash[0] as usize) & (META_CACHE_SHARDS - 1);
         let guard = self.chunk_loc_cache[shard].read().unwrap();
         let (loc, ref_bit) = guard.get(hash)?;
-        ref_bit.store(true, Ordering::Relaxed);
+        if !ref_bit.load(Ordering::Relaxed) {
+            ref_bit.store(true, Ordering::Relaxed);
+        }
         Some(*loc)
     }
 
@@ -721,18 +730,55 @@ impl DedupStore {
         let shard = ((ws_id ^ inode_id) as usize) & (META_CACHE_SHARDS - 1);
         let guard = self.inode_cache[shard].read().unwrap();
         let (inode, ref_bit) = guard.get(&(ws_id, inode_id))?;
-        ref_bit.store(true, Ordering::Relaxed);
+        if !ref_bit.load(Ordering::Relaxed) {
+            ref_bit.store(true, Ordering::Relaxed);
+        }
         Some(Arc::clone(inode))
+    }
+
+    /// Copy just the listing fields. A sequential scan must not promote every prefetched
+    /// file, nor bounce the reference count on each cached manifest.
+    pub(crate) fn listed_inode<T>(
+        &self,
+        ws_id: u64,
+        inode_id: u64,
+        project: impl FnOnce(&CachedInode) -> T,
+    ) -> Option<T> {
+        let shard = ((ws_id ^ inode_id) as usize) & (META_CACHE_SHARDS - 1);
+        let guard = self.inode_cache[shard].read().unwrap();
+        let (inode, _) = guard.get(&(ws_id, inode_id))?;
+        Some(project(inode))
+    }
+
+    /// A SQLite miss must not replace a concurrent write or manifest upgrade.
+    pub(crate) fn cache_inode_if_absent(
+        &self,
+        ws_id: u64,
+        inode: CachedInode,
+    ) -> Arc<CachedInode> {
+        let key = (ws_id, inode.inode_id);
+        let shard = ((ws_id ^ inode.inode_id) as usize) & (META_CACHE_SHARDS - 1);
+        let mut guard = self.inode_cache[shard].write().unwrap();
+        if let Some((current, _)) = guard.get(&key) {
+            return Arc::clone(current);
+        }
+        if guard.len() >= INODE_CACHE_PER_SHARD {
+            clock_evict_quarter_inodes(&mut guard, INODE_CACHE_PER_SHARD);
+        }
+        let inode = Arc::new(inode);
+        guard.insert(key, Arc::clone(&inode));
+        inode
     }
 
     /// Stores an inode snapshot in the sharded CLOCK RAM cache.
     pub fn put_cached_inode(&self, ws_id: u64, inode: Arc<CachedInode>) {
         let shard = ((ws_id ^ inode.inode_id) as usize) & (META_CACHE_SHARDS - 1);
         let mut guard = self.inode_cache[shard].write().unwrap();
-        if guard.len() >= INODE_CACHE_PER_SHARD {
+        let key = (ws_id, inode.inode_id);
+        if guard.len() >= INODE_CACHE_PER_SHARD && guard.get(&key).is_none() {
             clock_evict_quarter_inodes(&mut guard, INODE_CACHE_PER_SHARD);
         }
-        guard.insert((ws_id, inode.inode_id), inode);
+        guard.insert(key, inode);
     }
 
     /// Marks a cached inode clean (`dirty = false`) once its buffered metadata has been committed
@@ -794,9 +840,8 @@ impl DedupStore {
                 continue;
             }
             let mut guard = self.inode_cache[shard_idx].write().unwrap();
-            if guard.len().saturating_add(items.len()) >= INODE_CACHE_PER_SHARD {
-                clock_evict_quarter_inodes(&mut guard, INODE_CACHE_PER_SHARD);
-            }
+            // Charge only genuinely new keys, even when reloading a directory larger than
+            // a shard. Replacing existing metadata should never evict a quarter of the cache.
             for mut item in items {
                 if let Some((prev, _)) = guard.get(&(ws_id, item.inode_id)) {
                     // Authoritative dirty write metadata must never be clobbered by a `read_dir` snapshot.
@@ -811,8 +856,10 @@ impl DedupStore {
                         item.entries = prev.entries.clone();
                         item.chunk_offsets = prev.chunk_offsets.clone();
                     }
+                } else if guard.len() >= INODE_CACHE_PER_SHARD {
+                    clock_evict_quarter_inodes(&mut guard, INODE_CACHE_PER_SHARD);
                 }
-                guard.insert((ws_id, item.inode_id), Arc::new(item));
+                guard.insert_with_priority((ws_id, item.inode_id), Arc::new(item), false);
             }
         }
     }
@@ -1413,7 +1460,10 @@ impl DedupStore {
 
     /// Lists all workspaces with file/directory counts and logical/overlay byte totals.
     pub fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
-        let conn = self.meta.lock().unwrap();
+        Self::workspace_rows(&self.meta.lock().unwrap())
+    }
+
+    fn workspace_rows(conn: &Connection) -> Result<Vec<WorkspaceInfo>> {
         let mut stmt = conn.prepare(
             "SELECT w.ws_id, w.name, w.root_inode, w.created_ns,
                     COALESCE(SUM(CASE WHEN i.kind = 1 THEN 1 ELSE 0 END), 0),
@@ -1448,18 +1498,45 @@ impl DedupStore {
 
     /// Computes aggregate store & deduplication statistics.
     pub fn stats(&self) -> Result<StoreStats> {
-        let conn = self.meta.lock().unwrap();
-        let workspaces: i64 = conn.query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))?;
-        let (total_files, total_logical, overlay_files, overlay_bytes): (i64, i64, i64, i64) = conn
-            .query_row(
-                "SELECT COALESCE(SUM(CASE WHEN kind = 1 THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN kind = 1 THEN size ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN kind = 1 AND storage_mode = 1 THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN kind = 1 AND storage_mode = 1 THEN size ELSE 0 END), 0)
-                 FROM inodes",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
+        Self::query_stats(&self.meta.lock().unwrap(), &self.meta_path, None)
+    }
+
+    fn query_stats(
+        conn: &Connection,
+        meta_path: &Path,
+        rows: Option<&[WorkspaceInfo]>,
+    ) -> Result<StoreStats> {
+        // The GUI already has every workspace aggregate. Standalone stats keeps the
+        // cheaper ungrouped scan instead of paying for a join it does not need.
+        let (workspaces, total_files, total_logical, overlay_files, overlay_bytes) =
+            if let Some(rows) = rows {
+                (
+                    rows.len() as u64,
+                    rows.iter().map(|w| w.files).sum(),
+                    rows.iter().map(|w| w.logical_bytes).sum(),
+                    rows.iter().map(|w| w.overlay_files).sum(),
+                    rows.iter().map(|w| w.overlay_bytes).sum(),
+                )
+            } else {
+                conn.query_row(
+                    "SELECT (SELECT COUNT(*) FROM workspaces),
+                            COALESCE(SUM(CASE WHEN kind = 1 THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN kind = 1 THEN size ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN kind = 1 AND storage_mode = 1 THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN kind = 1 AND storage_mode = 1 THEN size ELSE 0 END), 0)
+                     FROM inodes",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)? as u64,
+                            r.get::<_, i64>(1)? as u64,
+                            r.get::<_, i64>(2)? as u64,
+                            r.get::<_, i64>(3)? as u64,
+                            r.get::<_, i64>(4)? as u64,
+                        ))
+                    },
+                )?
+            };
         let (unique_chunks, unique_raw, stored_chunk): (i64, i64, i64) = conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(raw_len), 0), COALESCE(SUM(stored_len), 0) FROM chunks",
             [],
@@ -1470,13 +1547,13 @@ impl DedupStore {
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        let meta_db_bytes = fs::metadata(&self.meta_path).map_or(0, |m| m.len());
+        let meta_db_bytes = fs::metadata(meta_path).map_or(0, |m| m.len());
         Ok(StoreStats {
-            workspaces: workspaces as u64,
-            total_files: total_files as u64,
-            total_logical_bytes: total_logical as u64,
-            overlay_files: overlay_files as u64,
-            overlay_bytes: overlay_bytes as u64,
+            workspaces,
+            total_files,
+            total_logical_bytes: total_logical,
+            overlay_files,
+            overlay_bytes,
             unique_chunks: unique_chunks as u64,
             unique_raw_bytes: unique_raw as u64,
             stored_chunk_bytes: stored_chunk as u64,
@@ -1536,78 +1613,26 @@ impl DedupStore {
 
     /// Lists workspaces using a lock-free read-only SQLite connection.
     pub fn list_workspaces_readonly(dir: impl AsRef<Path>) -> Result<Vec<WorkspaceInfo>> {
-        let (_meta_path, conn) = Self::open_readonly_meta_for_dir(dir)?;
-        let mut stmt = conn.prepare(
-            "SELECT w.ws_id, w.name, w.root_inode, w.created_ns,
-                    COALESCE(SUM(CASE WHEN i.kind = 1 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN i.kind = 2 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN i.kind = 1 THEN i.size ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN i.kind = 1 AND i.storage_mode = 1 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN i.kind = 1 AND i.storage_mode = 1 THEN i.size ELSE 0 END), 0)
-             FROM workspaces w
-             LEFT JOIN inodes i ON i.ws_id = w.ws_id
-             GROUP BY w.ws_id
-             ORDER BY w.ws_id ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(WorkspaceInfo {
-                ws_id: r.get::<_, i64>(0)? as u64,
-                name: r.get(1)?,
-                root_inode: r.get::<_, i64>(2)? as u64,
-                created_ns: r.get(3)?,
-                files: r.get::<_, i64>(4)? as u64,
-                dirs: r.get::<_, i64>(5)? as u64,
-                logical_bytes: r.get::<_, i64>(6)? as u64,
-                overlay_files: r.get::<_, i64>(7)? as u64,
-                overlay_bytes: r.get::<_, i64>(8)? as u64,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        let (_, conn) = Self::open_readonly_meta_for_dir(dir)?;
+        Self::workspace_rows(&conn)
     }
 
     /// Computes aggregate store statistics using a lock-free read-only SQLite connection.
     pub fn read_stats_readonly(dir: impl AsRef<Path>) -> Result<StoreStats> {
         let (meta_path, conn) = Self::open_readonly_meta_for_dir(dir)?;
-        let workspaces: i64 = conn.query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))?;
-        let (total_files, total_logical, overlay_files, overlay_bytes): (i64, i64, i64, i64) = conn
-            .query_row(
-                "SELECT COALESCE(SUM(CASE WHEN kind = 1 THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN kind = 1 THEN size ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN kind = 1 AND storage_mode = 1 THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN kind = 1 AND storage_mode = 1 THEN size ELSE 0 END), 0)
-                 FROM inodes",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
-        let (unique_chunks, unique_raw, stored_chunk): (i64, i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(raw_len), 0), COALESCE(SUM(stored_len), 0) FROM chunks",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let (pack_count, pack_disk, pack_dead): (i64, i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0), COALESCE(SUM(dead_bytes), 0) FROM packs",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let meta_db_bytes = fs::metadata(&meta_path).map_or(0, |m| m.len());
-        Ok(StoreStats {
-            workspaces: workspaces as u64,
-            total_files: total_files as u64,
-            total_logical_bytes: total_logical as u64,
-            overlay_files: overlay_files as u64,
-            overlay_bytes: overlay_bytes as u64,
-            unique_chunks: unique_chunks as u64,
-            unique_raw_bytes: unique_raw as u64,
-            stored_chunk_bytes: stored_chunk as u64,
-            pack_count: pack_count as u64,
-            pack_disk_bytes: pack_disk as u64,
-            pack_dead_bytes: pack_dead as u64,
-            meta_db_bytes,
-        })
+        Self::query_stats(&conn, &meta_path, None)
+    }
+
+    /// GUI overview: one WAL snapshot, one scan of inodes, no startup recovery or writer lock.
+    pub fn read_overview_readonly(
+        dir: impl AsRef<Path>,
+    ) -> Result<(StoreStats, Vec<WorkspaceInfo>)> {
+        let (meta_path, mut conn) = Self::open_readonly_meta_for_dir(dir)?;
+        let tx = conn.transaction()?;
+        let workspaces = Self::workspace_rows(&tx)?;
+        let stats = Self::query_stats(&tx, &meta_path, Some(&workspaces))?;
+        tx.commit()?;
+        Ok((stats, workspaces))
     }
 
     fn resolve_rel_inode_readonly(

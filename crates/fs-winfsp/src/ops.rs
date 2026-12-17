@@ -118,6 +118,21 @@ pub struct Times {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Attributes(pub u32);
 
+/// Optional fields of a single SetBasicInfo request. Missing fields are unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BasicInfoUpdate {
+    /// Writable bits only, excluding derived DIRECTORY/NORMAL.
+    pub attributes: Option<Attributes>,
+    /// Creation timestamp in Unix nanoseconds.
+    pub created: Option<i64>,
+    /// Access timestamp in Unix nanoseconds.
+    pub accessed: Option<i64>,
+    /// Write timestamp in Unix nanoseconds.
+    pub written: Option<i64>,
+    /// Change timestamp in Unix nanoseconds.
+    pub changed: Option<i64>,
+}
+
 /// Everything `get_info` reports about one inode.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeInfo {
@@ -525,6 +540,55 @@ pub trait WorkspaceOps {
         Ok((at, written))
     }
 
+    /// Reads without EOF padding. A nonempty request at or past EOF returns zero.
+    /// The default clamps first because legacy `read_into` may pad to the requested size.
+    ///
+    /// # Errors
+    /// Propagates metadata and read errors.
+    fn read_file(&self, file_id: u64, offset: u64, dst: &mut [u8]) -> OpsResult<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.get_info(file_id)?.size.saturating_sub(offset);
+        let len = remaining.min(dst.len() as u64) as usize;
+        if len == 0 {
+            return Ok(0);
+        }
+        self.read_into(file_id, offset, &mut dst[..len]).map(|n| n.min(len))
+    }
+
+    /// Writes at an offset (None = atomic append) and returns the actual offset, count and metadata.
+    ///
+    /// # Errors
+    /// Propagates write and metadata errors.
+    fn write_with_info(
+        &self,
+        file_id: u64,
+        offset: Option<u64>,
+        bytes: &[u8],
+    ) -> OpsResult<(u64, usize, NodeInfo)> {
+        let (at, written) = match offset {
+            Some(at) => (at, self.write(file_id, at, bytes)?),
+            None => self.write_append(file_id, bytes)?,
+        };
+        Ok((at, written, self.get_info(file_id)?))
+    }
+
+    /// Applies attributes before explicit timestamps so a requested change time wins.
+    ///
+    /// # Errors
+    /// Propagates attribute, timestamp and metadata errors.
+    fn set_basic_info(&self, file_id: u64, update: BasicInfoUpdate) -> OpsResult<NodeInfo> {
+        if let Some(attrs) = update.attributes {
+            self.set_attributes(file_id, attrs)?;
+        }
+        let BasicInfoUpdate { accessed, written, changed, created, .. } = update;
+        if accessed.is_some() || written.is_some() || changed.is_some() || created.is_some() {
+            self.set_times(file_id, accessed, written, changed, created)?;
+        }
+        self.get_info(file_id)
+    }
+
     /// Runs a non-blocking background metadata WAL checkpoint when supported.
     ///
     /// # Errors
@@ -808,6 +872,23 @@ pub fn default_normalized_windows_path(path: &Path<'_>, leaf_stored: &[u8]) -> S
 /// also make a boxed backend *auto-deref* into other traits; an explicit impl keeps "this is a backend" a statement rather than
 /// a side effect.
 impl WorkspaceOps for Box<dyn WorkspaceOps + Send + Sync> {
+    fn read_file(&self, file_id: u64, offset: u64, dst: &mut [u8]) -> OpsResult<usize> {
+        (**self).read_file(file_id, offset, dst)
+    }
+
+    fn write_with_info(
+        &self,
+        file_id: u64,
+        offset: Option<u64>,
+        bytes: &[u8],
+    ) -> OpsResult<(u64, usize, NodeInfo)> {
+        (**self).write_with_info(file_id, offset, bytes)
+    }
+
+    fn set_basic_info(&self, file_id: u64, update: BasicInfoUpdate) -> OpsResult<NodeInfo> {
+        (**self).set_basic_info(file_id, update)
+    }
+
     fn create_or_open(&self, path: &Path<'_>, disposition: Disposition) -> OpsResult<OpenOutcome> {
         (**self).create_or_open(path, disposition)
     }
@@ -952,6 +1033,23 @@ impl WorkspaceOps for Box<dyn WorkspaceOps + Send + Sync> {
 }
 
 impl<T: WorkspaceOps + Send + Sync + ?Sized> WorkspaceOps for std::sync::Arc<T> {
+    fn read_file(&self, file_id: u64, offset: u64, dst: &mut [u8]) -> OpsResult<usize> {
+        (**self).read_file(file_id, offset, dst)
+    }
+
+    fn write_with_info(
+        &self,
+        file_id: u64,
+        offset: Option<u64>,
+        bytes: &[u8],
+    ) -> OpsResult<(u64, usize, NodeInfo)> {
+        (**self).write_with_info(file_id, offset, bytes)
+    }
+
+    fn set_basic_info(&self, file_id: u64, update: BasicInfoUpdate) -> OpsResult<NodeInfo> {
+        (**self).set_basic_info(file_id, update)
+    }
+
     fn create_or_open(&self, path: &Path<'_>, disposition: Disposition) -> OpsResult<OpenOutcome> {
         (**self).create_or_open(path, disposition)
     }

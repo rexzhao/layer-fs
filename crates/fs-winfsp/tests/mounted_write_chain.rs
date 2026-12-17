@@ -131,6 +131,9 @@ fn volume() -> VolumeInfo {
     }
 }
 
+// Both tests in this process use the same configured mount and global callback counters.
+static MOUNT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Where the mount will be attached: **`X:`**, deliberately *not* `Z:`.
 ///
 /// Two mount tests running in parallel would otherwise fight over one drive letter (process 434): each test process is its own mount, and a
@@ -161,6 +164,7 @@ fn windows_can_write_through_the_mount_and_read_the_bytes_back() {
         return;
     }
 
+    let _guard = MOUNT_LOCK.lock().unwrap();
     let mount_point = mount_point();
     if mount_point.to_string_lossy().ends_with(':') {
         let text = mount_point.to_string_lossy().to_string();
@@ -324,6 +328,7 @@ fn a_file_can_be_created_at_the_root() {
         eprintln!("SKIP: no winfsp at {}", path.display());
         return;
     }
+    let _guard = MOUNT_LOCK.lock().unwrap();
     let mount_point = mount_point();
     let backend: DynOps = Box::new(MockBackend::new());
     let _ = mount_read_only(
