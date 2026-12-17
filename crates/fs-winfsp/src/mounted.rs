@@ -382,12 +382,24 @@ mod platform {
     unsafe extern "system" fn open_trampoline(
         file_system: *mut c_void,
         file_name: *const u16,
-        _create_options: u32,
-        _granted_access: u32,
+        create_options: u32,
+        granted_access: u32,
         context_out: *mut *mut c_void,
         info_out: *mut crate::abi::FileInfo,
     ) -> i32 {
         let adapter = crate::registry::mounts().get(file_system as usize);
+        // A cached write can complete in Windows before the Write callback runs.
+        // Refuse writable opens, including DELETE_ON_CLOSE, at handle creation.
+        const WRITE_DATA_APPEND_EA: u32 = 0x02 | 0x04 | 0x10;
+        const DELETE_CHILD_WRITE_ATTRIBUTES: u32 = 0x40 | 0x100;
+        const DELETE_WRITE_DAC_OWNER: u32 = 0x10000 | 0x40000 | 0x80000;
+        const DELETE_ON_CLOSE: u32 = 0x1000;
+        let mutating = WRITE_DATA_APPEND_EA | DELETE_CHILD_WRITE_ATTRIBUTES | DELETE_WRITE_DAC_OWNER;
+        if (granted_access & mutating != 0 || create_options & DELETE_ON_CLOSE != 0)
+            && adapter.as_ref().is_some_and(|a| a.backend().read_only_volume())
+        {
+            return crate::error::to_status_of(&crate::ops::OpsError::ReadOnly).code() as i32;
+        }
         // SAFETY: WinFsp passes an `FSP_FSCTL_OPEN_FILE_INFO*` typed as `FSP_FSCTL_FILE_INFO*` (`winfsp.h:1500`).
         unsafe {
             crate::callbacks::open_shell_open_info(
@@ -1018,6 +1030,9 @@ mod platform {
             params.set_sectors_per_allocation_unit(1);
             params.set_max_component_length(255);
             params.set_name_flags();
+            if backend.read_only_volume() {
+                params.set_read_only_volume();
+            }
             if options.post_cleanup_when_modified_only {
                 // Skip synchronous `IRP_MJ_CLEANUP` user-mode round trips on read-only handles
                 // (high-throughput read/pack mounts). Note: read-only handles stay tracked until

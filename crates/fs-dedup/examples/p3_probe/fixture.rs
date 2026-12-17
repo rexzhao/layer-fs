@@ -15,14 +15,21 @@ fn inode(n: usize) -> i64 {
 }
 
 pub fn generate(root: &Path, files: usize) -> Result<(), Box<dyn std::error::Error>> {
-    if !(4096..=20_000_000).contains(&files) {
+    generate_wide(root, files, WIDE.min(files / 2))
+}
+
+pub fn generate_wide(
+    root: &Path,
+    files: usize,
+    wide: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !(4096..=20_000_000).contains(&files) || wide == 0 || wide > files / 2 {
         return Err("expected 4096..=20000000 files".into());
     }
     fs::create_dir(root)?;
     let start = Instant::now();
     let store = DedupStore::init(root, StoreConfig::default())?;
     let ws = store.create_workspace("main")? as i64;
-    let wide = WIDE.min(files / 2);
     let dirs = 1 + (files - wide).div_ceil(48);
     let tails = files * 324 / 1000;
     let mut refs = vec![0i64; HEADS + tails];

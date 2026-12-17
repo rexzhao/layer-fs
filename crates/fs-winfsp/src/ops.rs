@@ -320,6 +320,11 @@ pub enum OpenTarget {
 /// Implementors: `mock::MockBackend` (this card) and the real `fs-api` adapter (P3-3b). The contract tests are generic
 /// over this trait, so a behaviour that only one backend has is a bug in that backend, not a footnote.
 pub trait WorkspaceOps {
+    /// Advertise write protection to the kernel before it can accept cached writes.
+    fn read_only_volume(&self) -> bool {
+        false
+    }
+
     /// Opens or creates `path` according to `disposition`, returning the resulting entry **and its current metadata**.
     ///
     /// # Errors
@@ -872,6 +877,9 @@ pub fn default_normalized_windows_path(path: &Path<'_>, leaf_stored: &[u8]) -> S
 /// also make a boxed backend *auto-deref* into other traits; an explicit impl keeps "this is a backend" a statement rather than
 /// a side effect.
 impl WorkspaceOps for Box<dyn WorkspaceOps + Send + Sync> {
+    fn read_only_volume(&self) -> bool {
+        (**self).read_only_volume()
+    }
     fn read_file(&self, file_id: u64, offset: u64, dst: &mut [u8]) -> OpsResult<usize> {
         (**self).read_file(file_id, offset, dst)
     }
@@ -1033,6 +1041,9 @@ impl WorkspaceOps for Box<dyn WorkspaceOps + Send + Sync> {
 }
 
 impl<T: WorkspaceOps + Send + Sync + ?Sized> WorkspaceOps for std::sync::Arc<T> {
+    fn read_only_volume(&self) -> bool {
+        (**self).read_only_volume()
+    }
     fn read_file(&self, file_id: u64, offset: u64, dst: &mut [u8]) -> OpsResult<usize> {
         (**self).read_file(file_id, offset, dst)
     }

@@ -1,4 +1,7 @@
-//! Offline P3 experiments. No store discovery or mounting.
+//! P3 experiments on explicitly supplied fixtures.
+mod mount;
+mod walk;
+use fs_dedup::resident::MetaMode;
 mod compare;
 mod fixture;
 mod verify;
@@ -117,8 +120,18 @@ fn read_index(root: &Path, ws: &str, check: bool) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let usage = "usage: p3_probe generate NEW_DIR FILES | compare NEW_DIR FILES | sql DIR | index DIR WS | verify DIR WS";
+    let usage = "usage: p3_probe generate NEW_DIR FILES | compare NEW_DIR FILES | sql DIR | index DIR WS | verify DIR WS | walk MOUNT THREADS | dirs NEW_DIR WIDTH | mount FIXTURE POINT --meta-mode sqlite|resident";
     match args.as_slice() {
+        [action, path, n] if action == "walk" => walk::run(Path::new(path), n.parse()?),
+        [action, root, point, flag, mode] if action == "mount" && flag == "--meta-mode" => {
+            let mode = match mode.as_str() {
+                "sqlite" => MetaMode::Sqlite,
+                "resident" => MetaMode::Resident,
+                _ => return Err(usage.into()),
+            };
+            mount::run(Path::new(root), Path::new(point), mode)
+        }
+        [action, path, width] if action == "dirs" => directories(Path::new(path), width.parse()?),
         [action, path, count] if action == "compare" => {
             compare::run(Path::new(path), count.parse()?)
         }
@@ -149,4 +162,29 @@ fn main() -> Result<()> {
         }
         _ => Err(usage.into()),
     }
+}
+
+// Compare whole WinFsp listings including dot entries, ordering and attributes.
+fn directories(root: &Path, width: usize) -> Result<()> {
+    use fs_dedup::resident::{MetaMode, ReadOnlyBackend};
+    use fs_winfsp::ops::WorkspaceOps;
+    fixture::generate_wide(root, (width * 2).max(4096), width)?;
+    let mut expected = None;
+    for mode in [MetaMode::Sqlite, MetaMode::Resident] {
+        let reader = ReadOnlyBackend::open(root, "main", mode, 0)?;
+        for round in 0..6 {
+            let start = Instant::now();
+            let entries = reader
+                .read_dir_utf16_cached(1)
+                .map_err(|e| format!("{e:?}"))?;
+            let ms = elapsed(start);
+            assert_eq!(entries.len(), width + 2);
+            assert_eq!(&entries, expected.get_or_insert_with(|| entries.clone()));
+            println!(
+                "{}",
+                json!({"mode":format!("{mode:?}"),"width":width,"round":round,"ms":ms,"cache":reader.name_cache_stats()})
+            );
+        }
+    }
+    Ok(())
 }

@@ -293,6 +293,11 @@ impl VolumeParams {
         self.or_u32(36, flags);
     }
 
+    /// WinFsp fsctl.h, FSP_FSCTL_VOLUME_PARAMS.ReadOnlyVolume.
+    pub fn set_read_only_volume(&mut self) {
+        self.or_u32(36, 1 << 9);
+    }
+
     /// `PostCleanupWhenModifiedOnly:1` (`fsctl.h:219`, bit 10 at offset 36): tells the WinFsp
     /// kernel FSD to skip posting `IRP_MJ_CLEANUP` to user mode unless the handle modified or
     /// marked the entry for deletion, avoiding a kernel↔user-mode round trip on every read-only

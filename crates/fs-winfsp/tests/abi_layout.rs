@@ -277,3 +277,10 @@ fn a_dir_info_record_has_the_sdk_layout() {
         );
     }
 }
+
+#[test]
+fn read_only_volume_sets_only_bit_nine() {
+    let mut p = fs_winfsp::abi::VolumeParams::zeroed();
+    p.set_read_only_volume();
+    assert_eq!(u32::from_ne_bytes(p.as_bytes()[36..40].try_into().unwrap()), 1 << 9);
+}

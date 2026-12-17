@@ -1,6 +1,9 @@
-//! An immutable v2 workspace snapshot for offline experiments.
-//! No file handles are retained. A snapshot is not coherent with later writes.
+//! Immutable v2 snapshots and a read-only WinFsp backend for quiescent fixtures.
+//! Only the content reader retains file handles. Later writes are not visible.
+mod content;
+mod names;
 mod pages;
+mod reader;
 mod tree;
 use self::pages::Table;
 use crate::{
@@ -10,6 +13,7 @@ use crate::{
     pack::ChunkLoc,
     Codec, DedupStore, Error, Result,
 };
+pub use reader::{MetaMode, ReadOnlyBackend};
 use rusqlite::Connection;
 use std::{path::Path, time::Instant};
 use tree::Tree;
@@ -71,10 +75,15 @@ pub struct Metrics {
     pub directory_bytes: usize,
     pub name_bytes: usize,
     pub max_inode: u64,
+    /// Parent inode ID, not a count.
     pub widest_dir: u64,
+    pub widest_entries: usize,
 }
 
+const STRIDE: usize = 64;
+type Offsets = std::collections::HashMap<u64, Vec<u64>>;
 pub struct ResidentIndex {
+    offsets: Offsets,
     pub workspace: u64,
     inodes: Table<Inode>,
     chunks: Table<Chunk>,
@@ -101,11 +110,24 @@ impl ResidentIndex {
         let start = Instant::now();
         let mut extra = Vec::new();
         let mut manifests = Vec::new();
-        let inodes = load_inodes(&tx, ws as i64, &chunks, &mut extra, &mut manifests)?;
+        let mut offsets = Offsets::new();
+        let inodes = load_inodes(
+            &tx,
+            ws as i64,
+            &chunks,
+            &mut extra,
+            &mut manifests,
+            &mut offsets,
+        )?;
         metrics.inode_ms = start.elapsed().as_secs_f64() * 1000.;
         metrics.inodes = inodes.len;
         metrics.inode_bytes = inodes.bytes() + extra.capacity() * size_of::<Extra>();
-        metrics.manifest_bytes = manifests.capacity();
+        metrics.manifest_bytes = manifests.capacity()
+            + offsets.capacity() * size_of::<(u64, Vec<u64>)>()
+            + offsets
+                .values()
+                .map(|v| v.capacity() * size_of::<u64>())
+                .sum::<usize>();
         if inodes
             .get(meta::ROOT_INODE)
             .is_none_or(|i| i.kind != KIND_DIR)
@@ -118,6 +140,7 @@ impl ResidentIndex {
         tx.commit()?;
         Ok(Self {
             workspace: ws,
+            offsets,
             inodes,
             chunks,
             extra,
@@ -205,6 +228,7 @@ fn load_inodes(
     chunks: &Table<Chunk>,
     extra: &mut Vec<Extra>,
     manifests: &mut Vec<u8>,
+    offsets: &mut Offsets,
 ) -> Result<Table<Inode>> {
     let mut stmt = db.prepare(
         "SELECT inode_id,kind,size,attributes,created_ns,accessed_ns,written_ns,changed_ns,
@@ -262,7 +286,10 @@ fn load_inodes(
                 return Err(invalid("manifest key or count mismatch"));
             }
             let mut total = 0u64;
-            for bytes in blob.chunks_exact(MANIFEST_ENTRY_BYTES) {
+            for (pos, bytes) in blob.chunks_exact(MANIFEST_ENTRY_BYTES).enumerate() {
+                if pos != 0 && pos % STRIDE == 0 {
+                    offsets.entry(id).or_default().push(total);
+                }
                 let e = ChunkRef::decode(bytes)?;
                 if chunks
                     .get(e.id as u64)

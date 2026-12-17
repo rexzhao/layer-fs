@@ -127,6 +127,7 @@ impl Tree {
             if entries.len() > widest {
                 widest = entries.len();
                 metrics.widest_dir = dir.parent;
+                metrics.widest_entries = widest;
             }
             slots.clear();
             slots.extend(
