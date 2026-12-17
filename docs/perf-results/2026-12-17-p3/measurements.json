@@ -1,0 +1,834 @@
+{
+  "base": "bfba119",
+  "probe_sha256": {
+    "E": "7452583062395847ba68e86f2418168796e0b221b06b8242dfc50ffa5f02a15b",
+    "F": "bf6267a298c774bda88c43621deaeb59a233ff460f16268e2818ddd96bf112a9",
+    "final": "8e895c02d795c76468acdd0a02d06caade4e93fdfc56f139a8b78d4b7077d119"
+  },
+  "fixtures": [
+    {
+      "files": 10000,
+      "sha256": "ef86704587a27dac1ab82946b438c5c373ac69d981813254d0e6aa47267c9e81",
+      "verified_chunks": 3368,
+      "verified_dentries": 10106,
+      "verified_inodes": 10107,
+      "verified_refs": 13437,
+      "packs": 1,
+      "pack_disk_bytes": 8965008,
+      "metadata_bytes": 1994752,
+      "fsck": [
+        "statistics verified",
+        "fsck (check): scanned 10000 files (13437 chunk refs, 3368 stored chunks)",
+        "  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0",
+        "  verified_chunks=3368"
+      ],
+      "chunk_bytes": 277824,
+      "chunk_ms": [
+        0.9854,
+        0.8497,
+        0.8771,
+        0.9876,
+        0.8593
+      ],
+      "directory_bytes": 287664,
+      "directory_ms": [
+        2.5595,
+        2.5772,
+        2.5426,
+        3.1264,
+        2.4637
+      ],
+      "inode_bytes": 671986,
+      "inode_ms": [
+        3.3315,
+        3.1716,
+        3.429,
+        3.5296,
+        3.3271
+      ],
+      "manifest_bytes": 79872,
+      "name_bytes": 331272,
+      "load_ms": [
+        9.0238,
+        8.6403,
+        8.8693,
+        9.7144,
+        8.4682
+      ],
+      "max_private": [
+        2822144,
+        2822144,
+        2822144,
+        2834432,
+        2826240
+      ],
+      "peak_working_set": [
+        8704000,
+        9064448,
+        8552448,
+        8790016,
+        8966144
+      ],
+      "query_results": {
+        "hits": 40695,
+        "sum": 900118144,
+        "entries": 5000,
+        "digest": "a4a6bbf6df134b14747847af3955313e1a894b5c02ed3e1db7b69cfdd66489ac"
+      },
+      "index_stat_ms": [
+        0.289,
+        0.391,
+        0.2996,
+        0.4041,
+        0.2914
+      ],
+      "index_list_ms": [
+        0.2683,
+        0.2675,
+        0.2771,
+        0.2689,
+        0.2754
+      ],
+      "sql_stat_ms": [
+        17.4474,
+        17.6499,
+        17.4044,
+        18.0429,
+        17.9203
+      ],
+      "sql_list_ms": [
+        2.5434,
+        2.48,
+        2.4706,
+        2.4818,
+        2.8914
+      ]
+    },
+    {
+      "files": 100000,
+      "sha256": "fd6d9bd3c5a2d5d3b7853f971a8d62264da12d71f48f8ad4b7818f3951313494",
+      "verified_chunks": 32528,
+      "verified_dentries": 101043,
+      "verified_inodes": 101044,
+      "verified_refs": 134375,
+      "packs": 1,
+      "pack_disk_bytes": 14097168,
+      "metadata_bytes": 19509248,
+      "fsck": [
+        "statistics verified",
+        "fsck (check): scanned 100000 files (134375 chunk refs, 32528 stored chunks)",
+        "  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0",
+        "  verified_chunks=32528"
+      ],
+      "chunk_bytes": 2619008,
+      "chunk_ms": [
+        6.8719,
+        7.2093,
+        7.1562,
+        6.8643,
+        8.5743
+      ],
+      "directory_bytes": 2906952,
+      "directory_ms": [
+        24.4129,
+        29.2711,
+        26.8844,
+        27.5668,
+        26.7543
+      ],
+      "inode_bytes": 6722368,
+      "inode_ms": [
+        32.5549,
+        35.3714,
+        34.4082,
+        34.6797,
+        34.6591
+      ],
+      "manifest_bytes": 638976,
+      "name_bytes": 3312516,
+      "load_ms": [
+        66.6628,
+        75.3121,
+        71.3932,
+        71.9362,
+        73.226
+      ],
+      "max_private": [
+        17924096,
+        17960960,
+        17924096,
+        17965056,
+        17973248
+      ],
+      "peak_working_set": [
+        39968768,
+        39972864,
+        39968768,
+        39972864,
+        39976960
+      ],
+      "query_results": {
+        "hits": 40468,
+        "sum": 923415424,
+        "entries": 50000,
+        "digest": "a278c4cf9ab627c07b1cee4f4868e3715134c56e8e1585e0419479f2977be97e"
+      },
+      "index_stat_ms": [
+        1.1031,
+        1.2543,
+        0.926,
+        0.8358,
+        0.9802
+      ],
+      "index_list_ms": [
+        3.1825,
+        2.9768,
+        3.0644,
+        2.7434,
+        3.1
+      ],
+      "sql_stat_ms": [
+        23.5533,
+        26.9817,
+        26.9645,
+        26.4436,
+        28.2686
+      ],
+      "sql_list_ms": [
+        24.0485,
+        27.2489,
+        26.3496,
+        25.1691,
+        28.8683
+      ]
+    },
+    {
+      "files": 1520000,
+      "sha256": "e4d06cc3f9e126e343a725555ebd97ec00078d25bdc0f3bc67410e56d2ef0fd0",
+      "verified_chunks": 492608,
+      "verified_dentries": 1549532,
+      "verified_inodes": 1549533,
+      "verified_refs": 2042500,
+      "packs": 1,
+      "pack_disk_bytes": 95071248,
+      "metadata_bytes": 304795648,
+      "fsck": [
+        "statistics verified",
+        "fsck (check): scanned 1520000 files (2042500 chunk refs, 492608 stored chunks)",
+        "  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0",
+        "  verified_chunks=492608"
+      ],
+      "chunk_bytes": 39431168,
+      "chunk_ms": [
+        104.3512,
+        106.6237,
+        104.5386,
+        103.9022,
+        105.1655
+      ],
+      "directory_bytes": 39319856,
+      "directory_ms": [
+        364.2595,
+        350.9319,
+        357.5556,
+        363.8116,
+        350.8338
+      ],
+      "inode_bytes": 103020694,
+      "inode_ms": [
+        487.5822,
+        490.7941,
+        473.2927,
+        478.871,
+        471.3465
+      ],
+      "manifest_bytes": 10223616,
+      "name_bytes": 50514384,
+      "load_ms": [
+        974.167,
+        965.5589,
+        951.9507,
+        963.8663,
+        945.2077
+      ],
+      "max_private": [
+        249995264,
+        250085376,
+        248971264,
+        249978880,
+        249987072
+      ],
+      "peak_working_set": [
+        526270464,
+        526143488,
+        525991936,
+        526303232,
+        526241792
+      ],
+      "query_results": {
+        "hits": 40586,
+        "sum": 924439296,
+        "entries": 102546,
+        "digest": "c9a6f447661533a6e74064c2ecda56b4ee59e74604358b7d919140d5b3f98e5d"
+      },
+      "index_stat_ms": [
+        1.3118,
+        1.1266,
+        0.9065,
+        1.7573,
+        2.902
+      ],
+      "index_list_ms": [
+        5.6177,
+        5.4184,
+        5.4216,
+        5.86,
+        5.6031
+      ],
+      "sql_stat_ms": [
+        41.312,
+        41.2844,
+        39.6818,
+        42.0777,
+        44.1307
+      ],
+      "sql_list_ms": [
+        48.8959,
+        48.8892,
+        48.2758,
+        49.9207,
+        50.0799
+      ]
+    },
+    {
+      "files": 7600000,
+      "sha256": "93431608eb6190018e07bafcee92463fd76db70e308374253af968582b316a54",
+      "verified_chunks": 2462528,
+      "verified_dentries": 7756198,
+      "verified_inodes": 7756199,
+      "verified_refs": 10212500,
+      "packs": 4,
+      "pack_disk_bytes": 441777216,
+      "metadata_bytes": 1548099584,
+      "fsck": [
+        "statistics verified",
+        "fsck (check): scanned 7600000 files (10212500 chunk refs, 2462528 stored chunks)",
+        "  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0",
+        "  verified_chunks=2462528"
+      ],
+      "chunk_bytes": 197067776,
+      "chunk_ms": [
+        538.6393,
+        527.789,
+        564.0243,
+        562.7289,
+        548.0693
+      ],
+      "directory_bytes": 197454880,
+      "directory_ms": [
+        1774.0841,
+        2124.1149,
+        2042.3615,
+        1754.8681,
+        1816.198
+      ],
+      "inode_bytes": 515746304,
+      "inode_ms": [
+        2795.9685,
+        2375.5007,
+        2421.1623,
+        2385.5239,
+        2478.8416
+      ],
+      "manifest_bytes": 40894464,
+      "name_bytes": 252674376,
+      "load_ms": [
+        5183.9885,
+        5114.8634,
+        5111.0659,
+        4779.504,
+        4922.7493
+      ],
+      "max_private": [
+        1227857920,
+        1227841536,
+        1227829248,
+        1227857920,
+        1227841536
+      ],
+      "peak_working_set": [
+        2620239872,
+        2620116992,
+        2620256256,
+        2620133376,
+        2620116992
+      ],
+      "query_results": {
+        "hits": 40577,
+        "sum": 906013312,
+        "entries": 102546,
+        "digest": "367eb66a9f1b39628ad304e385d9618d7d261c3850bc3cfdd8cc574718b91a62"
+      },
+      "index_stat_ms": [
+        1.7612,
+        2.1666,
+        2.5288,
+        1.8211,
+        1.6137
+      ],
+      "index_list_ms": [
+        5.5543,
+        5.5755,
+        5.476,
+        5.3566,
+        5.4221
+      ],
+      "sql_stat_ms": [
+        51.228,
+        49.9271,
+        50.944,
+        45.4725,
+        53.8458
+      ],
+      "sql_list_ms": [
+        50.3723,
+        48.6099,
+        52.0566,
+        47.5997,
+        50.3866
+      ]
+    },
+    {
+      "files": 10000000,
+      "sha256": "3e22c1ad2e8b903d4211cb7397e1e18ef52074c64847b0de2fb8082182032b34",
+      "verified_chunks": 3240128,
+      "verified_dentries": 10206198,
+      "verified_inodes": 10206199,
+      "verified_refs": 13437500,
+      "packs": 5,
+      "pack_disk_bytes": 578634832,
+      "metadata_bytes": 2045493248,
+      "fsck": [
+        "statistics verified",
+        "fsck (check): scanned 10000000 files (13437500 chunk refs, 3240128 stored chunks)",
+        "  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0",
+        "  verified_chunks=3240128"
+      ],
+      "chunk_bytes": 259267970,
+      "chunk_ms": [
+        665.6761,
+        703.7953,
+        719.5025,
+        695.2504,
+        790.8138
+      ],
+      "directory_bytes": 256254880,
+      "directory_ms": [
+        2364.3518,
+        2299.0641,
+        2277.9055,
+        2299.4136,
+        2420.6154
+      ],
+      "inode_bytes": 678600192,
+      "inode_ms": [
+        3472.3665,
+        3617.879,
+        3567.581,
+        3636.1761,
+        3249.2962
+      ],
+      "manifest_bytes": 81788928,
+      "name_bytes": 332474376,
+      "load_ms": [
+        6606.0454,
+        6721.8532,
+        6669.3919,
+        6735.7263,
+        6646.3491
+      ],
+      "max_private": [
+        1638305792,
+        1638305792,
+        1638309888,
+        1638330368,
+        1638309888
+      ],
+      "peak_working_set": [
+        3452993536,
+        3453059072,
+        3453034496,
+        3453087744,
+        3452993536
+      ],
+      "query_results": {
+        "hits": 40333,
+        "sum": 889869184,
+        "entries": 102546,
+        "digest": "31e2508070b61f8a9710ff77c996d977c5212f83caa7cd19ca2bdd667acf4aa7"
+      },
+      "index_stat_ms": [
+        1.2588,
+        1.7268,
+        2.0186,
+        1.8407,
+        5.1068
+      ],
+      "index_list_ms": [
+        5.3476,
+        5.8025,
+        5.6973,
+        5.3704,
+        10.986
+      ],
+      "sql_stat_ms": [
+        45.1704,
+        46.98,
+        50.3202,
+        47.0567,
+        83.3739
+      ],
+      "sql_list_ms": [
+        47.3876,
+        47.7952,
+        48.2806,
+        47.7021,
+        79.075
+      ]
+    }
+  ],
+  "backend_E": [
+    {
+      "entries": 1549532,
+      "list_ms": 23.6361,
+      "logical": 34437120000,
+      "lookup_ms": 5.9501,
+      "mode": "resident",
+      "round": 0,
+      "stat_ms": 0.9803,
+      "sum": 451874816,
+      "walk_ms": 407.70079999999996
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 162.95499999999998,
+      "logical": 34437120000,
+      "lookup_ms": 105.0283,
+      "mode": "cached",
+      "round": 0,
+      "stat_ms": 77.3461,
+      "sum": 451874816,
+      "walk_ms": 2594.1542000000004
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 28.218,
+      "logical": 34437120000,
+      "lookup_ms": 16.9639,
+      "mode": "cached",
+      "round": 1,
+      "stat_ms": 5.7156,
+      "sum": 451874816,
+      "walk_ms": 1636.2689
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 20.3626,
+      "logical": 34437120000,
+      "lookup_ms": 5.3952,
+      "mode": "resident",
+      "round": 1,
+      "stat_ms": 0.6062,
+      "sum": 451874816,
+      "walk_ms": 303.8637
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 19.9138,
+      "logical": 34437120000,
+      "lookup_ms": 6.4636,
+      "mode": "resident",
+      "round": 2,
+      "stat_ms": 1.0603,
+      "sum": 451874816,
+      "walk_ms": 299.53069999999997
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 18.921799999999998,
+      "logical": 34437120000,
+      "lookup_ms": 16.986500000000003,
+      "mode": "cached",
+      "round": 2,
+      "stat_ms": 4.3487,
+      "sum": 451874816,
+      "walk_ms": 1624.0993
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 18.7966,
+      "logical": 34437120000,
+      "lookup_ms": 16.701,
+      "mode": "cached",
+      "round": 3,
+      "stat_ms": 4.6239,
+      "sum": 451874816,
+      "walk_ms": 1628.6474
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 19.9316,
+      "logical": 34437120000,
+      "lookup_ms": 5.4675,
+      "mode": "resident",
+      "round": 3,
+      "stat_ms": 0.6893,
+      "sum": 451874816,
+      "walk_ms": 374.96459999999996
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 18.852500000000003,
+      "logical": 34437120000,
+      "lookup_ms": 5.4625,
+      "mode": "resident",
+      "round": 4,
+      "stat_ms": 0.6497,
+      "sum": 451874816,
+      "walk_ms": 368.0098
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 19.7097,
+      "logical": 34437120000,
+      "lookup_ms": 14.3546,
+      "mode": "cached",
+      "round": 4,
+      "stat_ms": 5.2729,
+      "sum": 451874816,
+      "walk_ms": 1630.369
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 23.8562,
+      "logical": 34437120000,
+      "lookup_ms": 14.200000000000001,
+      "mode": "cached",
+      "round": 5,
+      "stat_ms": 4.2331,
+      "sum": 451874816,
+      "walk_ms": 1685.1756
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 22.1304,
+      "logical": 34437120000,
+      "lookup_ms": 5.3103,
+      "mode": "resident",
+      "round": 5,
+      "stat_ms": 0.8444,
+      "sum": 451874816,
+      "walk_ms": 408.96500000000003
+    }
+  ],
+  "backend_F": [
+    {
+      "entries": 1549532,
+      "list_ms": 37.8893,
+      "logical": 34437120000,
+      "lookup_ms": 6.031199999999999,
+      "mode": "resident",
+      "round": 0,
+      "stat_ms": 0.6361,
+      "sum": 451874816,
+      "walk_ms": 659.3113000000001
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 208.7849,
+      "logical": 34437120000,
+      "lookup_ms": 150.4158,
+      "mode": "cached",
+      "round": 0,
+      "stat_ms": 135.17329999999998,
+      "sum": 451874816,
+      "walk_ms": 3791.9563
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 29.2656,
+      "logical": 34437120000,
+      "lookup_ms": 17.4025,
+      "mode": "cached",
+      "round": 1,
+      "stat_ms": 7.5043999999999995,
+      "sum": 451874816,
+      "walk_ms": 2333.4329000000002
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 38.0239,
+      "logical": 34437120000,
+      "lookup_ms": 5.867,
+      "mode": "resident",
+      "round": 1,
+      "stat_ms": 0.6764,
+      "sum": 451874816,
+      "walk_ms": 708.0987
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 34.395500000000006,
+      "logical": 34437120000,
+      "lookup_ms": 6.2085,
+      "mode": "resident",
+      "round": 2,
+      "stat_ms": 0.6874,
+      "sum": 451874816,
+      "walk_ms": 700.3614
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 26.0588,
+      "logical": 34437120000,
+      "lookup_ms": 16.548000000000002,
+      "mode": "cached",
+      "round": 2,
+      "stat_ms": 7.0766,
+      "sum": 451874816,
+      "walk_ms": 2475.1797
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 29.4779,
+      "logical": 34437120000,
+      "lookup_ms": 16.2058,
+      "mode": "cached",
+      "round": 3,
+      "stat_ms": 6.8042,
+      "sum": 451874816,
+      "walk_ms": 2315.8792999999996
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 37.7512,
+      "logical": 34437120000,
+      "lookup_ms": 5.729,
+      "mode": "resident",
+      "round": 3,
+      "stat_ms": 0.6862,
+      "sum": 451874816,
+      "walk_ms": 594.0601
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 36.0184,
+      "logical": 34437120000,
+      "lookup_ms": 5.8134,
+      "mode": "resident",
+      "round": 4,
+      "stat_ms": 0.6645000000000001,
+      "sum": 451874816,
+      "walk_ms": 608.3363
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 33.0334,
+      "logical": 34437120000,
+      "lookup_ms": 16.3744,
+      "mode": "cached",
+      "round": 4,
+      "stat_ms": 6.2968,
+      "sum": 451874816,
+      "walk_ms": 2298.4528
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 31.0898,
+      "logical": 34437120000,
+      "lookup_ms": 20.047800000000002,
+      "mode": "cached",
+      "round": 5,
+      "stat_ms": 8.479099999999999,
+      "sum": 451874816,
+      "walk_ms": 2523.5820000000003
+    },
+    {
+      "entries": 1549532,
+      "list_ms": 36.1612,
+      "logical": 34437120000,
+      "lookup_ms": 6.5417000000000005,
+      "mode": "resident",
+      "round": 5,
+      "stat_ms": 0.7079,
+      "sum": 451874816,
+      "walk_ms": 610.1332
+    },
+    {
+      "mode": "prepare",
+      "prepare_ms": 39.609199999999994,
+      "slots_bytes": 2461152,
+      "utf16_bytes": 6724858
+    },
+    {
+      "list_ms": 4.4091,
+      "mode": "reuse",
+      "round": 0
+    },
+    {
+      "list_ms": 41.5356,
+      "mode": "encode",
+      "round": 0
+    },
+    {
+      "list_ms": 38.216100000000004,
+      "mode": "encode",
+      "round": 1
+    },
+    {
+      "list_ms": 4.9473,
+      "mode": "reuse",
+      "round": 1
+    },
+    {
+      "list_ms": 3.7313,
+      "mode": "reuse",
+      "round": 2
+    },
+    {
+      "list_ms": 35.1392,
+      "mode": "encode",
+      "round": 2
+    },
+    {
+      "list_ms": 34.3233,
+      "mode": "encode",
+      "round": 3
+    },
+    {
+      "list_ms": 3.9975,
+      "mode": "reuse",
+      "round": 3
+    },
+    {
+      "list_ms": 3.303,
+      "mode": "reuse",
+      "round": 4
+    },
+    {
+      "list_ms": 37.353699999999996,
+      "mode": "encode",
+      "round": 4
+    },
+    {
+      "list_ms": 36.939899999999994,
+      "mode": "encode",
+      "round": 5
+    },
+    {
+      "list_ms": 3.1361000000000003,
+      "mode": "reuse",
+      "round": 5
+    }
+  ]
+}

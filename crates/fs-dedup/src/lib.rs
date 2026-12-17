@@ -13,6 +13,7 @@ pub mod mount;
 pub mod overlay;
 pub mod pack;
 pub mod parallel_io;
+pub mod resident;
 pub mod slab;
 pub mod store;
 

@@ -272,6 +272,11 @@ pub(crate) fn case_mask(name: &[u8]) -> Vec<u8> {
 
 pub(crate) fn display_name(folded: &[u8], mask: &[u8]) -> Result<Vec<u8>> {
     let mut name = folded.to_vec();
+    apply_case_mask(&mut name, mask)?;
+    Ok(name)
+}
+
+pub(crate) fn apply_case_mask(name: &mut [u8], mask: &[u8]) -> Result<()> {
     for (index, &byte) in mask.iter().enumerate() {
         let mut bits = byte;
         while bits != 0 {
@@ -284,7 +289,7 @@ pub(crate) fn display_name(folded: &[u8], mask: &[u8]) -> Result<Vec<u8>> {
             bits &= bits - 1;
         }
     }
-    Ok(name)
+    Ok(())
 }
 
 pub(crate) fn register_functions(conn: &Connection) -> Result<()> {
