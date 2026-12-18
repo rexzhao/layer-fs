@@ -548,8 +548,13 @@ export function SettingsView({
                     checked={mountPrefs.fastRead}
                     onChange={(e) => setMountPrefs({ ...mountPrefs, fastRead: e.target.checked })}
                   />
-                  极速读取模式（<code className="font-mono">--fast-read</code>：持久内核缓存 + 仅修改时清理，适合只读或读多写少场景）
+                  极速读取模式（<code className="font-mono">--fast-read</code>，适合重复读取）
                 </label>
+                {mountPrefs.fastRead && (
+                  <p className="pl-6 text-amber-800">
+                    应用关闭文件后，内核缓存仍可能长期保留引用，导致普通卸载被拒绝。需要频繁卸载时建议关闭。
+                  </p>
+                )}
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"

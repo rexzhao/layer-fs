@@ -29,6 +29,13 @@ export function RuntimePanel({ stats }: { stats: RuntimeStats }) {
       <div className="grid gap-x-6 gap-y-2 px-6 pb-3 lg:grid-cols-2 tabular-nums">
         <div>块缓存 {cache.limit ? `${fmtBytes(cache.bytes)} / ${fmtBytes(cache.limit)} · 命中 ${hitRate} · 淘汰 ${fmtNum(cache.evictions)} 块` : "已关闭"}</div>
         <div>待更新大小的文件逻辑总量 {stats.dirty_logical_bytes === null ? "暂不可用" : fmtBytes(stats.dirty_logical_bytes)}</div>
+        {stats.handles && <div className="col-span-full">
+          WinFsp 引用 {fmtNum(stats.handles.live_refs)}（累计获取 {fmtNum(stats.handles.refs_acquired)}
+          {" · "}释放 {fmtNum(stats.handles.refs_released)}）
+          {" · "}Cleanup {fmtNum(stats.handles.cleanups)}
+          {" · "}无效释放 {fmtNum(stats.handles.stale_releases)}
+          {" · "}Pack 读取器 {fmtNum(stats.handles.pack_readers)}
+        </div>}
         <div>元数据刷盘 {lastRun(maintenance.flush)}</div>
         <div>WAL {stats.wal_bytes === null ? "—" : fmtBytes(stats.wal_bytes)} · 检查点 {lastRun(maintenance.checkpoint, stats.checkpoint_pending)}</div>
         <div title="包含仍在使用、被排除和尚未达到空闲时间的文件">

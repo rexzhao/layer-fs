@@ -164,10 +164,39 @@ impl Maintenance {
     }
 }
 
+/// Process-wide WinFsp counters alongside this store's reader pool size.
+/// The CLI and GUI each dispatch one mount per daemon.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct HandleStats {
+    pub refs_acquired: usize,
+    pub refs_released: usize,
+    pub live_refs: usize,
+    pub cleanups: usize,
+    pub stale_releases: usize,
+    pub pack_readers: usize,
+}
+
+impl HandleStats {
+    fn sample(store: &DedupStore) -> Self {
+        use fs_winfsp::callbacks;
+        let (refs_acquired, refs_released) = callbacks::context_counts();
+        Self {
+            refs_acquired,
+            refs_released,
+            live_refs: callbacks::live_reference_count(),
+            cleanups: callbacks::cleanup_call_count(),
+            stale_releases: callbacks::stale_release_count(),
+            pack_readers: store.packs().reader_count(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callbacks: Option<std::collections::BTreeMap<String, [u64; 3]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles: Option<HandleStats>,
     pub uptime_secs: u64,
     pub open_files: usize,
     pub open_dirs: usize,
@@ -1592,8 +1621,10 @@ pub(crate) mod win_pipe {
                     let (open_files, open_dirs) = adapter.open_handle_kinds();
                     let (dirty_inodes, dirty_logical_bytes) = backend.dirty_stats();
                     let wal = store.root().join(format!("{}-wal", crate::meta::META_FILE));
+                    let callbacks = fs_winfsp::profile::snapshot();
                     let stats = RuntimeStats {
-                        callbacks: fs_winfsp::profile::snapshot(),
+                        handles: callbacks.as_ref().map(|_| HandleStats::sample(store)),
+                        callbacks,
                         uptime_secs: started.elapsed().as_secs(),
                         open_files,
                         open_dirs,

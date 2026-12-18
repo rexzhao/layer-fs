@@ -467,6 +467,10 @@ impl PackStore {
         self
     }
 
+    pub(crate) fn reader_count(&self) -> usize {
+        self.readers.read().unwrap().handles.len()
+    }
+
     fn open_reader(&self, pack_id: u64) -> Result<Arc<ParallelFile>> {
         if let Some(f) = self.readers.read().unwrap().get_cached(pack_id) {
             return Ok(f);

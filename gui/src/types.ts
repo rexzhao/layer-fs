@@ -30,6 +30,14 @@ export interface RuntimeStats {
   uptime_secs: number;
   open_files: number;
   open_dirs: number;
+  handles?: {
+    refs_acquired: number;
+    refs_released: number;
+    live_refs: number;
+    cleanups: number;
+    stale_releases: number;
+    pack_readers: number;
+  };
   cache: { bytes: number; limit: number; hits: number; misses: number; evictions: number };
   dirty_inodes: number;
   dirty_logical_bytes: number | null;

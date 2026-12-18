@@ -958,3 +958,41 @@ fn live_wide_listing_keeps_old_snapshot_only_for_its_reader() {
         (after.index_bytes, after.name_bytes)
     );
 }
+
+#[test]
+#[ignore = "P7-D hot read_into, one million reads per size and backend"]
+fn live_hot_reads() {
+    use fs_dedup::DedupWorkspaceBackend as Backend;
+    let (root, store) = setup();
+    let src = root.0.join("input");
+    fs::create_dir(&src).unwrap();
+    for kib in [1, 4, 16] {
+        fs::write(src.join(kib.to_string()), vec![kib as u8; kib * 1024]).unwrap();
+    }
+    store.import_dir(&src, "mixed", 1, None).unwrap();
+    drop(store);
+    for resident in [false, true] {
+        let b = if resident {
+            Backend::open_resident(&root.0, "mixed", 64 << 20).unwrap()
+        } else {
+            Backend::open(DedupStore::open_with_cache(&root.0, 64 << 20).unwrap(), "mixed").unwrap()
+        };
+        for kib in [1, 4, 16] {
+            let id = b.lookup_info(&Path::new(kib.to_string().as_bytes())).unwrap().file_id;
+            let mut buf = vec![0; kib * 1024];
+            b.read_into(id, 0, &mut buf).unwrap();
+            let mut ns = [0; 5];
+            for sample in &mut ns {
+                let start = std::time::Instant::now();
+                for _ in 0..200_000 {
+                    assert_eq!(b.read_into(id, 0, &mut buf).unwrap(), buf.len());
+                    std::hint::black_box(&buf);
+                }
+                *sample = start.elapsed().as_nanos() / 200_000;
+            }
+            assert!(buf.iter().all(|v| *v == kib as u8));
+            ns.sort_unstable();
+            eprintln!("resident={resident} {kib} KiB ns/read {ns:?}");
+        }
+    }
+}

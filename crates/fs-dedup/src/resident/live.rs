@@ -41,7 +41,9 @@ pub struct ResidentStats {
     pub load_ms: u64,
 }
 
-type ChunkSpan = ([u8; 32], ChunkLoc, usize, usize);
+/// Most reads touch a single chunk. Keep that plan on the stack, spilling
+/// only multi-chunk reads to the heap.
+pub(crate) type ChunkSpans = smallvec::SmallVec<[([u8; 32], ChunkLoc, usize, usize); 1]>;
 
 pub(crate) struct LiveIndex {
     inodes: Invalid,
@@ -185,8 +187,8 @@ BEGIN SELECT resident_invalidate(2,OLD.chunk_id); END;",
     ) -> OpsResult<Option<bool>> {
         reader::first_page(&self.index, id, out, get)
     }
-    pub fn spans(&self, id: u64, node: &Inode, offset: u64, len: usize) -> Option<Vec<ChunkSpan>> {
-        let mut spans = Vec::new();
+    pub fn spans(&self, id: u64, node: &Inode, offset: u64, len: usize) -> Option<ChunkSpans> {
+        let mut spans = ChunkSpans::new();
         let mut remaining = len;
         for (entry, within) in self.index.slices(id, node, offset) {
             let (slot, chunk) = self.index.chunks.indexed(entry.id as u64)?;

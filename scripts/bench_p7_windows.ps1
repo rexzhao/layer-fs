@@ -3,21 +3,10 @@
 param(
     [Parameter(Mandatory)][string]$Root,
     [string]$Exe,
-    [switch]$TestRelativeOpen,
-    [ValidateSet('DotNet','PowerShell')][string]$ProbeOnly,
     [ValidateRange(10,10000)][int]$Count = 100
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-if ($ProbeOnly) {
-    try {
-        $paths = if ($ProbeOnly -eq 'DotNet') {
-            [IO.Directory]::GetFileSystemEntries($Root,'*',[IO.SearchOption]::AllDirectories)
-        } else { (Get-ChildItem -LiteralPath $Root -Recurse -Force).FullName }
-        @{paths=$paths} | ConvertTo-Json -Compress
-    } catch { @{error=$_.Exception.GetBaseException().Message} | ConvertTo-Json -Compress }
-    exit
-}
 New-Item -ItemType Directory -Path $Root | Out-Null
 Add-Type -TypeDefinition @'
 using System;
@@ -92,35 +81,11 @@ while ($stack.Count) {
 }
 if ($expected.Count -ne 31) { throw "Explicit enumeration returned $($expected.Count)" }
 $result = [ordered]@{ Explicit = $expected.Count }
-foreach ($kind in 'DotNet','PowerShell') {
-    if ($kind -eq 'DotNet' -and !$TestRelativeOpen) { continue }
-    # A relative directory open on a network volume can wait inside the OS.
-    # Bound just this read-only probe, leaving the mount and writer untouched.
-    $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
-    $info.UseShellExecute = $false
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    $info.CreateNoWindow = $true
-    foreach ($arg in '-NoProfile','-File',$PSCommandPath,'-Root',$tree,'-ProbeOnly',$kind) {
-        $info.ArgumentList.Add($arg)
-    }
-    $child = [Diagnostics.Process]::Start($info)
-    try {
-        $output = $child.StandardOutput.ReadToEndAsync()
-        $errors = $child.StandardError.ReadToEndAsync()
-        if (!$child.WaitForExit(10000)) {
-            $child.Kill()
-            $result[$kind] = 'timeout'
-            continue
-        }
-        if ($child.ExitCode) { throw $errors.Result }
-        $report = $output.Result | ConvertFrom-Json
-        if ($report.error) { $result[$kind] = $report.error }
-        elseif (!$report.paths -or (Compare-Object $expected $report.paths -CaseSensitive)) {
-            $result[$kind] = 'different paths'
-        } else { $result[$kind] = $report.paths.Count }
-    } finally { $child.Dispose() }
-}
+# Keep .NET enumeration single-level. Relative child opens during .NET
+# recursive enumeration can leave a network-volume request stuck in the OS.
+$paths = (Get-ChildItem -LiteralPath $tree -Recurse -Force).FullName
+if (Compare-Object $expected $paths -CaseSensitive) { throw 'Different paths' }
+$result.PowerShell = $paths.Count
 foreach ($api in 'File.Move','MoveFileExW','ByHandle') {
     $dir = [IO.Directory]::CreateDirectory((Join-Path $Root $api)).FullName
     for ($i=0; $i -lt $Count; $i++) { [IO.File]::WriteAllText("$dir\$i", "$i") }

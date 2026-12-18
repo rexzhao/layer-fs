@@ -1031,6 +1031,9 @@ fn release_context(context: *const c_void) -> Release {
         }
         None => return Release::Unknown,
     };
+    // Count each accepted release, including closes on a shared context.
+    // Unknown IDs must not offset other entries that are still live.
+    CONTEXTS_FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if remaining > 0 {
         if debug_handles_enabled() {
             eprintln!("release: id={id} still_shared refs={remaining}");
@@ -1052,16 +1055,29 @@ fn release_context(context: *const c_void) -> Release {
 ///
 /// Counted rather than merely asserted: when a mount crashes, the log's last numbers are the only evidence of whether contexts
 /// leaked or were freed twice — and a crash is exactly when `debug_assert` is too late.
-static CONTEXTS_ALLOCATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static CONTEXTS_FREED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// `(allocated, freed)`: equal at a clean shutdown, and printed by the mount test before it tears down.
+/// `(references acquired, references released)`: equal at a clean shutdown, and printed by the mount test before it tears down.
 #[must_use]
 pub fn context_counts() -> (usize, usize) {
-    (
-        CONTEXTS_ALLOCATED.load(std::sync::atomic::Ordering::Relaxed),
-        CONTEXTS_FREED.load(std::sync::atomic::Ordering::Relaxed),
-    )
+    acquire_release_counts()
+}
+
+#[test]
+fn shared_context_counts_each_release_once() {
+    let entry = EntryContext {
+        file_id: 777,
+        handle: crate::handles::HandleId::from_raw(9),
+    };
+    let (opened, closed) = context_counts();
+    let id = acquire_context(entry);
+    assert_eq!(acquire_context(entry), id);
+    let ptr = id as usize as *const c_void;
+    assert!(matches!(release_context(ptr), Release::StillShared(_)));
+    assert_eq!(context_counts(), (opened + 2, closed + 1));
+    assert!(matches!(release_context(ptr), Release::Freed(_)));
+    assert!(matches!(release_context(ptr), Release::Unknown));
+    assert_eq!(context_counts(), (opened + 2, closed + 2));
 }
 
 /// Which early exit `open` took, counted per branch.
@@ -1336,7 +1352,6 @@ unsafe fn open_like(
     };
     // The value the OS carries is an **id**, not an address (see `CONTEXTS`).
     let context = acquire_context(EntryContext { file_id, handle }) as usize as *mut c_void;
-    CONTEXTS_ALLOCATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: both out-pointers were checked non-null and are valid for their writes per the caller's contract.
     unsafe {
         std::ptr::write(context_out, context.cast::<c_void>());
@@ -1807,7 +1822,6 @@ pub unsafe fn close_shell(adapter: Option<&crate::DynAdapter>, context: *mut c_v
         // the backend's own error, and the context is released either way.
         let _ = adapter.close(entry.handle);
     }
-    CONTEXTS_FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 ///
 /// The padding is this layer's job, not the backend's: `WorkspaceOps::read` documents "a short read at EOF is zero-padded by the
@@ -2135,7 +2149,6 @@ pub unsafe fn close(context: *mut c_void) {
     if let Release::Unknown = release_context(context) {
         STALE_RELEASES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    CONTEXTS_FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `STATUS_OBJECT_NAME_NOT_FOUND`.

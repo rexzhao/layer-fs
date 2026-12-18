@@ -13,7 +13,7 @@ use crate::{
     pack::ChunkLoc,
     Codec, DedupStore, Error, Result,
 };
-pub(crate) use live::LiveIndex;
+pub(crate) use live::{ChunkSpans, LiveIndex};
 pub use live::ResidentStats;
 pub use reader::ReadOnlyBackend;
 use rusqlite::Connection;

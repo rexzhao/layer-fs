@@ -2183,7 +2183,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                 0
             };
             let mut cursor = offsets.get(start_idx).copied().unwrap_or(0);
-            let mut spans = Vec::new();
+            let mut spans = crate::resident::ChunkSpans::new();
 
             for entry in &entries[start_idx..] {
                 let chunk_len = u64::from(entry.raw_len);
@@ -2226,7 +2226,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         // Phase 2: Lock-free parallel pack reads + decompression directly into `dst`!
         let (to_read, spans) = plan;
         let mut written = 0usize;
-        for (hash, loc, slice_start, slice_end) in spans {
+        for &(hash, loc, slice_start, slice_end) in &spans {
             let Some(chunk_len) = slice_end.checked_sub(slice_start) else {
                 return Err(OpsError::InvalidRecord(format!(
                     "invalid chunk slice [{slice_start}..{slice_end}] for inode {file_id}"
