@@ -469,6 +469,21 @@ pub trait WorkspaceOps {
     /// [`OpsError::NotFound`] when the name is gone, belongs to another inode, or the inode is already retired.
     fn remove_at(&self, parent: u64, name: &[u8], expected_id: u64) -> OpsResult<()>;
 
+    /// POSIX unlink while the kernel still owns an open file object.
+    fn unlink_open(&self, parent: u64, name: &[u8], id: u64) -> OpsResult<()> {
+        self.remove_at(parent, name, id)
+    }
+
+    /// Release storage retained by unlink_open after the last Close.
+    fn finish_unlink(&self, _id: u64) -> OpsResult<()> {
+        Ok(())
+    }
+
+    /// Whether distinct path bindings can name the same file.
+    fn managed_links(&self) -> bool {
+        false
+    }
+
     /// Flushes the workspace's pending state to its durable form.
     ///
     /// # Errors
@@ -977,6 +992,15 @@ impl WorkspaceOps for Box<dyn WorkspaceOps + Send + Sync> {
     fn remove_at(&self, parent: u64, name: &[u8], expected_id: u64) -> OpsResult<()> {
         (**self).remove_at(parent, name, expected_id)
     }
+    fn unlink_open(&self, parent: u64, name: &[u8], id: u64) -> OpsResult<()> {
+        (**self).unlink_open(parent, name, id)
+    }
+    fn finish_unlink(&self, id: u64) -> OpsResult<()> {
+        (**self).finish_unlink(id)
+    }
+    fn managed_links(&self) -> bool {
+        (**self).managed_links()
+    }
 
     fn flush(&self) -> OpsResult<()> {
         (**self).flush()
@@ -1137,6 +1161,15 @@ impl<T: WorkspaceOps + Send + Sync + ?Sized> WorkspaceOps for std::sync::Arc<T> 
     }
     fn remove_at(&self, parent: u64, name: &[u8], expected_id: u64) -> OpsResult<()> {
         (**self).remove_at(parent, name, expected_id)
+    }
+    fn unlink_open(&self, parent: u64, name: &[u8], id: u64) -> OpsResult<()> {
+        (**self).unlink_open(parent, name, id)
+    }
+    fn finish_unlink(&self, id: u64) -> OpsResult<()> {
+        (**self).finish_unlink(id)
+    }
+    fn managed_links(&self) -> bool {
+        (**self).managed_links()
     }
     fn flush(&self) -> OpsResult<()> {
         (**self).flush()

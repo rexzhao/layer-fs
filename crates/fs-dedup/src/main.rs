@@ -89,6 +89,7 @@ fn print_help() {
            dedupfs config [--add-exclude <pat>] [--rm-exclude <pat>] [--add-no-dedup <pat>] [--rm-no-dedup <pat>] [--unity-preset]\n  \
            dedupfs import <source_dir> [target_path] [--name <ws>] [--to <target_path>] [--update] [--exclude <pat>] [--threads N]  (default ws: `main`)\n  \
            dedupfs cp <src> <dst> [--ws <name>] [--into] [-k] [--allow-self]  (store-internal zero-copy; destination must not exist; default ws: `main`)\n  \
+           dedupfs link [--ws name] [--upgrade] <src> <dst> | links <path|--all|--downgrade> | unlink <path>\n  \
            dedupfs create <ws>\n  \
            dedupfs clone [src_ws] <new_ws>  (default src_ws: `main`)\n  \
            dedupfs rm <ws>\n  \
@@ -528,6 +529,43 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     sum.elapsed_secs,
                     sum.logical_bytes as f64 / (1024.0 * 1024.0) / sum.elapsed_secs.max(0.001),
                 );
+            }
+        }
+        "links" if args.len() == 2 && args[1] == "--downgrade" => {
+            fs_dedup::links::downgrade(&discover_store(explicit_store.as_deref())?)?;
+        }
+        "link" | "links" | "unlink" => {
+            let mut ws = None;
+            let mut pos = Vec::new();
+            let mut upgrade = false;
+            let mut all = false;
+            let mut it = args[1..].iter();
+            while let Some(arg) = it.next() {
+                match arg.as_str() {
+                    "--ws" => ws = Some(it.next().ok_or("missing workspace")?.as_str()),
+                    "--upgrade" if args[0] == "link" => upgrade = true,
+                    "--all" if args[0] == "links" => all = true,
+                    "--" => {
+                        pos.extend(it.map(String::as_str));
+                        break;
+                    }
+                    s if s.starts_with('-') => {
+                        return Err(format!("invalid link option {s}").into())
+                    }
+                    s => pos.push(s),
+                }
+            }
+            let root = discover_store(explicit_store.as_deref())?;
+            let ws = ws.unwrap_or(DEFAULT_WORKSPACE);
+            match (args[0].as_str(),pos.as_slice(),all) {
+                ("link",[src,dst],false) => fs_dedup::links::edit(&root,ws,src,Some(dst),upgrade)?,
+                ("unlink",[src],false) => fs_dedup::links::edit(&root,ws,src,None,false)?,
+                ("links",[_],false) | ("links",[],true) => {
+                    for (id,name) in fs_dedup::links::list(&root,ws,pos.first().copied())? {
+                        println!("{id}\t{name}");
+                    }
+                }
+                _ => return Err("usage: link [--upgrade] src dst | links <path|--all> | unlink path [--ws name]".into()),
             }
         }
         "clone" => {

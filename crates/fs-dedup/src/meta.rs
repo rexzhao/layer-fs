@@ -499,7 +499,7 @@ pub(crate) fn verify_stats(conn: &Connection) -> Result<()> {
 
 fn check_format(conn: &Connection) -> Result<()> {
     let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != STORE_FORMAT_VERSION {
+    if version != STORE_FORMAT_VERSION && version != crate::links::REVISION {
         return Err(Error::InvalidInput(format!(
             "unsupported SQLite format {version}"
         )));
@@ -522,11 +522,11 @@ pub(crate) fn writer_guard(root: &Path, resident: bool) -> Result<std::fs::File>
         return Err(Error::InvalidInput("resident mounts require Windows".into()));
     }
     let guard = options.open(root.join("writers.guard")).map_err(|e| {
-        Error::Other(format!("cannot acquire store writer guard ({e}), resident mode requires exclusive access"))
+        Error::Other(format!("cannot acquire store writer guard ({e}), resident mode and hard links require exclusive access"))
     })?;
     if resident {
         if let Some(mp) = crate::mount::has_active_mount_lock(root) {
-            return Err(Error::Other(format!("unmount {mp} before using resident mode")));
+            return Err(Error::Other(format!("unmount {mp} before exclusive access")));
         }
     }
     Ok(guard)

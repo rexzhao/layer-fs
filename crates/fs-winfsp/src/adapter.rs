@@ -282,13 +282,21 @@ impl<B: WorkspaceOps> Adapter<B> {
             &crate::ops::Path::new(path),
             fs_semantics::disposition::Disposition::Open,
         ) {
-            if self
+            let table = self
                 .shard_for_file(existing.file_id)
                 .lock()
-                .expect("handle table")
-                .is_pending(existing.file_id)
-            {
+                .expect("handle table");
+            if table.is_pending(existing.file_id) {
                 return Err(OpsError::DeletePending);
+            }
+            if self.ops.managed_links()
+                && table.different_binding(
+                    existing.file_id,
+                    existing.binding.0,
+                    &existing.binding.1,
+                )
+            {
+                return Err(OpsError::SharingViolation);
             }
         }
 
@@ -341,6 +349,14 @@ impl<B: WorkspaceOps> Adapter<B> {
         // The binding is what `remove_at` will need at the last close. Without one the entry can still be opened and closed, but a
         // pending deletion would have no name to remove — so it is recorded here, from the backend's own answer, never guessed.
         if let Some((parent, name)) = binding {
+            // WinFsp enforces sharing and byte locks by name. Never admit a second
+            // name for the same live file node or overwrite its deletion binding.
+            if !is_dir
+                && self.ops.managed_links()
+                && table.different_binding(file_id, parent, &name)
+            {
+                return Err(OpsError::SharingViolation);
+            }
             table.remember_binding(file_id, parent, name);
         }
         table.open(
@@ -448,7 +464,7 @@ impl<B: WorkspaceOps> Adapter<B> {
             None => false,
             Some((parent, name, file_id)) => {
                 // Outside the table lock, matching `close()`.
-                let _ = self.ops.remove_at(parent, &name, file_id);
+                let _ = self.ops.unlink_open(parent, &name, file_id);
                 true
             }
         }
@@ -481,7 +497,21 @@ impl<B: WorkspaceOps> Adapter<B> {
     pub fn close(&self, handle: HandleId) -> OpsResult<()> {
         let removal = {
             let mut table = self.shard_for_handle(handle).lock().expect("handle table");
-            match table.close(handle)? {
+            let unlinked = table
+                .get(handle)
+                .filter(|h| {
+                    h.refs == 1
+                        && !h.is_dir
+                        && self.ops.managed_links()
+                        && !table.has_binding(h.file_id)
+                })
+                .map(|h| h.file_id);
+            let effect = table.close(handle)?;
+            if let Some(id) = unlinked {
+                drop(table);
+                return self.ops.finish_unlink(id);
+            }
+            match effect {
                 CloseEffect::Nothing => None,
                 CloseEffect::Remove(file_id) => {
                     let (parent, name) = table.binding_of(file_id).ok_or_else(|| {
@@ -512,6 +542,13 @@ impl<B: WorkspaceOps> Adapter<B> {
     ///
     /// Whatever the backend reports.
     pub fn rename(&self, from: &[u8], to: &[u8], replace: bool) -> OpsResult<RenameOutcome> {
+        if replace && self.ops.managed_links() {
+            if let Ok(dst) = self.ops.lookup_info(&crate::ops::Path::new(to)) {
+                if self.has_open_handles(dst.file_id) && !from.eq_ignore_ascii_case(to) {
+                    return Err(OpsError::SharingViolation);
+                }
+            }
+        }
         let outcome = self.ops.rename(
             &crate::ops::Path::new(from),
             &crate::ops::Path::new(to),

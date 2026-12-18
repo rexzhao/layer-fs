@@ -212,6 +212,7 @@ fn volume_params_v1_timeout_offsets_match_sdk() {
     // PassQueryDirectoryFileName is bit 13 of offset 36 (`fsctl.h:220`) and slot 24 is GetDirInfoByName.
     params.set_name_flags();
     params.set_pass_query_directory_file_name();
+    params.set_flush_and_purge_on_cleanup();
     let flags = u32::from_ne_bytes([
         params.as_bytes()[36],
         params.as_bytes()[37],
@@ -219,6 +220,7 @@ fn volume_params_v1_timeout_offsets_match_sdk() {
         params.as_bytes()[39],
     ]);
     assert_ne!(flags & (1 << 13), 0);
+    assert_ne!(flags & (1 << 14), 0);
     assert_eq!(fs_winfsp::abi::slot::GET_DIR_INFO_BY_NAME, 24);
 
     let mut p = fs_winfsp::abi::VolumeParams::zeroed();

@@ -55,6 +55,8 @@ impl Tree {
         let mut entries = Vec::with_capacity(inodes.len - 1);
         let mut dirs: Vec<Directory> = Vec::new();
         let mut linked = vec![false; inodes.len];
+        let allow_links = crate::links::enabled(db)?;
+        let mut unique_children = 0;
         let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut stmt = db.prepare(
             "SELECT parent_id,folded_name,case_mask,child_id,kind
@@ -78,9 +80,14 @@ impl Tree {
             let (slot, inode) = inodes
                 .indexed(child)
                 .ok_or_else(|| invalid("missing child"))?;
-            if child == meta::ROOT_INODE || linked[slot] || inode.kind != r.get::<_, u8>(4)? {
+            let regular = inode.kind == meta::KIND_FILE
+                && inode.attributes & fs_winfsp::file_info::REPARSE == 0;
+            if child == meta::ROOT_INODE || (linked[slot] && !(allow_links && regular))
+                || inode.kind != r.get::<_, u8>(4)?
+            {
                 return Err(invalid("invalid child type or duplicate link"));
             }
+            unique_children += usize::from(!linked[slot]);
             linked[slot] = true;
             if inode.kind == KIND_DIR {
                 children.entry(parent).or_default().push(child);
@@ -107,7 +114,7 @@ impl Tree {
             });
             dirs.last_mut().unwrap().range.end = entries.len();
         }
-        if entries.len() + 1 != inodes.len {
+        if unique_children + 1 != inodes.len {
             return Err(invalid("unlinked inode"));
         }
         let mut todo = vec![meta::ROOT_INODE];

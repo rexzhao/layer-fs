@@ -7,6 +7,7 @@ pub mod chunker;
 pub mod copy;
 pub mod error;
 pub mod filter;
+pub mod links;
 pub mod meta;
 pub mod migrate;
 pub mod mount;

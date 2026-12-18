@@ -1033,6 +1033,9 @@ mod platform {
             if backend.read_only_volume() {
                 params.set_read_only_volume();
             }
+            if backend.managed_links() {
+                params.set_flush_and_purge_on_cleanup();
+            }
             if options.post_cleanup_when_modified_only {
                 // Skip synchronous `IRP_MJ_CLEANUP` user-mode round trips on read-only handles
                 // (high-throughput read/pack mounts). Note: read-only handles stay tracked until

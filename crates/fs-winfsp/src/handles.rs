@@ -129,6 +129,16 @@ impl HandleTable {
         self.bindings.get(&file_id).cloned()
     }
 
+    /// WinFsp locks by name. A live, unbound node may still have mapped I/O.
+    pub(crate) fn different_binding(&self, id: u64, parent: u64, name: &[u8]) -> bool {
+        self.has_open_handles(id)
+            && self.bindings.get(&id).is_none_or(|(p, n)| *p != parent || n != name)
+    }
+
+    pub(crate) fn has_binding(&self, id: u64) -> bool {
+        self.bindings.contains_key(&id)
+    }
+
     /// Removes and returns the recorded binding of `file_id`, if any.
     pub fn take_binding(&mut self, file_id: u64) -> Option<(u64, Vec<u8>)> {
         self.bindings.remove(&file_id)

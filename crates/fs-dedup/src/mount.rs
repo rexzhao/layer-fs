@@ -723,6 +723,13 @@ fn run_mount_inner(
     let store = DedupStore::open_for_mount(
         store_dir, opts.cache_bytes, opts.meta_mode == MetaMode::Resident,
     )?;
+    let mut opts = opts;
+    if store.link_format {
+        // WinFsp caches per name. Another name would see stale bytes and size.
+        eprintln!("Hard-link store: disabling per-name kernel caches and enabling Cleanup");
+        opts.info_timeout_ms = 0;
+        opts.post_cleanup_when_modified_only = false;
+    }
     let ws_name_owned = ws_name.to_owned();
     let total_size = store.config().volume_size_bytes;
     let key = mount_key(mount_point);

@@ -191,7 +191,7 @@ fn parse(
     })
 }
 
-fn lookup_child(
+pub(crate) fn lookup_child(
     conn: &Connection,
     ws_id: u64,
     parent_id: u64,
@@ -218,7 +218,7 @@ fn stored_display(conn: &Connection, ws_id: u64, parent_id: u64, folded: &[u8]) 
 }
 
 /// Walks `parts` from the workspace root. Directories are required for every component but the last.
-fn walk(conn: &Connection, ws_id: u64, parts: &[Vec<u8>]) -> Result<Option<(u64, u8)>> {
+pub(crate) fn walk(conn: &Connection, ws_id: u64, parts: &[Vec<u8>]) -> Result<Option<(u64, u8)>> {
     let mut cur = (ROOT_INODE, KIND_DIR);
     for (index, part) in parts.iter().enumerate() {
         let Some((child_id, kind)) = lookup_child(conn, ws_id, cur.0, part)? else {

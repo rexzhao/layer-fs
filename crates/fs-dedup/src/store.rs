@@ -528,6 +528,7 @@ pub struct DedupStore {
     chunk_loc_cache: Vec<ChunkLocCacheShard>,
     inode_cache: Vec<InodeCacheShard>,
     pub(crate) resident: bool,
+    pub(crate) link_format: bool,
     _writer_guard: std::fs::File,
 }
 
@@ -564,7 +565,7 @@ impl DedupStore {
 
     /// Opens an existing dedup store with a custom decoded chunk cache size.
     pub fn open_with_cache(dir: impl AsRef<Path>, cache_bytes: usize) -> Result<Arc<Self>> {
-        Self::open_for_mount(dir, cache_bytes, false)
+        Self::open_inner(dir, cache_bytes, false, false)
     }
 
     pub(crate) fn open_for_mount(
@@ -572,13 +573,34 @@ impl DedupStore {
         cache_bytes: usize,
         resident: bool,
     ) -> Result<Arc<Self>> {
+        Self::open_inner(dir, cache_bytes, resident, true)
+    }
+
+    fn open_inner(
+        dir: impl AsRef<Path>,
+        cache_bytes: usize,
+        resident: bool,
+        mounting: bool,
+    ) -> Result<Arc<Self>> {
         let root = crate::meta::normalize_local_path(
             &fs::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf()),
         );
         let config = Self::read_config(&root)?;
         let meta_path = root.join(crate::meta::META_FILE);
-        let guard = crate::meta::writer_guard(&root, resident)?;
-        let conn = crate::meta::open_guarded_connection(&meta_path)?;
+        let mut guard = crate::meta::writer_guard(&root, resident)?;
+        let mut conn = crate::meta::open_guarded_connection(&meta_path)?;
+        let link_format = crate::links::enabled(&conn)?;
+        // A second mount would have an independent kernel lock & name cache.
+        // Upgrade under an exclusive lease, rechecking the DB across the gap.
+        if mounting && link_format && !resident {
+            drop(conn);
+            drop(guard);
+            guard = crate::meta::writer_guard(&root, true)?;
+            conn = crate::meta::open_guarded_connection(&meta_path)?;
+            if !crate::links::enabled(&conn)? {
+                return Err(Error::InvalidInput("store changed during mount".into()));
+            }
+        }
         let next_id = next_pack_id(&conn)?;
         let packs = PackStore::open(
             root.join("packs"),
@@ -608,8 +630,12 @@ impl DedupStore {
             chunk_loc_cache,
             inode_cache,
             resident,
+            link_format,
             _writer_guard: guard,
         });
+        if link_format {
+            crate::links::recover(&store)?;
+        }
         // Recover any durable `pending_chunk_releases` / interrupted-import unsealed pack scrub
         // when idle. Log & defer transient I/O errors (e.g. another process holding a pack file
         // open exclusively) rather than failing `DedupStore::open()` (S1b).
@@ -2115,7 +2141,7 @@ impl DedupStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn delete_subtree(
+    pub(crate) fn delete_subtree(
         tx: &rusqlite::Transaction<'_>,
         ws_id: u64,
         parent_id: u64,
@@ -2134,6 +2160,9 @@ impl DedupStore {
         let mut stack: Vec<(u64, u8)> = vec![(root_child_id, root_kind)];
         while let Some((node_id, kind)) = stack.pop() {
             removed += 1;
+            if kind == KIND_FILE && crate::links::linked(tx, ws_id, node_id)? {
+                continue;
+            }
             if kind == KIND_DIR {
                 let mut children = Vec::new();
                 {
@@ -2358,6 +2387,7 @@ impl DedupStore {
             pinned_overlay: bool,
             /// `Some(old_storage_mode)` when replacing an existing file inode in place.
             replacing_mode: Option<u8>,
+            split_from: Option<u64>,
         }
 
         struct NewChunkBlob {
@@ -2380,6 +2410,7 @@ impl DedupStore {
             storage_mode: u8,
             pinned_overlay: bool,
             replacing_mode: Option<u8>,
+            split_from: Option<u64>,
             entries: Vec<ManifestEntry>,
         }
 
@@ -2518,6 +2549,7 @@ impl DedupStore {
                                     storage_mode: STORAGE_OVERLAY,
                                     pinned_overlay: true,
                                     replacing_mode: job.replacing_mode,
+                                    split_from: job.split_from,
                                     entries: Vec::new(),
                                 }));
                             }
@@ -2636,6 +2668,7 @@ impl DedupStore {
                                 storage_mode: STORAGE_CHUNKS,
                                 pinned_overlay: false,
                                 replacing_mode: job.replacing_mode,
+                                split_from: job.split_from,
                                 entries,
                             }));
                         }
@@ -2897,6 +2930,17 @@ impl DedupStore {
                                 current_epoch,
                                 count,
                             ])?;
+                            if let Some(old) = item.split_from {
+                                Self::delete_subtree(
+                                    &tx,
+                                    ws_id,
+                                    item.parent_id,
+                                    &item.folded_name,
+                                    old,
+                                    KIND_FILE,
+                                    &mut overlays_to_remove,
+                                )?;
+                            }
                             ins_dentry.execute(params![
                                 ws_id as i64,
                                 item.parent_id as i64,
@@ -2906,7 +2950,7 @@ impl DedupStore {
                                 i64::from(KIND_FILE),
                             ])?;
                             f_c.fetch_add(1, Ordering::Relaxed);
-                            if item.replacing_mode.is_some() {
+                            if item.replacing_mode.is_some() || item.split_from.is_some() {
                                 upd_c.fetch_add(1, Ordering::Relaxed);
                             }
                             l_c.fetch_add(item.size, Ordering::Relaxed);
@@ -3256,6 +3300,7 @@ impl DedupStore {
                         let pinned =
                             is_hot_db_name(name_str) || self.no_dedup_filter.matches(&rel_path);
                         let mut replacing_mode = None;
+                        let mut split_from = None;
                         let inode_id = if let Some(p) = prev {
                             if p.kind == KIND_FILE && p.attributes & fs_winfsp::file_info::REPARSE == 0 {
                                 // R3: On recovery from an interrupted import, only re-verify files
@@ -3285,8 +3330,17 @@ impl DedupStore {
                                     logical_done.fetch_add(p.size, Ordering::Relaxed);
                                     continue;
                                 }
-                                replacing_mode = Some(p.storage_mode);
-                                p.inode_id
+                                // Import is a path replacement. Build changed shared files
+                                // under a fresh ID before dropping just this name at commit.
+                                if self.link_format && crate::links::multiple(
+                                    &self.lock_meta(), ws_id, p.inode_id,
+                                )? {
+                                    split_from = Some(p.inode_id);
+                                    next_inode.fetch_add(1, Ordering::Relaxed)
+                                } else {
+                                    replacing_mode = Some(p.storage_mode);
+                                    p.inode_id
+                                }
                             } else {
                                 // Replace a directory or a link without following the old target.
                                 let mut ov = Vec::new();
@@ -3330,6 +3384,7 @@ impl DedupStore {
                                 written_ns,
                                 pinned_overlay: pinned,
                                 replacing_mode,
+                                split_from,
                             })
                             .is_err()
                         {
@@ -4386,6 +4441,9 @@ impl DedupStore {
         };
         let tx = conn.transaction_with_behavior(behavior)?;
         crate::reparse::verify(&tx)?;
+        if self.link_format {
+            crate::links::verify(&tx)?;
+        }
         let mut summary = FsckSummary {
             fixed: fix,
             ..FsckSummary::default()

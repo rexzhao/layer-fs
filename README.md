@@ -107,6 +107,47 @@ dedupfs mounts
 dedupfs umount <mount_point> [--force]
 ```
 
+### Managed file hard links (Windows)
+
+Use these commands on workspace-relative paths. Close all mounts and writers
+for this store before editing links. The first link requires explicit approval
+of the SQLite upgrade. Try it on a separate store first.
+
+```powershell
+dedupfs --store F:\my-store link --upgrade Assets\config.json Shared\config.json
+dedupfs --store F:\my-store link Assets\config.json Third.json
+dedupfs --store F:\my-store links Shared\config.json
+dedupfs --store F:\my-store links --all
+dedupfs --store F:\my-store unlink Third.json
+```
+
+- `--ws <name>` selects one workspace (default `main`). Only regular files
+  qualify. The destination parent must exist and the new name must be free.
+  `links` prints the inode ID and stored path of each name.
+- All names share data and attributes. In-place writes and truncation are
+  visible when opening another name. Replacing a name with a temporary file
+  breaks that name away from the group. Renaming a name keeps it linked.
+  **`unlink` deletes a name, including the last one.** Open file objects
+  retain the data until their final close. Unreferenced pack space is
+  reclaimed through the usual GC process.
+- `clone` preserves link groups inside the independent clone. `cp` creates
+  independent files. Import treats host files as separate names. Changed
+  entries in `import --update` split away from other names.
+- Files appear as regular files. Use the CLI for link management. WinFsp
+  does not expose native hard-link creation or accurate Windows link counts.
+  Its caches and locks are per name. An upgraded store therefore permits one
+  mount at a time, overrides kernel info timeout to zero and keeps Cleanup
+  enabled even with `--fast-read`. While one name has live file objects
+  (including mappings), opening another name returns a sharing violation,
+  even for readers. Close the first before switching names.
+
+`link --upgrade` verifies the namespace and commits the first link and SQLite
+user_version 3 together. The v2 container, database filename, packs and
+overlay layout stay unchanged. Earlier clients reject the database. To restore
+v2 compatibility, first keep only one name per file in **every** workspace.
+With all mounts stopped, run `dedupfs --store F:\my-store links --downgrade`.
+This refuses to discard any shared names.
+
 ### Windows symbolic links and junctions
 
 Both SQLite and resident mounts support file and directory symlinks and directory

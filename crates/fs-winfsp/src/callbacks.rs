@@ -621,27 +621,23 @@ pub unsafe fn set_file_size_shell(
         return NOT_IMPLEMENTED;
     };
     if set_allocation_size {
-        // `SetAllocationSize = TRUE` asks for **reserved space**, not for a length: this store grows on demand, so the truthful answer
-        // is success with the file unchanged. Truncating here would be the lie — it would drop data the caller did not ask to drop.
-        return match adapter.backend().get_info(entry.file_id) {
-            Ok(node) => {
-                if !out.is_null() {
-                    match crate::file_info::file_info(&node) {
-                        Ok(record) => {
-                            // SAFETY: `out` is non-null and the caller guarantees room for `FileInfo`.
-                            if !unsafe { write_file_info(out, record) } {
-                                return OURS_INVALID_PARAMETER;
-                            }
-                            0
-                        }
-                        Err(_) => NOT_IMPLEMENTED,
-                    }
-                } else {
-                    0
-                }
-            }
-            Err(_) => OURS_OBJECT_NAME_NOT_FOUND,
+        // WinFsp SetFileSize: reserving more space preserves EOF, shrinking
+        // allocation below EOF must truncate (including OPEN_IF + allocation 0).
+        let node = match adapter.backend().get_info(entry.file_id) {
+            Ok(node) => node,
+            Err(err) => return crate::error::to_status_of(&err).code() as i32,
         };
+        if new_size >= node.size {
+            let Ok(record) = crate::file_info::file_info(&node) else {
+                return NOT_IMPLEMENTED;
+            };
+            // SAFETY: out was checked above and the caller supplies a FileInfo.
+            return if unsafe { write_file_info(out, record) } {
+                0
+            } else {
+                OURS_INVALID_PARAMETER
+            };
+        }
     }
     if let Err(err) = adapter.backend().set_size(entry.file_id, new_size) {
         // Nothing is written into the caller's buffer on failure: a half-updated record is worse than none.
@@ -1331,9 +1327,12 @@ unsafe fn open_like(
     };
     // Register the handle **after** the record is built: a refused open must not leave a handle behind, and the table is the thing
     // `Cleanup`/`Close` will act on. Coming last also means the earlier refusal paths need no undo.
-    let Ok(handle) = adapter.open_handle(file_id, binding, is_directory) else {
-        OPEN_EXITS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return NOT_IMPLEMENTED;
+    let handle = match adapter.open_handle(file_id, binding, is_directory) {
+        Ok(handle) => handle,
+        Err(err) => {
+            OPEN_EXITS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return crate::error::to_status_of(&err).code() as i32;
+        }
     };
     // The value the OS carries is an **id**, not an address (see `CONTEXTS`).
     let context = acquire_context(EntryContext { file_id, handle }) as usize as *mut c_void;

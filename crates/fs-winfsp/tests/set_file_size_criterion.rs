@@ -167,6 +167,10 @@ impl WorkspaceOps for Shared {
 }
 
 fn run(adapter: &DynAdapter, new_size: u64) -> (i32, FileInfo) {
+    resize(adapter, new_size, false)
+}
+
+fn resize(adapter: &DynAdapter, new_size: u64, allocation: bool) -> (i32, FileInfo) {
     let context = fs_winfsp::callbacks::register_context_for_test(EntryContext {
         file_id: 9,
         handle: fs_winfsp::handles::HandleId::from_raw(1),
@@ -177,11 +181,23 @@ fn run(adapter: &DynAdapter, new_size: u64) -> (i32, FileInfo) {
             Some(adapter),
             context,
             new_size,
-            false,
+            allocation,
             &mut out as *mut FileInfo,
         )
     };
     (status, out)
+}
+
+#[test]
+fn allocation_can_shrink_but_never_extend_eof() {
+    let resizer = Arc::new(Resizer::applying(8192));
+    let adapter = DynAdapter::new(Box::new(Shared(Arc::clone(&resizer))) as DynOps);
+    for (requested, expected) in [(16384, 8192), (4096, 4096), (0, 0)] {
+        let (status, record) = resize(&adapter, requested, true);
+        assert_eq!(status, 0);
+        assert_eq!(record.file_size, expected);
+    }
+    assert_eq!(resizer.calls.load(Ordering::Relaxed), 2);
 }
 
 #[test]

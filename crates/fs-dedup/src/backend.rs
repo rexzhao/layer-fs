@@ -437,6 +437,94 @@ fn reconcile_overlay_sizes(conn: &mut Connection, store: &DedupStore, ws_id: u64
 }
 
 impl DedupWorkspaceBackend {
+    fn unlink_name(&self, parent: u64, name: &[u8], expected_id: u64, open: bool) -> OpsResult<()> {
+        let _lock = self.store.lock_inode(self.ws_id, expected_id);
+        let mut conn = self.store.lock_meta();
+        let folded = fold_bytes(name);
+        let Some((child_id, kind, _)) = self.lookup_child_db(&conn, parent, &folded)? else {
+            let still_live = load_inode(&conn, self.ws_id, expected_id)
+                .map_err(map_err)?
+                .is_some();
+            return if still_live {
+                Err(OpsError::NotFound)
+            } else {
+                Ok(())
+            };
+        };
+        if child_id != expected_id {
+            return Err(OpsError::InvalidRecord(format!(
+                "stale identity for remove_at: expected {expected_id}, found {child_id}"
+            )));
+        }
+        if kind == KIND_DIR {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT 1 FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 LIMIT 1",
+                )
+                .map_err(map_sql)?;
+            let has_child: Option<i64> = stmt
+                .query_row(params![self.ws_id as i64, child_id as i64], |r| r.get(0))
+                .optional()
+                .map_err(map_sql)?;
+            if has_child.is_some() {
+                return Err(OpsError::NotEmpty);
+            }
+        }
+        let ts = now_ns();
+        let tx = begin_write_tx(&mut conn).map_err(map_sql)?;
+        execute_cached(
+            &tx,
+            "DELETE FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 AND folded_name = ?3",
+            params![self.ws_id as i64, parent as i64, folded.as_slice()],
+        )
+        .map_err(map_sql)?;
+        if self.store.link_format && kind == KIND_FILE {
+            let named = crate::links::linked(&tx, self.ws_id, child_id).map_err(map_sql)?;
+            if named || open {
+                if !named {
+                    tx.execute(
+                        "INSERT INTO pending_unlinks VALUES (?,?)",
+                        [self.ws_id as i64, child_id as i64],
+                    )
+                    .map_err(map_sql)?;
+                }
+                self.touch_dir_tx(&tx, parent, ts)?;
+                tx.commit().map_err(map_sql)?;
+                self.touch_dir_cache(parent, ts);
+                self.invalidate_dentry(parent, &folded);
+                return Ok(());
+            }
+        }
+        let old_row = load_inode(&tx, self.ws_id, child_id)
+            .map_err(map_err)?
+            .ok_or(OpsError::NotFound)?;
+
+        let deleted_chunks =
+            if old_row.storage_mode == STORAGE_CHUNKS && !old_row.manifest.is_empty() {
+                release_manifest_chunks(&tx, &old_row.manifest).map_err(map_err)?
+            } else {
+                Vec::new()
+            };
+        execute_cached(
+            &tx,
+            "DELETE FROM inodes WHERE ws_id = ?1 AND inode_id = ?2",
+            params![self.ws_id as i64, child_id as i64],
+        )
+        .map_err(map_sql)?;
+        self.touch_dir_tx(&tx, parent, ts)?;
+        tx.commit().map_err(map_sql)?;
+        self.touch_dir_cache(parent, ts);
+        self.store.invalidate_chunk_locs(&deleted_chunks);
+
+        self.invalidate_dentry(parent, &folded);
+        self.clear_dirty(child_id);
+        self.store.invalidate_inode(self.ws_id, child_id);
+        if old_row.storage_mode == STORAGE_OVERLAY {
+            let _ = self.store.overlay().remove_file(self.ws_id, child_id);
+        }
+        Ok(())
+    }
+
     /// Opens `ws_name` in `store` for live WinFsp serving, reconciling any un-flushed overlay
     /// file sizes left over from a prior unclean shutdown and pre-creating the 256 overlay shards.
     pub fn open(store: Arc<DedupStore>, ws_name: &str) -> crate::Result<Self> {
@@ -1639,7 +1727,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         } else {
             let tag = crate::reparse::validate(data, row.kind == KIND_DIR)
                 .ok_or(OpsError::InvalidParameter)?;
-            if row.size != 0 {
+            if row.size != 0 || crate::links::multiple(&tx, self.ws_id, id).map_err(map_sql)? {
                 return Err(OpsError::AccessDenied);
             }
             if row.kind == KIND_DIR
@@ -2466,11 +2554,8 @@ impl WorkspaceOps for DedupWorkspaceBackend {
 
         if let Some((dst_id, dst_kind, _)) = dst_existing {
             if dst_id == src_id {
-                return Ok(RenameOutcome {
-                    file_id: src_id,
-                    binding: (dst_parent, dst_disp),
-                    replaced: None,
-                });
+                // A successful rename would rebind the open source to another link.
+                return Err(OpsError::NameCollision);
             }
             if !replace {
                 return Err(OpsError::NameCollision);
@@ -2499,25 +2584,29 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         let tx = begin_write_tx(&mut conn).map_err(map_sql)?;
         let mut deleted_chunks = Vec::new();
         if let Some(dst_id) = replaced_id {
-            if let Some(old_row) = load_inode(&tx, self.ws_id, dst_id).map_err(map_err)? {
-                if old_row.storage_mode == STORAGE_CHUNKS && !old_row.manifest.is_empty() {
-                    deleted_chunks = release_manifest_chunks(&tx, &old_row.manifest).map_err(map_err)?;
-                } else if old_row.storage_mode == STORAGE_OVERLAY {
-                    replaced_overlay_file = Some(dst_id);
-                }
-            }
             execute_cached(
                 &tx,
                 "DELETE FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 AND folded_name = ?3",
                 params![self.ws_id as i64, dst_parent as i64, dst_fold.as_slice()],
             )
             .map_err(map_sql)?;
-            execute_cached(
-                &tx,
-                "DELETE FROM inodes WHERE ws_id = ?1 AND inode_id = ?2",
-                params![self.ws_id as i64, dst_id as i64],
-            )
-            .map_err(map_sql)?;
+            if self.store.link_format && crate::links::linked(&tx, self.ws_id, dst_id).map_err(map_sql)? {
+                replaced_id = None; // preserve the other names and dirty metadata
+            } else {
+                if let Some(old_row) = load_inode(&tx, self.ws_id, dst_id).map_err(map_err)? {
+                    if old_row.storage_mode == STORAGE_CHUNKS && !old_row.manifest.is_empty() {
+                        deleted_chunks = release_manifest_chunks(&tx, &old_row.manifest).map_err(map_err)?;
+                    } else if old_row.storage_mode == STORAGE_OVERLAY {
+                        replaced_overlay_file = Some(dst_id);
+                    }
+                }
+                execute_cached(
+                    &tx,
+                    "DELETE FROM inodes WHERE ws_id = ?1 AND inode_id = ?2",
+                    params![self.ws_id as i64, dst_id as i64],
+                )
+                .map_err(map_sql)?;
+            }
         }
 
         execute_cached(
@@ -2644,72 +2733,22 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         })
     }
 
+    fn managed_links(&self) -> bool {
+        self.store.link_format
+    }
+
     fn remove_at(&self, parent: u64, name: &[u8], expected_id: u64) -> OpsResult<()> {
-        let _lock = self.store.lock_inode(self.ws_id, expected_id);
-        let mut conn = self.store.lock_meta();
-        let folded = fold_bytes(name);
-        let Some((child_id, kind, _)) = self.lookup_child_db(&conn, parent, &folded)? else {
-            let still_live = load_inode(&conn, self.ws_id, expected_id)
-                .map_err(map_err)?
-                .is_some();
-            return if still_live {
-                Err(OpsError::NotFound)
-            } else {
-                Ok(())
-            };
-        };
-        if child_id != expected_id {
-            return Err(OpsError::InvalidRecord(format!(
-                "stale identity for remove_at: expected {expected_id}, found {child_id}"
-            )));
-        }
-        if kind == KIND_DIR {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT 1 FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 LIMIT 1",
-                )
-                .map_err(map_sql)?;
-            let has_child: Option<i64> = stmt
-                .query_row(params![self.ws_id as i64, child_id as i64], |r| r.get(0))
-                .optional()
-                .map_err(map_sql)?;
-            if has_child.is_some() {
-                return Err(OpsError::NotEmpty);
-            }
-        }
-        let old_row = load_inode(&conn, self.ws_id, child_id)
-            .map_err(map_err)?
-            .ok_or(OpsError::NotFound)?;
+        self.unlink_name(parent, name, expected_id, false)
+    }
 
-        let ts = now_ns();
-        let tx = begin_write_tx(&mut conn).map_err(map_sql)?;
-        let deleted_chunks = if old_row.storage_mode == STORAGE_CHUNKS && !old_row.manifest.is_empty() {
-            release_manifest_chunks(&tx, &old_row.manifest).map_err(map_err)?
-        } else {
-            Vec::new()
-        };
-        execute_cached(
-            &tx,
-            "DELETE FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 AND folded_name = ?3",
-            params![self.ws_id as i64, parent as i64, folded.as_slice()],
-        )
-        .map_err(map_sql)?;
-        execute_cached(
-            &tx,
-            "DELETE FROM inodes WHERE ws_id = ?1 AND inode_id = ?2",
-            params![self.ws_id as i64, child_id as i64],
-        )
-        .map_err(map_sql)?;
-        self.touch_dir_tx(&tx, parent, ts)?;
-        tx.commit().map_err(map_sql)?;
-        self.touch_dir_cache(parent, ts);
-        self.store.invalidate_chunk_locs(&deleted_chunks);
+    fn unlink_open(&self, parent: u64, name: &[u8], id: u64) -> OpsResult<()> {
+        self.unlink_name(parent, name, id, true)
+    }
 
-        self.invalidate_dentry(parent, &folded);
-        self.clear_dirty(child_id);
-        self.store.invalidate_inode(self.ws_id, child_id);
-        if old_row.storage_mode == STORAGE_OVERLAY {
-            let _ = self.store.overlay().remove_file(self.ws_id, child_id);
+    fn finish_unlink(&self, id: u64) -> OpsResult<()> {
+        let _lock = self.store.lock_inode(self.ws_id, id);
+        if crate::links::reap(&self.store, self.ws_id, id).map_err(map_err)? {
+            self.clear_dirty(id);
         }
         Ok(())
     }
@@ -3535,20 +3574,39 @@ impl DedupWorkspaceBackend {
             )));
         }
 
+        let dir_inodes: Vec<_> = nodes.iter().filter(|n| n.kind == KIND_DIR)
+            .map(|n| n.inode_id).collect();
+        tx.execute(
+            "DELETE FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 AND folded_name = ?3",
+            params![self.ws_id as i64, parent_id as i64, target_folded.as_slice()],
+        )?;
+
+        {
+            let mut del_dentry_stmt =
+                tx.prepare_cached("DELETE FROM dentries WHERE ws_id = ?1 AND parent_id = ?2")?;
+            for &dir_id in &dir_inodes {
+                del_dentry_stmt.execute(params![self.ws_id as i64, dir_id as i64])?;
+            }
+        }
+
         let mut summary = RemoveSummary::default();
         let mut chunk_decs: HashMap<Hash32, u64> = HashMap::new();
-        let mut dir_inodes: Vec<u64> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut overlay_inodes: Vec<u64> = Vec::new();
         let mut all_inodes: Vec<u64> = Vec::with_capacity(nodes.len());
 
         for n in &nodes {
-            all_inodes.push(n.inode_id);
             if n.kind == KIND_DIR {
                 summary.dirs += 1;
-                dir_inodes.push(n.inode_id);
+                all_inodes.push(n.inode_id);
             } else {
                 summary.files += 1;
                 summary.bytes = summary.bytes.saturating_add(n.size);
+                if self.store.link_format && (!seen.insert(n.inode_id)
+                    || crate::links::linked(&tx, self.ws_id, n.inode_id)?) {
+                    continue;
+                }
+                all_inodes.push(n.inode_id);
                 if n.storage_mode == STORAGE_OVERLAY {
                     summary.overlay_files += 1;
                     summary.overlay_bytes = summary.overlay_bytes.saturating_add(n.size);
@@ -3571,19 +3629,6 @@ impl DedupWorkspaceBackend {
             }
         }
         summary.released_chunks = deleted_chunks.len() as u64;
-
-        tx.execute(
-            "DELETE FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 AND folded_name = ?3",
-            params![self.ws_id as i64, parent_id as i64, target_folded.as_slice()],
-        )?;
-
-        {
-            let mut del_dentry_stmt =
-                tx.prepare_cached("DELETE FROM dentries WHERE ws_id = ?1 AND parent_id = ?2")?;
-            for &dir_id in &dir_inodes {
-                del_dentry_stmt.execute(params![self.ws_id as i64, dir_id as i64])?;
-            }
-        }
 
         {
             let mut del_inode_stmt =

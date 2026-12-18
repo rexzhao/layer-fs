@@ -312,6 +312,11 @@ impl VolumeParams {
         self.or_u32(36, POST_CLEANUP_WHEN_MODIFIED_ONLY);
     }
 
+    /// WinFsp FlushAndPurgeOnCleanup removes inactive mapped pages from standby.
+    pub fn set_flush_and_purge_on_cleanup(&mut self) {
+        self.or_u32(36, 1 << 14);
+    }
+
     /// `PassQueryDirectoryFileName:1` (`fsctl.h:220`, bit 13 at offset 36): tells WinFsp to call
     /// `GetDirInfoByName` (slot 24) for single-file `FindFirstFile` lookups instead of enumerating
     /// the entire parent directory via `ReadDirectory`.
