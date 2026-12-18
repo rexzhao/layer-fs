@@ -297,6 +297,7 @@ mod platform {
         file_context: *mut c_void,
         file_info: *mut c_void,
     ) -> i32 {
+        let _timer = crate::profile::FILE_INFO.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: `file_context` is the `EntryContext` this frontend allocated, and `file_info` is WinFsp's output buffer.
         unsafe {
@@ -341,6 +342,7 @@ mod platform {
         length: u32,
         bytes_transferred: *mut u32,
     ) -> i32 {
+        let _timer = crate::profile::READ_DIRECTORY.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: WinFsp's contract — `file_context` is ours, `buffer` is valid for `length` bytes, `marker` is NUL-terminated
         // and `bytes_transferred` is writable.
@@ -363,6 +365,7 @@ mod platform {
         file_name: *const u16,
         dir_info_out: *mut c_void,
     ) -> i32 {
+        let _timer = crate::profile::GET_DIR_INFO_BY_NAME.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: WinFsp's contract — `file_context` is ours, `file_name` is NUL-terminated, and
         // `dir_info_out` is WinFsp's `FSP_FSCTL_DIR_INFO` + `MAX_PATH` output buffer.
@@ -387,6 +390,7 @@ mod platform {
         context_out: *mut *mut c_void,
         info_out: *mut crate::abi::FileInfo,
     ) -> i32 {
+        let _timer = crate::profile::OPEN.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // A cached write can complete in Windows before the Write callback runs.
         // Refuse writable opens, including DELETE_ON_CLOSE, at handle creation.
@@ -425,6 +429,7 @@ mod platform {
         context_out: *mut *mut c_void,
         info_out: *mut crate::abi::FileInfo,
     ) -> i32 {
+        let _timer = crate::profile::CREATE.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: WinFsp passes an `FSP_FSCTL_OPEN_FILE_INFO*` typed as `FSP_FSCTL_FILE_INFO*` (`winfsp.h:1500`).
         unsafe {
@@ -526,6 +531,7 @@ mod platform {
         length: u32,
         bytes_transferred: *mut u32,
     ) -> i32 {
+        let _timer = crate::profile::READ.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: WinFsp's contract for this callback.
         unsafe {
@@ -558,6 +564,7 @@ mod platform {
         change_time: u64,
         info_out: *mut crate::abi::FileInfo,
     ) -> i32 {
+        let _timer = crate::profile::SET_BASIC_INFO.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: WinFsp's contract for this callback.
         unsafe {
@@ -598,6 +605,7 @@ mod platform {
         new_name: *const u16,
         replace_if_exists: u8,
     ) -> i32 {
+        let _timer = crate::profile::RENAME.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: WinFsp's contract for this callback.
         unsafe {
@@ -616,6 +624,7 @@ mod platform {
         file_context: *mut c_void,
         file_info: *mut crate::abi::FileInfo,
     ) -> i32 {
+        let _timer = crate::profile::FLUSH.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: WinFsp's contract — `file_context` is null (volume flush) or ours, and
         // `file_info` (when non-null) is writable for `size_of::<FileInfo>()` bytes.
@@ -627,6 +636,7 @@ mod platform {
         file_system: *mut c_void,
         file_context: *mut c_void,
     ) {
+        let _timer = crate::profile::CLOSE.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: the context came from `open_like`, and WinFsp calls `Close` once per open.
         unsafe { crate::callbacks::close_shell(adapter.as_deref(), file_context) }
@@ -639,6 +649,7 @@ mod platform {
         _file_name: *const u16,
         flags: u32,
     ) -> i32 {
+        let _timer = crate::profile::CLEANUP.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: WinFsp's contract for this callback.
         unsafe {
@@ -659,6 +670,7 @@ mod platform {
         descriptor_out: *mut c_void,
         descriptor_size_out: *mut usize,
     ) -> i32 {
+        let _timer = crate::profile::SECURITY_BY_NAME.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: WinFsp's contract for this callback.
         unsafe {

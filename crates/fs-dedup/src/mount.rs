@@ -166,6 +166,8 @@ impl Maintenance {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callbacks: Option<std::collections::BTreeMap<String, [u64; 3]>>,
     pub uptime_secs: u64,
     pub open_files: usize,
     pub open_dirs: usize,
@@ -894,6 +896,9 @@ fn run_mount_inner(
     let stop_pair = Arc::new((Mutex::new(false), Condvar::new()));
     let stop_flag = Arc::new(AtomicBool::new(false));
 
+    if std::env::var("DEDUPFS_PROFILE_IO").as_deref() == Ok("1") {
+        fs_winfsp::profile::enable();
+    }
     let use_net = opts.net || opts.unc_prefix.is_some() || is_unc_mount(mount_point);
     let (winfsp_mount_point, winfsp_opts, symlink_target): (PathBuf, WinFspMountOptions, Option<PathBuf>) =
         if use_net {
@@ -1588,6 +1593,7 @@ pub(crate) mod win_pipe {
                     let (dirty_inodes, dirty_logical_bytes) = backend.dirty_stats();
                     let wal = store.root().join(format!("{}-wal", crate::meta::META_FILE));
                     let stats = RuntimeStats {
+                        callbacks: fs_winfsp::profile::snapshot(),
                         uptime_secs: started.elapsed().as_secs(),
                         open_files,
                         open_dirs,
