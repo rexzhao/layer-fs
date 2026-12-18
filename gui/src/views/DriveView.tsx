@@ -190,7 +190,7 @@ export function DriveView({
                 {activeMount ? (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                    已挂载 · {activeMount.mount_point}
+                    已挂载 · {activeMount.mount_point} · {activeMount.meta_mode === "resident" ? "常驻" : "SQLite"}
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600">
@@ -200,6 +200,15 @@ export function DriveView({
                 )}
               </div>
               <div className="text-xs text-slate-500 font-mono truncate">{store.path}</div>
+              {activeMount?.resident && (
+                <div className="text-xs text-slate-500 mt-1">
+                  加载 {fmtNum(activeMount.resident.inodes)} 个节点用时 {activeMount.resident.load_ms} ms
+                  {" · "}索引 {fmtBytes(activeMount.resident.index_bytes)} · 名称缓存 {fmtBytes(activeMount.resident.name_bytes)}
+                  <br />
+                  命中 {fmtNum(activeMount.resident.hits)} · 回退 {fmtNum(activeMount.resident.fallbacks)}
+                  {" · "}失效节点 {fmtNum(activeMount.resident.invalid_inodes)} · 目录 {fmtNum(activeMount.resident.invalid_dirs)} · 块 {fmtNum(activeMount.resident.invalid_chunks)}
+                </div>
+              )}
             </div>
           </div>
 
@@ -259,7 +268,9 @@ export function DriveView({
                   ) : (
                     <Power className="w-3.5 h-3.5" />
                   )}
-                  {mounting ? "挂载中..." : "挂载虚拟盘"}
+                  {mounting
+                    ? store.mountPrefs.metaMode === "resident" ? "正在加载索引…" : "挂载中..."
+                    : store.mountPrefs.metaMode === "resident" ? "常驻挂载" : "挂载虚拟盘"}
                 </button>
               </>
             )}

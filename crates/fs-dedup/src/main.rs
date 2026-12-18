@@ -97,7 +97,8 @@ fn print_help() {
            dedupfs dedup [ws] [--idle 0]\n  \
            dedupfs gc [--threshold 30]\n  \
            dedupfs fsck [--fix] [--verify-packs] [--verify-stats]\n  \
-           dedupfs mount [ws] <mount_point> [-d|--daemon] [--net] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--fast-read]  (default ws: `main`)\n  \
+           dedupfs mounts  (active mounts and resident metadata statistics)\n  \
+           dedupfs mount [ws] <mount_point> [-d|--daemon] [--net] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--meta-mode sqlite|resident] [--fast-read]  (default ws: `main`)\n  \
            dedupfs umount <mount_point> [--force]"
     );
 }
@@ -925,8 +926,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .into());
             }
         }
+        "mounts" => {
+            println!("{}", serde_json::to_string_pretty(&fs_dedup::list_active_mounts())?);
+        }
         "mount" => {
             let mut opts = MountOptions {
+                meta_mode: Default::default(),
                 cache_bytes: DEFAULT_CACHE_BYTES,
                 dedup_interval_secs: 60,
                 dedup_idle_secs: 30,
@@ -947,6 +952,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "--net" => {
                         opts.net = true;
                         i += 1;
+                    }
+                    "--meta-mode" => {
+                        opts.meta_mode = args.get(i + 1).ok_or("--meta-mode requires sqlite or resident")?.parse()?;
+                        i += 2;
                     }
                     "--fast-read" => {
                         opts.info_timeout_ms = u32::MAX;
@@ -1003,16 +1012,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if pos.len() != 1 && pos.len() != 2 {
                 return Err(
-                    "usage: dedupfs [--store <dir>] mount [ws] <mount_point> [-d|--daemon] [--net] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--fast-read] [--post-cleanup-modified-only]"
+                    "usage: dedupfs [--store <dir>] mount [ws] <mount_point> [-d|--daemon] [--net] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--meta-mode sqlite|resident] [--fast-read] [--post-cleanup-modified-only]"
                         .into(),
                 );
             }
             let store_dir = discover_store(explicit_store.as_deref())?;
             let (ws, mount_point) = if pos.len() == 1 {
-                let resolved = {
-                    let store = DedupStore::open(&store_dir)?;
-                    store.ensure_default_workspace()?
-                };
+                let resolved = opts.ensure_workspace(&store_dir)?;
                 (resolved, PathBuf::from(&pos[0]))
             } else {
                 (pos[0].clone(), PathBuf::from(&pos[1]))

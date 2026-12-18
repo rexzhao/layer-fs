@@ -469,6 +469,24 @@ export function SettingsView({
                 </button>
               </div>
 
+              <div className="space-y-1">
+                <label htmlFor="meta-mode" className="block text-xs font-medium text-slate-700">
+                  元数据模式（下次挂载生效）
+                </label>
+                <select
+                  id="meta-mode"
+                  className="rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm"
+                  value={mountPrefs.metaMode}
+                  onChange={(e) => setMountPrefs({ ...mountPrefs, metaMode: e.target.value as MountPrefs["metaMode"] })}
+                >
+                  <option value="sqlite">SQLite 按需读取（默认）</option>
+                  <option value="resident">常驻索引（实验性）</option>
+                </select>
+                <p className="text-xs text-slate-500">
+                  常驻模式会独占整个存储库，挂载时加载索引并额外占用内存。修改过的条目会回到按需读取，重新挂载可重建索引。
+                </p>
+              </div>
+
               <div className="grid grid-cols-3 gap-3">
                 <div className="space-y-1">
                   <label className="block text-xs font-medium text-slate-700">

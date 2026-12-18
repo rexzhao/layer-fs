@@ -13,6 +13,8 @@ pub struct MountPrefs {
     pub dedup_interval_secs: u64,
     pub dedup_idle_secs: u64,
     pub fast_read: bool,
+    #[serde(default)]
+    pub meta_mode: fs_dedup::resident::MetaMode,
 }
 
 impl Default for MountPrefs {
@@ -25,6 +27,7 @@ impl Default for MountPrefs {
             dedup_interval_secs: 60,
             dedup_idle_secs: 30,
             fast_read: false,
+            meta_mode: Default::default(),
         }
     }
 }
@@ -154,4 +157,17 @@ pub fn new_store_id() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("store-{nanos:x}")
+}
+
+#[test]
+fn mount_prefs_legacy_and_resident_roundtrip() {
+    use fs_dedup::resident::MetaMode;
+    let mut old = serde_json::to_value(MountPrefs::default()).unwrap();
+    old.as_object_mut().unwrap().remove("metaMode");
+    let mut prefs: MountPrefs = serde_json::from_value(old).unwrap();
+    assert_eq!(prefs.meta_mode, MetaMode::Sqlite);
+    prefs.meta_mode = MetaMode::Resident;
+    let json = serde_json::to_value(&prefs).unwrap();
+    assert_eq!(json["metaMode"], "resident");
+    assert_eq!(serde_json::from_value::<MountPrefs>(json).unwrap().meta_mode, MetaMode::Resident);
 }

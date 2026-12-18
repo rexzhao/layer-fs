@@ -473,6 +473,7 @@ pub async fn mount_store(
     tauri::async_runtime::spawn_blocking(move || {
         let p = &entry.mount_prefs;
         let opts = MountOptions {
+            meta_mode: p.meta_mode,
             cache_bytes: (p.cache_mb as usize).saturating_mul(1024 * 1024),
             dedup_interval_secs: p.dedup_interval_secs,
             dedup_idle_secs: p.dedup_idle_secs,

@@ -8,6 +8,7 @@ export interface MountPrefs {
   dedupIntervalSecs: number;
   dedupIdleSecs: number;
   fastRead: boolean;
+  metaMode: "sqlite" | "resident";
 }
 
 export interface StoreEntry {
@@ -25,6 +26,18 @@ export interface AppConfig {
 }
 
 export interface ActiveMountInfo {
+  meta_mode: MountPrefs["metaMode"];
+  resident: {
+    inodes: number;
+    index_bytes: number;
+    name_bytes: number;
+    invalid_inodes: number;
+    invalid_dirs: number;
+    invalid_chunks: number;
+    hits: number;
+    fallbacks: number;
+    load_ms: number;
+  } | null;
   pid: number;
   store: string;
   workspace: string;

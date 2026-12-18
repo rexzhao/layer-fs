@@ -57,21 +57,8 @@ impl Content {
             }
             return Ok(len);
         }
-        // Jump to the preceding 64-chunk boundary for positional reads on long manifests.
-        let (start, mut cursor) = if node.chunk_count as usize > STRIDE {
-            let offsets = &index.offsets[&id];
-            let n = offsets.partition_point(|&b| b <= offset);
-            (n * STRIDE, if n == 0 { 0 } else { offsets[n - 1] })
-        } else {
-            (0, 0)
-        };
         let mut done = 0;
-        for entry in index.manifest(id).unwrap().skip(start) {
-            let within = offset.saturating_sub(cursor);
-            cursor += u64::from(entry.raw_len);
-            if cursor <= offset {
-                continue;
-            }
+        for (entry, within) in index.slices(id, node, offset) {
             let chunk = index.chunk(entry.id).unwrap(); // validated by load_inodes
             if chunk.corrupt {
                 return Err(Error::Corrupt("chunk marked corrupt".into()));
@@ -89,5 +76,34 @@ impl Content {
             }
         }
         Err(Error::Corrupt("incomplete manifest".into()))
+    }
+}
+
+impl ResidentIndex {
+    pub(super) fn slices(
+        &self,
+        id: u64,
+        node: &super::Inode,
+        offset: u64,
+    ) -> impl Iterator<Item = (crate::meta::ChunkRef, u64)> + '_ {
+        // Jump to the preceding 64-chunk boundary for positional reads on long manifests.
+        let (start, mut cursor) = if node.chunk_count as usize > STRIDE {
+            let offsets = &self.offsets[&id];
+            let n = offsets.partition_point(|&b| b <= offset);
+            (n * STRIDE, if n == 0 { 0 } else { offsets[n - 1] })
+        } else {
+            (0, 0)
+        };
+        self.manifest(id)
+            .unwrap()
+            .skip(start)
+            .filter_map(move |entry| {
+                let within = offset.saturating_sub(cursor);
+                cursor += u64::from(entry.raw_len);
+                if cursor <= offset {
+                    return None;
+                }
+                Some((entry, within))
+            })
     }
 }

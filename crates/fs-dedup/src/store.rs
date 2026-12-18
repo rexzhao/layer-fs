@@ -527,6 +527,8 @@ pub struct DedupStore {
     inode_locks: Vec<RwLock<()>>,
     chunk_loc_cache: Vec<ChunkLocCacheShard>,
     inode_cache: Vec<InodeCacheShard>,
+    pub(crate) resident: bool,
+    _writer_guard: std::fs::File,
 }
 
 impl DedupStore {
@@ -562,12 +564,21 @@ impl DedupStore {
 
     /// Opens an existing dedup store with a custom decoded chunk cache size.
     pub fn open_with_cache(dir: impl AsRef<Path>, cache_bytes: usize) -> Result<Arc<Self>> {
+        Self::open_for_mount(dir, cache_bytes, false)
+    }
+
+    pub(crate) fn open_for_mount(
+        dir: impl AsRef<Path>,
+        cache_bytes: usize,
+        resident: bool,
+    ) -> Result<Arc<Self>> {
         let root = crate::meta::normalize_local_path(
             &fs::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf()),
         );
         let config = Self::read_config(&root)?;
         let meta_path = root.join(crate::meta::META_FILE);
-        let conn = open_meta_connection(&meta_path)?;
+        let guard = crate::meta::writer_guard(&root, resident)?;
+        let conn = crate::meta::open_guarded_connection(&meta_path)?;
         let next_id = next_pack_id(&conn)?;
         let packs = PackStore::open(
             root.join("packs"),
@@ -596,6 +607,8 @@ impl DedupStore {
             inode_locks,
             chunk_loc_cache,
             inode_cache,
+            resident,
+            _writer_guard: guard,
         });
         // Recover any durable `pending_chunk_releases` / interrupted-import unsealed pack scrub
         // when idle. Log & defer transient I/O errors (e.g. another process holding a pack file
@@ -616,6 +629,7 @@ impl DedupStore {
         );
         let config_path = root.join("store.json");
         let mut config = Self::read_config(&root)?;
+        let _guard = crate::meta::writer_guard(&root, false)?;
         open_readonly_meta_connection(&root.join(crate::meta::META_FILE))?;
         crate::migrate::before_write(&root)?;
         mutate(&mut config);
@@ -975,6 +989,9 @@ impl DedupStore {
         record_json: &str,
     ) -> Result<MountLivenessGuard> {
         let _pack_guard = self.acquire_pack_lock_only_with_timeout(Duration::from_secs(10))?;
+        if self.resident && crate::mount::has_active_mount_lock(&self.root).is_some() {
+            return Err(Error::Other("another mount is active".into()));
+        }
         let mounts_dir = self.root.join("mounts");
         fs::create_dir_all(&mounts_dir)?;
         let lock_path = mounts_dir.join(format!("mount-{}-{mount_key}.lock", std::process::id()));

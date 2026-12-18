@@ -315,6 +315,7 @@ impl DirtyInode {
 /// so foreground WinFsp mutations never contend on SQLite file write locks with background
 /// `dedup_workspace` or `checkpoint_wal`.
 pub struct DedupWorkspaceBackend {
+    resident: Option<Arc<crate::resident::LiveIndex>>,
     store: Arc<DedupStore>,
     ws_id: u64,
     ws_name: String,
@@ -438,6 +439,24 @@ impl DedupWorkspaceBackend {
     /// Opens `ws_name` in `store` for live WinFsp serving, reconciling any un-flushed overlay
     /// file sizes left over from a prior unclean shutdown and pre-creating the 256 overlay shards.
     pub fn open(store: Arc<DedupStore>, ws_name: &str) -> crate::Result<Self> {
+        if store.resident {
+            return Err(Error::InvalidInput("resident store already in use".into()));
+        }
+        Self::open_mounted(store, ws_name)
+    }
+
+    pub(crate) fn open_mounted(store: Arc<DedupStore>, ws_name: &str) -> crate::Result<Self> {
+        let mut backend = Self::recover(store, ws_name)?;
+        if backend.store.resident {
+            let index = crate::resident::ResidentIndex::load(backend.store.root(), ws_name)?;
+            let live = Arc::new(crate::resident::LiveIndex::new(index));
+            live.attach(&backend.store.lock_meta())?;
+            backend.resident = Some(live);
+        }
+        Ok(backend)
+    }
+
+    fn recover(store: Arc<DedupStore>, ws_name: &str) -> crate::Result<Self> {
         let (ws_id, start_inode) = {
             let mut conn = store.lock_meta();
             // Disable foreground WAL auto-checkpoint on the shared write connection so dispatcher
@@ -483,6 +502,7 @@ impl DedupWorkspaceBackend {
             store,
             ws_id,
             ws_name: ws_name.to_owned(),
+            resident: None,
             ro_pool,
             checkpoint_conn: Mutex::new(None),
             checkpoint_ticks: AtomicU64::new(0),
@@ -493,6 +513,29 @@ impl DedupWorkspaceBackend {
             next_inode: AtomicU64::new(start_inode),
             reserved_inode_end: AtomicU64::new(start_inode),
         })
+    }
+
+    /// Open an exclusively owned store and load this workspace after crash recovery.
+    pub fn open_resident(root: &std::path::Path, ws: &str, cache: usize) -> crate::Result<Self> {
+        Self::open_mounted(DedupStore::open_for_mount(root, cache, true)?, ws)
+    }
+
+    pub fn resident_stats(&self) -> Option<crate::resident::ResidentStats> {
+        self.resident.as_ref().map(|r| r.stats())
+    }
+
+    fn resident_dir(&self, id: u64) -> Option<&crate::resident::LiveIndex> {
+        self.resident.as_deref().filter(|r| r.directory(id))
+    }
+
+    fn read_info(&self, db: &mut DbConn<'_>, id: u64, manifest: bool) -> OpsResult<NodeInfo> {
+        if let Some(info) = self.resident.as_ref().and_then(|r| r.info(id)) {
+            return Ok(info);
+        }
+        let row = self
+            .load_inode_cached(db, id, manifest)?
+            .ok_or(OpsError::NotFound)?;
+        Ok(cached_to_node_info(&row))
     }
 
     pub fn ws_id(&self) -> u64 {
@@ -639,7 +682,7 @@ impl DedupWorkspaceBackend {
         parent_id: u64,
         folded: &[u8],
     ) -> OpsResult<Option<DentryVal>> {
-        self.lookup_child_map(db, parent_id, folded, Clone::clone)
+        self.lookup_child_map(db, parent_id, folded, |id, kind, name| (id, kind, name.to_vec()))
     }
 
     // Project under the read lock; directory walks and Stat need no owned display name.
@@ -648,8 +691,15 @@ impl DedupWorkspaceBackend {
         db: &mut DbConn<'_>,
         parent_id: u64,
         folded: &[u8],
-        project: impl FnOnce(&DentryVal) -> T,
+        project: impl FnOnce(u64, u8, &[u8]) -> T,
     ) -> OpsResult<Option<T>> {
+        if matches!(db, DbConn::Lazy { .. }) {
+            if let Some(r) = self.resident_dir(parent_id) {
+                return Ok(r
+                    .lookup(parent_id, folded)
+                    .map(|(id, kind, name)| project(id, kind, name)));
+            }
+        }
         let (start_dir_gen, start_shard_gen) = {
             let guard = self.dentry_shard(parent_id).read().unwrap();
             if let Some(dir) = guard.get(parent_id) {
@@ -657,7 +707,7 @@ impl DedupWorkspaceBackend {
                     dir.referenced.store(true, Ordering::Relaxed);
                 }
                 if let Some(hit) = dir.entries.get(folded) {
-                    return Ok(Some(project(hit)));
+                    return Ok(Some(project(hit.0, hit.1, &hit.2)));
                 }
                 if dir.complete {
                     return Ok(None);
@@ -671,7 +721,7 @@ impl DedupWorkspaceBackend {
         let Some(val) = self.lookup_child_db(conn, parent_id, folded)? else {
             return Ok(None);
         };
-        let result = project(&val);
+        let result = project(val.0, val.1, &val.2);
         self.cache_dentry_if_unchanged(parent_id, folded.to_vec(), val, start_dir_gen, start_shard_gen);
         Ok(Some(result))
     }
@@ -1016,12 +1066,12 @@ impl DedupWorkspaceBackend {
         let mut cur = ROOT_INODE;
         for part in parts {
             let (id, kind) = self
-                .lookup_child_map(db, cur, part, |(id, kind, stored)| {
+                .lookup_child_map(db, cur, part, |id, kind, stored| {
                     if let Some(prefix) = &mut canonical {
                         prefix.push('\\');
                         prefix.push_str(&String::from_utf8_lossy(stored));
                     }
-                    (*id, *kind)
+                    (id, kind)
                 })?
                 .ok_or(OpsError::NotFound)?;
             if kind != KIND_DIR {
@@ -1209,6 +1259,18 @@ impl DedupWorkspaceBackend {
         folded_order: bool,
         project: impl Fn(&[u8]) -> T,
     ) -> OpsResult<Vec<(T, u8, NodeInfo)>> {
+        if let Some(r) = self.resident_dir(dir_id) {
+            // A rename can invalidate the parent while we fetch changed children.
+            // Discard the whole listing in that case, including any transient error.
+            let items = r.children(dir_id).map(|(id, name)| {
+                let info = self.get_info(id)?;
+                let kind = if info.kind == Kind::Directory { KIND_DIR } else { KIND_FILE };
+                Ok((project(name), kind, info))
+            }).collect();
+            if r.directory(dir_id) {
+                return items;
+            }
+        }
         // Fast zero-SQLite path: if `dir_id` is already marked `complete = true` in `dentry_cache`
         // AND every child hits `inode_cache`, serve the entire directory listing directly from RAM
         // without touching SQLite or acquiring any write locks!
@@ -1384,6 +1446,9 @@ impl DedupWorkspaceBackend {
         bytes: &[u8],
     ) -> OpsResult<(u64, usize, NodeInfo)> {
         let _lock = self.store.lock_inode(self.ws_id, file_id);
+        if let Some(r) = &self.resident {
+            r.invalidate(file_id);
+        }
         let mut copy_on_write = None;
         let mut updated = match self.store.get_cached_inode(self.ws_id, file_id) {
             Some(hit) if hit.storage_mode == STORAGE_OVERLAY => (*hit).clone(),
@@ -1537,10 +1602,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             if kind == KIND_DIR {
                 return Err(OpsError::NotADirectory);
             }
-            let row = self
-                .load_inode_cached(&mut db, child_id, true)?
-                .ok_or(OpsError::NotFound)?;
-            let info = cached_to_node_info(&row);
+            let info = self.read_info(&mut db, child_id, true)?;
             return Ok(OpenOutcome {
                 file_id: info.file_id,
                 kind: info.kind,
@@ -1796,7 +1858,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             return Ok(ROOT_INODE);
         };
         let Some((child_id, kind)) =
-            self.lookup_child_map(&mut db, parent_id, leaf_fold, |v| (v.0, v.1))?
+            self.lookup_child_map(&mut db, parent_id, leaf_fold, |id, kind, _| (id, kind))?
         else {
             return Err(OpsError::NotFound);
         };
@@ -1843,8 +1905,27 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         // Phase 1: Resolve inode metadata and (if chunk-backed) overlapping chunk locations
         // using the concurrent RO SQLite pool + RAM caches + O(log N) binary search.
         // Release ALL DB & inode locks BEFORE any `.pack` disk read or Zstd/LZ4 decompression!
-        let plan = {
+        let plan = 'plan: {
             let _lock = self.store.lock_inode_read(self.ws_id, file_id);
+            if let Some(r) = &self.resident {
+                if let Some(node) = r.inode(file_id) {
+                    if node.kind == KIND_DIR {
+                        return Err(OpsError::IsADirectory);
+                    }
+                    let n = node.size.saturating_sub(offset).min(dst.len() as u64) as usize;
+                    if n == 0 {
+                        return Ok(0);
+                    }
+                    if node.storage_mode == STORAGE_OVERLAY {
+                        return self.store.overlay()
+                            .read_into_known_len(self.ws_id, file_id, Some(node.size), offset, dst)
+                            .map_err(map_err);
+                    }
+                    if let Some(spans) = r.spans(file_id, node, offset, n) {
+                        break 'plan (n, spans);
+                    }
+                }
+            }
             let mut ro_conn: Option<RoConnGuard<'_>> = None;
             let cached = match self.store.get_cached_inode(self.ws_id, file_id) {
                 Some(hit) if hit.kind == KIND_DIR => return Err(OpsError::IsADirectory),
@@ -1996,6 +2077,9 @@ impl WorkspaceOps for DedupWorkspaceBackend {
 
     fn set_size(&self, file_id: u64, len: u64) -> OpsResult<()> {
         let _lock = self.store.lock_inode(self.ws_id, file_id);
+        if let Some(r) = &self.resident {
+            r.invalidate(file_id);
+        }
 
         // Fast path: already-cached `STORAGE_OVERLAY` file -> resize local sparse overlay and
         // buffer `(size, ts)` in `dirty_inodes` with ZERO SQLite queries or write transactions
@@ -2143,6 +2227,9 @@ impl WorkspaceOps for DedupWorkspaceBackend {
     }
 
     fn is_dir_empty(&self, dir_id: u64) -> OpsResult<bool> {
+        if let Some(r) = self.resident_dir(dir_id) {
+            return Ok(r.children(dir_id).len() == 0);
+        }
         {
             let guard = self.dentry_shard(dir_id).read().unwrap();
             if let Some(dir) = guard.get(dir_id) {
@@ -2169,10 +2256,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
 
     fn get_info(&self, file_id: u64) -> OpsResult<NodeInfo> {
         let mut db = DbConn::lazy(&self.ro_pool);
-        let row = self
-            .load_inode_cached(&mut db, file_id, false)?
-            .ok_or(OpsError::NotFound)?;
-        Ok(cached_to_node_info(&row))
+        self.read_info(&mut db, file_id, false)
     }
 
     fn set_times(
@@ -2197,6 +2281,9 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             validate_attributes(attrs.0).map_err(|_| OpsError::InvalidParameter)?;
         }
         let _lock = self.store.lock_inode(self.ws_id, file_id);
+        if let Some(r) = &self.resident {
+            r.invalidate(file_id);
+        }
         let mut db = DbConn::lazy(&self.ro_pool);
         let prev = self
             .load_inode_cached(&mut db, file_id, false)?
@@ -2588,7 +2675,9 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         const WAL_TRUNCATE_THRESHOLD_FRAMES: i64 = 16_384; // 64 MiB of 4 KiB pages
         let mut slot = self.checkpoint_conn.lock().unwrap();
         if slot.is_none() {
-            let conn = self.store.open_conn().map_err(map_err)?;
+            let conn = crate::meta::open_guarded_connection(
+                &self.store.root().join(crate::meta::META_FILE),
+            ).map_err(map_err)?;
             let _ = conn.busy_timeout(std::time::Duration::from_millis(20));
             let _ = conn.execute_batch(
                 "PRAGMA wal_autocheckpoint = 0;\
@@ -2648,17 +2737,14 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         let child_id = match self.walk_parent(&mut db, path, None)? {
             None => ROOT_INODE,
             Some((parent_id, _, leaf_fold)) => {
-                let Some(cid) = self.lookup_child_map(&mut db, parent_id, leaf_fold, |v| v.0)?
+                let Some(cid) = self.lookup_child_map(&mut db, parent_id, leaf_fold, |id, _, _| id)?
                 else {
                     return Err(OpsError::NotFound);
                 };
                 cid
             }
         };
-        let row = self
-            .load_inode_cached(&mut db, child_id, false)?
-            .ok_or(OpsError::NotFound)?;
-        Ok(cached_to_node_info(&row))
+        self.read_info(&mut db, child_id, false)
     }
 
     fn lookup_child_info(&self, parent_id: u64, name: &[u8]) -> OpsResult<(Vec<u8>, NodeInfo)> {
@@ -2669,10 +2755,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         else {
             return Err(OpsError::NotFound);
         };
-        let row = self
-            .load_inode_cached(&mut db, child_id, false)?
-            .ok_or(OpsError::NotFound)?;
-        Ok((stored_name, cached_to_node_info(&row)))
+        Ok((stored_name, self.read_info(&mut db, child_id, false)?))
     }
 
     fn open_entry(
@@ -2702,10 +2785,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                 if target == OpenTarget::DirOnly && kind != KIND_DIR {
                     return Err(OpsError::NotADirectory);
                 }
-                let row = self
-                    .load_inode_cached(&mut db, child_id, kind == KIND_FILE)?
-                    .ok_or(OpsError::NotFound)?;
-                let info = cached_to_node_info(&row);
+                let info = self.read_info(&mut db, child_id, kind == KIND_FILE)?;
                 return Ok(OpenOutcome {
                     file_id: info.file_id,
                     kind: info.kind,
@@ -2801,10 +2881,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                 if target == OpenTarget::DirOnly && kind != KIND_DIR {
                     return Err(OpsError::NotADirectory);
                 }
-                let row = self
-                    .load_inode_cached(&mut db, child_id, kind == KIND_FILE)?
-                    .ok_or(OpsError::NotFound)?;
-                let info = cached_to_node_info(&row);
+                let info = self.read_info(&mut db, child_id, kind == KIND_FILE)?;
                 return Ok((
                     OpenOutcome {
                         file_id: info.file_id,
@@ -2845,6 +2922,12 @@ impl WorkspaceOps for DedupWorkspaceBackend {
     }
 
     fn read_dir_utf16_cached(&self, dir_id: u64) -> OpsResult<fs_winfsp::ops::DirListingUtf16> {
+        if let Some(r) = self.resident_dir(dir_id) {
+            let result = r.listing(dir_id, |id| self.get_info(id));
+            if r.directory(dir_id) {
+                return result;
+            }
+        }
         static DOT_NAME: std::sync::OnceLock<Arc<[u16]>> = std::sync::OnceLock::new();
         static DOTDOT_NAME: std::sync::OnceLock<Arc<[u16]>> = std::sync::OnceLock::new();
         let dot = || {
@@ -2956,6 +3039,13 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         dir_id: u64,
         out: &mut fs_winfsp::dir_buffer::DirBuffer<'_>,
     ) -> OpsResult<Option<bool>> {
+        if let Some(r) = self.resident_dir(dir_id) {
+            let result = r.first_page(dir_id, out, |id| self.get_info(id));
+            if r.directory(dir_id) {
+                return result;
+            }
+            out.reset();
+        }
         const DOT: [u16; 1] = [b'.' as u16];
         const DOTDOT: [u16; 2] = [b'.' as u16, b'.' as u16];
 

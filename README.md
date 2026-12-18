@@ -86,15 +86,39 @@ dedupfs gc [--threshold 30]
 dedupfs fsck [--fix] [--verify-packs] [--verify-stats]
 dedupfs mount [ws] <mount_point> [-d|--daemon] [--net] [--unc \\server\share]
                [--cache 256M] [--dedup-interval 60] [--dedup-idle 30]
+               [--meta-mode sqlite|resident]
                [--info-timeout 5000|infinite] [--fast-read] [--post-cleanup-modified-only]
+dedupfs mounts
 dedupfs umount <mount_point> [--force]
 ```
+
+### Resident metadata on Windows (experimental)
+
+SQLite is the default. For repeated scans of large trees, add `--meta-mode resident`
+or select the metadata mode under advanced mount settings in the GUI. The choice
+applies at the next mount. The mount builds a compact workspace index plus the
+shared chunk table after recovery. This takes extra startup time and RAM. The
+decoded chunk `--cache` budget is independent. Modified entries fall back to
+the existing SQLite and dirty-overlay path until remount. The disk format stays v2.
+
+Resident mode needs exclusive writer access to the **entire store**. Close older
+clients first and keep them closed while mounted. Older binaries and third-party
+SQLite writers do not honor the new guard. Use the mounted workspace for live
+copy, removal and deduplication. Unmount before offline maintenance or config edits.
+An unavailable exclusive guard or an invalid index fails the mount. Select
+`--meta-mode sqlite` to return to the default.
+
+`dedupfs mounts` lists active mounts and per-mount statistics as JSON. Resident
+hits and fallbacks count inode probes. Index and name-cache sizes are estimates,
+excluding process overhead and directory snapshots held by open handles.
+See the [read-write measurements](docs/perf-results/2026-12-17-p3-ghi/README.md).
 
 ## Store layout
 
 ```
 <store>/
   store.json          format version, metadata location and options
+  writers.guard       Windows writer coordination (the open handle holds the lock)
   meta.v2.sqlite      inodes, dentries, manifests, packs, workspaces and statistics
   packs/NNNNNNNN.pack sealed chunk packs (plus .lock)
   overlay/            per-workspace uncommitted (loose) file payloads

@@ -394,3 +394,451 @@ fn read_only_flag_survives_mount_type_erasure() {
     assert!(ops.read_only_volume());
     assert!(!fs_winfsp::MockBackend::new().read_only_volume());
 }
+
+#[test]
+fn live_static_queries_match_sqlite() {
+    use fs_dedup::DedupWorkspaceBackend as Backend;
+    let (root, store) = setup();
+    let src = root.0.join("input");
+    fs::create_dir(&src).unwrap();
+    let data = vec![0x31; 3 * 1024 * 1024 + 29];
+    for name in ["Upper", "lower", "wc.db", "Empty"] {
+        fs::write(
+            src.join(name),
+            if name == "Empty" { &[][..] } else { &data },
+        )
+        .unwrap();
+    }
+    store.import_dir(&src, "mixed", 1, None).unwrap();
+    let query = |b: Backend| {
+        let p = Path::new(b"uPPER");
+        let file = b.lookup_info(&p).unwrap();
+        assert_eq!(
+            b.lookup_child_info(0, b"upper").unwrap(),
+            (b"Upper".to_vec(), file.clone())
+        );
+        assert!(!b.is_dir_empty(0).unwrap());
+        for name in [b"upper".as_slice(), b"wc.db"] {
+            let id = b.lookup_child_info(0, name).unwrap().1.file_id;
+            let mut got = vec![0; data.len()];
+            let n = b.read_into(id, 12345, &mut got).unwrap();
+            assert_eq!(n, data.len() - 12345);
+            assert!(got[..n] == data[12345..]);
+        }
+        let (_, canonical) = b
+            .open_entry_normalized(&p, Disposition::Open, OpenTarget::FileOnly)
+            .unwrap();
+        (
+            file,
+            canonical,
+            b.read_dir_with_info(0).unwrap(),
+            b.read_dir_utf16_cached(0).unwrap(),
+        )
+    };
+    let expected = query(Backend::open(store, "mixed").unwrap());
+    assert_eq!(
+        expected,
+        query(Backend::open_resident(&root.0, "mixed", 0).unwrap())
+    );
+}
+
+#[test]
+fn live_invalidation_is_local_and_resets_on_reopen() {
+    use fs_dedup::DedupWorkspaceBackend as Backend;
+    let (root, store) = setup();
+    let db = store.open_conn().unwrap();
+    add(&db, 6, 0, KIND_DIR, b"Sub");
+    add(&db, 7, 6, KIND_FILE, b"File");
+    add(&db, 900000000, 6, KIND_FILE, b"Other");
+    drop(db);
+    drop(store);
+    let b = Backend::open_resident(&root.0, "main", 0).unwrap();
+    b.set_times(7, None, Some(250), None, None).unwrap();
+    assert_eq!(b.get_info(7).unwrap().times.written, 250);
+    assert_eq!(b.get_info(900000000).unwrap().size, 0);
+    let stats = b.resident_stats().unwrap();
+    assert_eq!((stats.invalid_inodes, stats.invalid_dirs), (1, 0));
+    assert!(stats.index_bytes < 1024 * 1024 && stats.hits > 0 && stats.fallbacks > 0);
+    b.remove_at(6, b"File", 7).unwrap();
+    assert_eq!(b.lookup_child_info(6, b"file"), Err(OpsError::NotFound));
+    assert_eq!(b.resident_stats().unwrap().invalid_dirs, 1);
+    let fresh = b
+        .create_or_open(&Path::new(b"Sub/File"), Disposition::Create)
+        .unwrap();
+    assert_ne!(fresh.file_id, 7);
+    assert_eq!(
+        b.lookup_child_info(6, b"FILE").unwrap().1.file_id,
+        fresh.file_id
+    );
+    drop(b);
+    let b = Backend::open_resident(&root.0, "main", 0).unwrap();
+    let stats = b.resident_stats().unwrap();
+    assert_eq!((stats.invalid_dirs, stats.invalid_inodes), (0, 0));
+    assert_eq!(
+        b.lookup_child_info(6, b"file").unwrap().1.file_id,
+        fresh.file_id
+    );
+}
+
+fn verify_clean(root: &Fixture) {
+    let s = DedupStore::open(&root.0)
+        .unwrap()
+        .fsck_with_options(false, true)
+        .unwrap();
+    assert_eq!(
+        (s.missing_chunks, s.mismatched_refcounts, s.corrupt_chunks),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn live_cow_random_writes_and_concurrent_append() {
+    use fs_dedup::DedupWorkspaceBackend as Backend;
+    let (root, store) = setup();
+    let src = root.0.join("src");
+    fs::create_dir(&src).unwrap();
+    let mut expected = vec![42; 4096];
+    fs::write(src.join("one"), &expected).unwrap();
+    fs::write(src.join("two"), &expected).unwrap();
+    store.import_dir(&src, "files", 1, None).unwrap();
+    drop(store);
+    let b = Backend::open_resident(&root.0, "files", 0).unwrap();
+    let id = b.lookup_child_info(0, b"one").unwrap().1.file_id;
+    let other = b.lookup_child_info(0, b"two").unwrap().1.file_id;
+    let mut seed = 7u32;
+    for _ in 0..100_000 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let n = (seed >> 10) as usize % 4096;
+        if seed & 7 == 0 {
+            expected[n] = seed as u8;
+            b.write(id, n as u64, &[seed as u8]).unwrap();
+        } else {
+            assert_eq!(b.read(id, n as u64, 1).unwrap(), [expected[n]]);
+        }
+    }
+    assert_eq!(b.read(other, 0, 4096).unwrap(), vec![42; 4096]);
+    assert_eq!(b.read(id, 0, 4096).unwrap(), expected);
+    b.set_size(id, 2).unwrap();
+    b.set_size(id, 8).unwrap();
+    assert_eq!(b.read(id, 2, 6).unwrap(), vec![0; 6]);
+    std::thread::scope(|s| {
+        for t in 0..8u8 {
+            let backend = &b;
+            s.spawn(move || {
+                for _ in 0..128 {
+                    backend.write_append(id, &[t; 8]).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(b.get_info(id).unwrap().size, 8200);
+    b.flush_file(id).unwrap();
+    drop(b);
+    let b = Backend::open_resident(&root.0, "files", 0).unwrap();
+    assert_eq!(b.lookup_child_info(0, b"one").unwrap().1.size, 8200);
+    let mut counts = [0; 8];
+    for rec in b.read(id, 8, 8192).unwrap().chunks_exact(8) {
+        assert!(rec.iter().all(|x| *x == rec[0]));
+        counts[rec[0] as usize] += 1;
+    }
+    assert_eq!(counts, [128; 8]);
+    drop(b);
+    verify_clean(&root);
+}
+
+#[test]
+fn live_transaction_abort_does_not_publish_changes() {
+    let (root, store) = setup();
+    let db = store.open_conn().unwrap();
+    add(&db, 9, 0, KIND_FILE, b"keep");
+    db.execute_batch("CREATE TRIGGER fail_delete AFTER DELETE ON dentries BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
+    drop(db);
+    drop(store);
+    let b = fs_dedup::DedupWorkspaceBackend::open_resident(&root.0, "main", 0).unwrap();
+    assert!(b.remove_at(0, b"keep", 9).is_err());
+    assert_eq!(b.resident_stats().unwrap().invalid_dirs, 1);
+    assert_eq!(b.lookup_child_info(0, b"keep").unwrap().1.file_id, 9);
+    drop(b);
+    verify_clean(&root);
+}
+
+#[test]
+fn live_rename_replacement_and_directory_snapshots() {
+    let (root, store) = setup();
+    let db = store.open_conn().unwrap();
+    add(&db, 2, 0, KIND_DIR, b"A");
+    add(&db, 3, 0, KIND_DIR, b"B");
+    add(&db, 4, 2, KIND_FILE, b"First");
+    add(&db, 5, 3, KIND_FILE, b"Target");
+    drop(db);
+    drop(store);
+    let b = fs_dedup::DedupWorkspaceBackend::open_resident(&root.0, "main", 0).unwrap();
+    let before = b.read_dir_utf16_cached(2).unwrap();
+    assert_eq!(b.read_dir_utf16_cached(3).unwrap().len(), 3);
+    b.rename(&Path::new(b"a/first"), &Path::new(b"A/FIRST"), false)
+        .unwrap();
+    assert_eq!(b.lookup_child_info(2, b"first").unwrap().0, b"FIRST");
+    assert_eq!(String::from_utf16_lossy(&before[2].0), "First");
+    b.write(4, 0, b"payload").unwrap();
+    let target = Path::new(b"B/Target");
+    let first = Path::new(b"A/first");
+    assert!(matches!(
+        b.rename(&first, &target, false),
+        Err(OpsError::NameCollision)
+    ));
+    assert_eq!(b.rename(&first, &target, true).unwrap().replaced, Some(5));
+    assert_eq!(b.get_info(5), Err(OpsError::NotFound));
+    assert_eq!(b.read(4, 0, 7).unwrap(), b"payload");
+    assert!(b.is_dir_empty(2).unwrap());
+    assert_eq!(b.read_dir_utf16_cached(2).unwrap().len(), 2);
+    assert_eq!(b.read_dir_utf16_cached(3).unwrap()[2].1.size, 7);
+    assert_eq!(b.resident_stats().unwrap().invalid_dirs, 2);
+    b.rename(&Path::new(b"B"), &Path::new(b"A/Sub"), false)
+        .unwrap();
+    assert_eq!(
+        b.lookup_info(&Path::new(b"a/sub/target")).unwrap().file_id,
+        4
+    );
+    assert!(b
+        .rename(&Path::new(b"A"), &Path::new(b"A/Sub/q"), false)
+        .is_err());
+    b.remove_at(2, b"Sub", 3).unwrap_err();
+    b.remove_at(3, b"Target", 4).unwrap();
+    b.remove_at(2, b"Sub", 3).unwrap();
+    assert!(b.is_dir_empty(2).unwrap());
+    drop(b);
+    verify_clean(&root);
+}
+
+#[test]
+#[ignore = "P3 mixed-load comparison, one million operations per mode"]
+fn live_million() {
+    use fs_dedup::DedupWorkspaceBackend as Backend;
+    for resident in [false, true] {
+        for threads in [1, 4, 8, 16] {
+            let (root, store) = setup();
+            let db = store.open_conn().unwrap();
+            db.execute_batch("BEGIN").unwrap();
+            for t in 0..threads {
+                add(&db, 2 + t, 0, KIND_DIR, format!("d{t}").as_bytes());
+                for i in 0..100 {
+                    add(
+                        &db,
+                        100 + t * 100 + i,
+                        2 + t,
+                        KIND_FILE,
+                        format!("f{i}").as_bytes(),
+                    );
+                }
+            }
+            db.execute_batch("COMMIT").unwrap();
+            drop(db);
+            drop(store);
+            let b = if resident {
+                Backend::open_resident(&root.0, "main", 0).unwrap()
+            } else {
+                Backend::open(DedupStore::open_with_cache(&root.0, 0).unwrap(), "main").unwrap()
+            };
+            let start = std::time::Instant::now();
+            std::thread::scope(|s| {
+                for t in 0..threads {
+                    let b = &b;
+                    s.spawn(move || {
+                        let t = t as u64;
+                        let id = 100 + t * 100;
+                        let mut value = None;
+                        let mut renamed = false;
+                        let left = format!("d{t}/f99");
+                        let right = format!("d{t}/Other");
+                        let (a, z) = (Path::new(left.as_bytes()), Path::new(right.as_bytes()));
+                        for n in 0..250000 / threads as u64 {
+                            match n % 1000 {
+                                0 => {
+                                    let (from, to) = if renamed { (&z, &a) } else { (&a, &z) };
+                                    b.rename(from, to, false).unwrap();
+                                    renamed = !renamed;
+                                    assert_eq!(b.lookup_info(to).unwrap().file_id, id + 99);
+                                }
+                                1..=10 => {
+                                    assert_eq!(b.read_dir_utf16_cached(2 + t).unwrap().len(), 102)
+                                }
+                                11..=60 => {
+                                    b.write(id, 0, &n.to_le_bytes()).unwrap();
+                                    value = Some(n);
+                                }
+                                61..=160 => assert_eq!(
+                                    b.read(id, 0, 8).unwrap(),
+                                    value.unwrap().to_le_bytes()
+                                ),
+                                _ => {
+                                    let i = n % 99;
+                                    assert_eq!(
+                                        b.lookup_child_info(2 + t, format!("F{i}").as_bytes())
+                                            .unwrap()
+                                            .1
+                                            .file_id,
+                                        id + i
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            b.flush().unwrap();
+            eprintln!(
+                "resident={resident} threads={threads} elapsed={:?} stats={:?}",
+                start.elapsed(),
+                b.resident_stats()
+            );
+            drop(b);
+            verify_clean(&root);
+        }
+    }
+}
+
+#[test]
+fn live_writer_exclusion_and_online_maintenance() {
+    use fs_dedup::DedupWorkspaceBackend as Backend;
+    let (root, store) = setup();
+    let db = store.open_conn().unwrap();
+    assert!(DedupStore::open(&root.0).is_ok());
+    let open = || Backend::open_resident(&root.0, "main", 0);
+    assert!(open().is_err());
+    let b = Backend::open(store, "main").unwrap();
+    let id = b
+        .create_or_open(&Path::new(b"Seed"), Disposition::Create)
+        .unwrap()
+        .file_id;
+    b.write(id, 0, &[23; 4096]).unwrap();
+    b.mkdir(&Path::new(b"dst")).unwrap();
+    b.flush().unwrap();
+    drop(b);
+    assert!(open().is_err());
+    drop(db);
+    let b = open().unwrap();
+    assert!(open().is_err());
+    assert!(DedupStore::open(&root.0).is_err());
+    assert!(b.store().open_conn().is_err());
+    assert!(DedupStore::update_config(&root.0, |_| {}).is_err());
+    assert!(DedupStore::read_stats_readonly(&root.0).is_ok());
+    b.checkpoint_wal().unwrap();
+    assert_eq!(b.read(id, 0, 4096).unwrap(), vec![23; 4096]);
+    let sum = b
+        .store()
+        .dedup_workspace(Some("main"), 0, |_, _| false)
+        .unwrap();
+    assert_eq!(sum.deduped_files, 1);
+    assert_eq!(b.resident_stats().unwrap().invalid_inodes, 1);
+    assert_eq!(b.read(id, 0, 4096).unwrap(), vec![23; 4096]);
+    drop(b);
+    let b = open().unwrap();
+    let dst = b.open_dir(&Path::new(b"dst")).unwrap();
+    assert!(b.is_dir_empty(dst).unwrap());
+    b.copy_bytes(b"Seed", b"dst/copied", Default::default())
+        .unwrap();
+    let copy = b.lookup_child_info(dst, b"copied").unwrap().1.file_id;
+    assert_eq!(b.read_dir_utf16_cached(dst).unwrap().len(), 3);
+    assert_eq!(b.read(copy, 0, 4096).unwrap(), vec![23; 4096]);
+    assert_eq!(b.resident_stats().unwrap().invalid_chunks, 0);
+    b.write(copy, 0, b"new").unwrap();
+    assert_eq!(b.read(id, 0, 3).unwrap(), [23; 3]);
+    assert!(b.remove_tree("dst", |n| n == copy).is_err());
+    assert_eq!(b.read(copy, 0, 3).unwrap(), b"new");
+    b.remove_tree("dst", |_| false).unwrap();
+    assert_eq!(b.lookup_child_info(0, b"dst"), Err(OpsError::NotFound));
+    assert_eq!(b.get_info(copy), Err(OpsError::NotFound));
+    drop(b);
+    verify_clean(&root);
+}
+
+#[test]
+fn live_recovery_precedes_snapshot_after_process_exit() {
+    use fs_dedup::DedupWorkspaceBackend as Backend;
+    const KEY: &str = "P3_CRASH_CHILD_ROOT";
+    if let Some(path) = std::env::var_os(KEY) {
+        let b = Backend::open_resident(&PathBuf::from(path), "main", 0).unwrap();
+        let id = b
+            .create_or_open(&Path::new(b"file"), Disposition::Create)
+            .unwrap()
+            .file_id;
+        b.write(id, 0, b"saved").unwrap();
+        b.flush_file(id).unwrap();
+        b.write(id, 1024 * 1024, b"tail").unwrap();
+        std::process::exit(23);
+    }
+    let (root, store) = setup();
+    let marker = store.overlay().clean_marker_path(1);
+    drop(store);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "live_recovery_precedes_snapshot_after_process_exit",
+        ])
+        .env(KEY, &root.0)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(23));
+    assert_eq!(fs::read(&marker).unwrap(), b"dirty");
+    let b = Backend::open_resident(&root.0, "main", 0).unwrap();
+    let node = b.lookup_child_info(0, b"file").unwrap().1;
+    assert_eq!(node.size, 1024 * 1024 + 4);
+    assert_eq!(b.read(node.file_id, 0, 5).unwrap(), b"saved");
+    assert_eq!(b.read(node.file_id, 1024 * 1024, 4).unwrap(), b"tail");
+    drop(b);
+    assert_eq!(fs::read(&marker).unwrap(), b"clean");
+    verify_clean(&root);
+}
+
+#[test]
+fn live_wide_listing_keeps_old_snapshot_only_for_its_reader() {
+    let (root, store) = setup();
+    let db = store.open_conn().unwrap();
+    db.execute_batch("BEGIN").unwrap();
+    for i in 1..=1200 {
+        add(&db, i, 0, KIND_FILE, format!("Item{i:04}").as_bytes());
+    }
+    db.execute_batch("COMMIT").unwrap();
+    drop(db);
+    drop(store);
+    let b = fs_dedup::DedupWorkspaceBackend::open_resident(&root.0, "main", 0).unwrap();
+    let initial = b.read_dir_utf16_cached(0).unwrap();
+    let stats = b.resident_stats().unwrap();
+    assert!(stats.name_bytes > 0 && stats.name_bytes <= 128 * 1024 * 1024);
+    b.set_size(1, 9).unwrap();
+    assert_eq!(b.read_dir_utf16_cached(0).unwrap()[0].1.size, 9);
+    assert_eq!(initial[0].1.size, 0);
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            barrier.wait();
+            for _ in 0..50 {
+                let snapshot = b.read_dir_utf16_cached(0).unwrap();
+                assert_eq!(snapshot.len(), 1200);
+                assert_eq!(
+                    snapshot
+                        .iter()
+                        .filter(|(_, info)| info.file_id == 1)
+                        .count(),
+                    1
+                );
+            }
+        });
+        barrier.wait();
+        let mut a = Path::new(b"Item0001");
+        let mut z = Path::new(b"zzz");
+        for _ in 0..51 {
+            b.rename(&a, &z, false).unwrap();
+            std::mem::swap(&mut a, &mut z);
+        }
+    });
+    assert_eq!(String::from_utf16_lossy(&initial[0].0), "Item0001");
+    let latest = b.read_dir_utf16_cached(0).unwrap();
+    assert_eq!(String::from_utf16_lossy(&latest.last().unwrap().0), "zzz");
+    let after = b.resident_stats().unwrap();
+    assert_eq!((after.invalid_dirs, after.invalid_inodes), (1, 2));
+    assert_eq!(
+        (stats.index_bytes, stats.name_bytes),
+        (after.index_bytes, after.name_bytes)
+    );
+}

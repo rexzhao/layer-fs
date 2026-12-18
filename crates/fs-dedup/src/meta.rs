@@ -506,8 +506,50 @@ fn check_format(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// All cooperating writers take a shared Windows handle. A resident mount
+/// needs exclusive access from before recovery until its last writer closes.
+pub(crate) fn writer_guard(root: &Path, resident: bool) -> Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(if resident { 0 } else { 3 });
+    }
+    #[cfg(not(windows))]
+    if resident {
+        return Err(Error::InvalidInput("resident mounts require Windows".into()));
+    }
+    let guard = options.open(root.join("writers.guard")).map_err(|e| {
+        Error::Other(format!("cannot acquire store writer guard ({e}), resident mode requires exclusive access"))
+    })?;
+    if resident {
+        if let Some(mp) = crate::mount::has_active_mount_lock(root) {
+            return Err(Error::Other(format!("unmount {mp} before using resident mode")));
+        }
+    }
+    Ok(guard)
+}
+
 /// Opens and configures `meta.v2.sqlite` with fast WAL settings tuned for metadata-only workloads.
 pub fn open_meta_connection(path: &Path) -> Result<Connection> {
+    let guard = writer_guard(path.parent().unwrap_or(Path::new(".")), false)?;
+    let conn = open_guarded_connection(path)?;
+    // Raw connections can outlive DedupStore. Bind the lease to SQLite's
+    // connection lifetime, just like the other connection-local functions.
+    conn.create_scalar_function(
+        "dedupfs_writer",
+        0,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        move |_| {
+            let _keep_alive = &guard;
+            Ok(true)
+        },
+    )?;
+    Ok(conn)
+}
+
+pub(crate) fn open_guarded_connection(path: &Path) -> Result<Connection> {
     let path = normalize_local_path(path);
     let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;

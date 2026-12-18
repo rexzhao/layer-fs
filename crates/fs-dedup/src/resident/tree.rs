@@ -215,12 +215,16 @@ impl Tree {
         Some((found.child, found.name(&self.names)))
     }
 
-    pub fn list(&self, parent: u64) -> impl ExactSizeIterator<Item = (u64, &[u8])> {
+    pub fn list(&self, parent: u64, folded: bool) -> impl ExactSizeIterator<Item = (u64, &[u8])> {
         let rows = self
             .directory(parent)
             .map_or(&[][..], |d| &self.entries[d.range.clone()]);
         rows.iter().map(move |slot| {
-            let e = &rows[slot.order as usize];
+            let e = if folded {
+                slot
+            } else {
+                &rows[slot.order as usize]
+            };
             (e.child, e.name(&self.names))
         })
     }

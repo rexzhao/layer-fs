@@ -54,6 +54,7 @@ fn try_run_daemon_mount() -> Option<i32> {
 fn run_daemon_mount_args(store_dir: Option<PathBuf>, args: &[String]) -> Result<(), String> {
     let store_dir = store_dir.ok_or_else(|| "missing --store <dir>".to_owned())?;
     let mut opts = MountOptions {
+        meta_mode: Default::default(),
         cache_bytes: DEFAULT_CACHE_BYTES,
         dedup_interval_secs: 60,
         dedup_idle_secs: 30,
@@ -70,6 +71,10 @@ fn run_daemon_mount_args(store_dir: Option<PathBuf>, args: &[String]) -> Result<
             "--net" => {
                 opts.net = true;
                 i += 1;
+            }
+            "--meta-mode" => {
+                opts.meta_mode = args.get(i + 1).ok_or("--meta-mode requires sqlite or resident")?.parse()?;
+                i += 2;
             }
             "--fast-read" => {
                 opts.info_timeout_ms = u32::MAX;

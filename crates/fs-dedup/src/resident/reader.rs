@@ -1,5 +1,5 @@
 //! Read-only WorkspaceOps for the P3 comparison. No maintenance or control pipe.
-use super::ResidentIndex;
+use super::{MetaMode, ResidentIndex};
 use crate::meta::{KIND_DIR, ROOT_INODE};
 use crate::{DedupStore, DedupWorkspaceBackend};
 use fs_semantics::{
@@ -8,12 +8,6 @@ use fs_semantics::{
 };
 use fs_winfsp::ops::*;
 use std::sync::atomic::{AtomicU64, Ordering};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MetaMode {
-    Sqlite,
-    Resident,
-}
 
 enum Source {
     Sqlite(Box<DedupWorkspaceBackend>),
@@ -149,9 +143,12 @@ impl ReadOnlyBackend {
 }
 
 fn info(index: &ResidentIndex, id: u64) -> OpsResult<NodeInfo> {
-    let r = index.inode(id).ok_or(OpsError::NotFound)?;
+    Ok(node_info(id, index.inode(id).ok_or(OpsError::NotFound)?))
+}
+
+pub(super) fn node_info(id: u64, r: &super::Inode) -> NodeInfo {
     let dir = r.kind == KIND_DIR;
-    Ok(NodeInfo {
+    NodeInfo {
         file_id: id,
         kind: if dir { Kind::Directory } else { Kind::File },
         size: if dir { 0 } else { r.size },
@@ -162,7 +159,7 @@ fn info(index: &ResidentIndex, id: u64) -> OpsResult<NodeInfo> {
             written: r.written_ns,
             changed: r.changed_ns,
         },
-    })
+    }
 }
 
 impl WorkspaceOps for ReadOnlyBackend {
@@ -231,17 +228,7 @@ impl WorkspaceOps for ReadOnlyBackend {
             Source::Sqlite(db) => return db.read_dir_utf16_cached(id),
             Source::Resident(index, _) => index,
         };
-        let own = info(index, id)?;
-        let names = self.names.names(index, id)?;
-        let mut out = Vec::with_capacity(names.len() + 2);
-        if id != ROOT_INODE {
-            out.push((std::sync::Arc::from([46u16]), own.clone()));
-            out.push((std::sync::Arc::from([46u16, 46]), own));
-        }
-        for (name, child) in names.iter() {
-            out.push((name.clone(), info(index, *child)?));
-        }
-        Ok(std::sync::Arc::new(out))
+        listing(index, &self.names, id, |child| info(index, child))
     }
 
     fn try_fill_dir_first_page(
@@ -249,45 +236,11 @@ impl WorkspaceOps for ReadOnlyBackend {
         id: u64,
         out: &mut fs_winfsp::dir_buffer::DirBuffer<'_>,
     ) -> OpsResult<Option<bool>> {
-        use fs_winfsp::file_info::file_info;
         let index = match &self.source {
             Source::Sqlite(db) => return db.try_fill_dir_first_page(id, out),
             Source::Resident(index, _) => index,
         };
-        let items = index.list(id).ok_or(OpsError::NotADirectory)?;
-        if !out.can_fit_records(items.len() + 2 * usize::from(id != ROOT_INODE)) {
-            return Ok(None);
-        }
-        let mut push = |child, name: &[u16]| -> OpsResult<bool> {
-            let record = file_info(&info(index, child)?).map_err(|_| OpsError::InvalidParameter)?;
-            Ok(out.push(name, &record))
-        };
-        if id != ROOT_INODE && (!push(id, &[46])? || !push(id, &[46, 46])?) {
-            out.reset();
-            return Ok(None);
-        }
-        let mut buf = [0u16; 255];
-        for (child, name) in items {
-            let text = String::from_utf8_lossy(name);
-            if text.len() > buf.len() {
-                out.reset();
-                return Ok(None);
-            }
-            let mut n = 0;
-            for unit in text.encode_utf16() {
-                buf[n] = unit;
-                n += 1;
-            }
-            if !push(child, &buf[..n])? {
-                out.reset();
-                return Ok(None);
-            }
-        }
-        if !out.push_eof() {
-            out.reset();
-            return Ok(None);
-        }
-        Ok(Some(true))
+        first_page(index, id, out, |child| info(index, child))
     }
     fn read_dir(&self, id: u64) -> OpsResult<Vec<DirEntry>> {
         match &self.source {
@@ -362,4 +315,66 @@ impl WorkspaceOps for ReadOnlyBackend {
     fn flush(&self) -> OpsResult<()> {
         Ok(())
     }
+}
+
+pub(super) fn listing(
+    index: &ResidentIndex,
+    names: &super::names::NameCache,
+    id: u64,
+    get: impl Fn(u64) -> OpsResult<NodeInfo>,
+) -> OpsResult<DirListingUtf16> {
+    let own = get(id)?;
+    let names = names.names(index, id)?;
+    let mut out = Vec::with_capacity(names.len() + 2);
+    if id != ROOT_INODE {
+        out.push((std::sync::Arc::from([46u16]), own.clone()));
+        out.push((std::sync::Arc::from([46u16, 46]), own));
+    }
+    for (name, child) in names.iter() {
+        out.push((name.clone(), get(*child)?));
+    }
+    Ok(std::sync::Arc::new(out))
+}
+
+pub(super) fn first_page(
+    index: &ResidentIndex,
+    id: u64,
+    out: &mut fs_winfsp::dir_buffer::DirBuffer<'_>,
+    get: impl Fn(u64) -> OpsResult<NodeInfo>,
+) -> OpsResult<Option<bool>> {
+    use fs_winfsp::file_info::file_info;
+    let items = index.list(id).ok_or(OpsError::NotADirectory)?;
+    if !out.can_fit_records(items.len() + 2 * usize::from(id != ROOT_INODE)) {
+        return Ok(None);
+    }
+    let mut push = |child, name: &[u16]| -> OpsResult<bool> {
+        let record = file_info(&get(child)?).map_err(|_| OpsError::InvalidParameter)?;
+        Ok(out.push(name, &record))
+    };
+    if id != ROOT_INODE && (!push(id, &[46])? || !push(id, &[46, 46])?) {
+        out.reset();
+        return Ok(None);
+    }
+    let mut buf = [0u16; 255];
+    for (child, name) in items {
+        let text = String::from_utf8_lossy(name);
+        if text.len() > buf.len() {
+            out.reset();
+            return Ok(None);
+        }
+        let mut n = 0;
+        for unit in text.encode_utf16() {
+            buf[n] = unit;
+            n += 1;
+        }
+        if !push(child, &buf[..n])? {
+            out.reset();
+            return Ok(None);
+        }
+    }
+    if !out.push_eof() {
+        out.reset();
+        return Ok(None);
+    }
+    Ok(Some(true))
 }

@@ -1,6 +1,6 @@
-//! Immutable v2 snapshots and a read-only WinFsp backend for quiescent fixtures.
-//! Only the content reader retains file handles. Later writes are not visible.
+//! Compact v2 metadata for live mounts and the quiescent read-only comparison.
 mod content;
+mod live;
 mod names;
 mod pages;
 mod reader;
@@ -13,10 +13,33 @@ use crate::{
     pack::ChunkLoc,
     Codec, DedupStore, Error, Result,
 };
-pub use reader::{MetaMode, ReadOnlyBackend};
+pub(crate) use live::LiveIndex;
+pub use live::ResidentStats;
+pub use reader::ReadOnlyBackend;
 use rusqlite::Connection;
 use std::{path::Path, time::Instant};
 use tree::Tree;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MetaMode {
+    #[default]
+    Sqlite,
+    Resident,
+}
+
+impl std::str::FromStr for MetaMode {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "sqlite" => Ok(Self::Sqlite),
+            "resident" => Ok(Self::Resident),
+            _ => Err(format!(
+                "invalid --meta-mode {s:?}, expected sqlite or resident"
+            )),
+        }
+    }
+}
 
 fn invalid(reason: &str) -> Error {
     Error::Corrupt(reason.into())
@@ -156,7 +179,7 @@ impl ResidentIndex {
 
     /// Children only. Dot entries and pagination belong to the mount adapter.
     pub fn list(&self, parent: u64) -> Option<impl ExactSizeIterator<Item = (u64, &[u8])>> {
-        (self.inode(parent)?.kind == KIND_DIR).then(|| self.tree.list(parent))
+        (self.inode(parent)?.kind == KIND_DIR).then(|| self.tree.list(parent, false))
     }
 
     pub fn metrics(&self) -> &Metrics {

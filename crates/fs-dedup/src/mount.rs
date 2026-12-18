@@ -2,6 +2,7 @@
 //! clean remote `umount [--force]` / `dedup` control via Windows named pipe.
 
 use crate::backend::DedupWorkspaceBackend;
+use crate::resident::{MetaMode, ResidentStats};
 use crate::error::{Error, Result};
 use crate::store::DedupStore;
 use fs_winfsp::abi::VolumeInfo;
@@ -18,6 +19,7 @@ use std::time::Duration;
 /// Options for mounting a workspace via WinFsp.
 #[derive(Clone, Debug)]
 pub struct MountOptions {
+    pub meta_mode: MetaMode,
     pub cache_bytes: usize,
     /// Seconds between background cold-file dedup sweeps (`0` disables background dedup).
     pub dedup_interval_secs: u64,
@@ -36,6 +38,14 @@ pub struct MountOptions {
     pub net: bool,
     /// Explicit UNC prefix (e.g. `\dedupfs\BossLove_Client` or `\\dedupfs\BossLove_Client`). Implies `net = true`.
     pub unc_prefix: Option<String>,
+}
+
+impl MountOptions {
+    /// An implicit workspace can require a write even before the daemon starts.
+    pub fn ensure_workspace(&self, root: &Path) -> Result<String> {
+        DedupStore::open_for_mount(root, self.cache_bytes, self.meta_mode == MetaMode::Resident)?
+            .ensure_default_workspace()
+    }
 }
 
 fn sanitize_unc_component(s: &str) -> String {
@@ -102,6 +112,8 @@ fn default_unc_prefix(ws_name: &str, mount_point: &Path) -> String {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct MountRecord {
+    #[serde(default)]
+    meta_mode: MetaMode,
     pid: u32,
     store: String,
     workspace: String,
@@ -112,6 +124,8 @@ struct MountRecord {
 /// Snapshot of a currently live `dedupfs mount` daemon discovered via its control pipe.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ActiveMountInfo {
+    pub meta_mode: MetaMode,
+    pub resident: Option<ResidentStats>,
     pub pid: u32,
     pub store: String,
     pub workspace: String,
@@ -165,14 +179,20 @@ pub fn list_active_mounts() -> Vec<ActiveMountInfo> {
             continue;
         };
         #[cfg(windows)]
-        {
-            if win_pipe::send_command(&rec.pipe_name, "ping").is_err() {
+        let resident = {
+            let cmd = if rec.meta_mode == MetaMode::Resident { "meta" } else { "ping" };
+            let Ok(reply) = win_pipe::send_command(&rec.pipe_name, cmd) else {
                 continue;
-            }
-        }
+            };
+            reply.strip_prefix("OK ").and_then(|json| serde_json::from_str(json).ok())
+        };
+        #[cfg(not(windows))]
+        let resident = None;
         let (log_path, prev_log_path) =
             mount_log_paths(Path::new(&rec.store), Path::new(&rec.mount_point));
         out.push(ActiveMountInfo {
+            meta_mode: rec.meta_mode,
+            resident,
             pid: rec.pid,
             store: rec.store,
             workspace: rec.workspace,
@@ -534,6 +554,9 @@ pub fn spawn_daemon_mount_with_exe(
         } else {
             opts.info_timeout_ms.to_string()
         });
+    if opts.meta_mode == MetaMode::Resident {
+        cmd.arg("--meta-mode").arg("resident");
+    }
     if opts.net {
         cmd.arg("--net");
     }
@@ -579,7 +602,8 @@ pub fn spawn_daemon_mount_with_exe(
         .map_err(|e| Error::Other(format!("spawn background mount process: {e}")))?;
     let child_pid = child.id();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let timeout = if opts.meta_mode == MetaMode::Resident { 300 } else { 30 };
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
     loop {
         if let Ok(content) = fs::read_to_string(&ready_path) {
             if let Some(ok_msg) = content.strip_prefix("OK\n") {
@@ -696,7 +720,9 @@ fn run_mount_inner(
     mount_point: &Path,
     opts: MountOptions,
 ) -> Result<()> {
-    let store = DedupStore::open_with_cache(store_dir, opts.cache_bytes)?;
+    let store = DedupStore::open_for_mount(
+        store_dir, opts.cache_bytes, opts.meta_mode == MetaMode::Resident,
+    )?;
     let ws_name_owned = ws_name.to_owned();
     let total_size = store.config().volume_size_bytes;
     let key = mount_key(mount_point);
@@ -710,6 +736,7 @@ fn run_mount_inner(
     // BEFORE opening the workspace backend or starting WinFsp. `_liveness_guard` stays held until
     // `run_mount` returns so there is zero startup or shutdown race window against `import`/`gc`.
     let record = MountRecord {
+        meta_mode: opts.meta_mode,
         pid: std::process::id(),
         store: store_path_str.clone(),
         workspace: ws_name_owned.clone(),
@@ -729,7 +756,13 @@ fn run_mount_inner(
     }
     let _rec_cleanup = MountRecordCleanup(rec_path.clone());
 
-    let backend = Arc::new(DedupWorkspaceBackend::open(Arc::clone(&store), ws_name)?);
+    if store.resident {
+        eprintln!("Loading resident metadata for {ws_name}...");
+    }
+    let backend = Arc::new(DedupWorkspaceBackend::open_mounted(Arc::clone(&store), ws_name)?);
+    if let Some(stats) = backend.resident_stats() {
+        eprintln!("Loaded {stats:?}");
+    }
     let ws_id = backend.ws_id();
 
     let library = default_library();
@@ -895,6 +928,7 @@ fn run_mount_inner(
                     opts.dedup_idle_secs,
                 )
             };
+            let mounted_banner = format!("{mounted_banner} meta={:?}", opts.meta_mode);
             eprintln!("{mounted_banner}");
 
             // M7: Shared atomic guard preventing pipe-triggered `dedup` and periodic background
@@ -1346,6 +1380,10 @@ pub(crate) mod win_pipe {
 
             let response = match cmd {
                 "ping" => "OK pong\n".to_owned(),
+                "meta" => {
+                    let stats = rm_backend.as_ref().and_then(|b| b.resident_stats());
+                    format!("OK {}\n", serde_json::to_string(&stats).unwrap())
+                }
                 "status" => {
                     let (files, dirs) = adapter.open_handle_kinds();
                     format!("OK workspace={ws_name} open_files={files} open_dirs={dirs}\n")
@@ -1485,7 +1523,7 @@ pub(crate) mod win_pipe {
         // so fail immediately on ERROR_FILE_NOT_FOUND while still waiting on ERROR_PIPE_BUSY.
         // Control commands (`dedup`, `umount`, `status`) tolerate a brief gap (e.g. against an
         // older running mount daemon that closes its pipe between requests).
-        let retry_not_found = if cmd == "ping" {
+        let retry_not_found = if matches!(cmd, "ping" | "meta") {
             Duration::ZERO
         } else {
             PIPE_NOT_FOUND_RETRY
