@@ -327,6 +327,9 @@ pub struct DedupWorkspaceBackend {
     checkpoint_conn: Mutex<Option<Connection>>,
     /// Counter of periodic `checkpoint_wal()` calls for scheduling occasional idle `TRUNCATE`.
     checkpoint_ticks: AtomicU64,
+    finalized: bool,
+    pub(crate) maintenance: Mutex<crate::mount::Maintenance>,
+    pub(crate) checkpoint_pending: AtomicBool,
     /// Coarse Unix epoch second of the most recent foreground write/mutation (updated at most once
     /// per second so concurrent writers never bounce cache lines), used by M4 to avoid running
     /// `wal_checkpoint(TRUNCATE)` while writes are active.
@@ -359,12 +362,22 @@ fn wal_checkpoint_truncate_complete(conn: &Connection) -> bool {
 
 impl Drop for DedupWorkspaceBackend {
     fn drop(&mut self) {
+        if !self.finalized {
+            if let Err(e) = self.finish() {
+                eprintln!("[dedupfs] final flush failed: {e}");
+            }
+        }
+    }
+}
+
+impl DedupWorkspaceBackend {
+    /// Called once the dispatcher and workers are stopped. Drop retries failed flushes.
+    pub(crate) fn finish(&mut self) -> crate::Result<()> {
         // M3 / N11: Flush dirty overlay sizes AND verify a complete `wal_checkpoint(TRUNCATE)`
         // (`busy == 0 && log == checkpointed`) BEFORE writing and `sync_all()`-ing `"clean"`, so a
         // blocked checkpoint or power loss can never leave a clean marker while WAL frames remain.
-        if self.flush_all_dirty().is_err() {
-            return;
-        }
+        self.flush_all_dirty()
+            .map_err(|e| crate::Error::Other(format!("final metadata flush failed: {e:?}")))?;
         *self.checkpoint_conn.lock().unwrap() = None;
         let checkpoint_ok = {
             let conn = self.store.lock_meta();
@@ -375,22 +388,21 @@ impl Drop for DedupWorkspaceBackend {
             let _ = conn.busy_timeout(std::time::Duration::from_secs(30));
             ok
         };
-        if !checkpoint_ok {
-            return;
-        }
-        if self.store.overlay().sync_slab(self.ws_id).is_err() {
-            return;
-        }
-        let marker = self.store.overlay().clean_marker_path(self.ws_id);
-        if let Some(parent) = marker.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(mut file) = std::fs::File::create(&marker) {
-            use std::io::Write as _;
-            if file.write_all(b"clean").is_ok() {
-                let _ = file.sync_all();
+        self.store.overlay().sync_slab(self.ws_id)?;
+        if checkpoint_ok {
+            let marker = self.store.overlay().clean_marker_path(self.ws_id);
+            if let Some(parent) = marker.parent() {
+                std::fs::create_dir_all(parent)?;
             }
+            use std::io::Write as _;
+            let mut file = std::fs::File::create(marker)?;
+            file.write_all(b"clean")?;
+            file.sync_all()?;
+        } else {
+            eprintln!("[dedupfs] WAL checkpoint incomplete; leaving workspace dirty for recovery");
         }
+        self.finalized = true;
+        Ok(())
     }
 }
 
@@ -560,13 +572,13 @@ impl DedupWorkspaceBackend {
             let marker = store.overlay().clean_marker_path(ws_id);
             let was_clean = std::fs::read(&marker).is_ok_and(|b| b == b"clean");
             if let Some(parent) = marker.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                std::fs::create_dir_all(parent)?;
             }
-            if let Ok(mut file) = std::fs::File::create(&marker) {
+            {
                 use std::io::Write as _;
-                if file.write_all(b"dirty").is_ok() {
-                    let _ = file.sync_all();
-                }
+                let mut file = std::fs::File::create(&marker)?;
+                file.write_all(b"dirty")?;
+                file.sync_all()?;
             }
             if !was_clean {
                 reconcile_overlay_sizes(&mut conn, &store, ws_id)?;
@@ -595,6 +607,9 @@ impl DedupWorkspaceBackend {
             ro_pool,
             checkpoint_conn: Mutex::new(None),
             checkpoint_ticks: AtomicU64::new(0),
+            finalized: false,
+            maintenance: Mutex::default(),
+            checkpoint_pending: AtomicBool::new(false),
             last_write_secs: AtomicU64::new(0),
             dentry_cache,
             dirty_inodes: Mutex::new(HashMap::new()),
@@ -607,6 +622,16 @@ impl DedupWorkspaceBackend {
     /// Open an exclusively owned store and load this workspace after crash recovery.
     pub fn open_resident(root: &std::path::Path, ws: &str, cache: usize) -> crate::Result<Self> {
         Self::open_mounted(DedupStore::open_for_mount(root, cache, true)?, ws)
+    }
+
+    // Only sizes buffered in metadata, not outstanding physical device writes.
+    pub(crate) fn dirty_stats(&self) -> (usize, Option<u64>) {
+        let count = self.dirty_count.load(Ordering::Acquire);
+        let Ok(entries) = self.dirty_inodes.try_lock() else { return (count, None) };
+        let bytes = (entries.len() <= 4096 && entries.capacity() <= 16384).then(|| {
+            entries.values().filter_map(|entry| entry.overlay_size.map(|(size, _)| size)).sum()
+        });
+        (entries.len(), bytes)
     }
 
     pub fn resident_stats(&self) -> Option<crate::resident::ResidentStats> {
@@ -2822,36 +2847,19 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         let idle_secs = now_secs.saturating_sub(self.last_write_secs.load(Ordering::Relaxed));
         let try_idle_truncate =
             tick % 10 == 0 && self.dirty_count.load(Ordering::Relaxed) == 0 && idle_secs >= 60;
-        let passive_res = if try_idle_truncate {
-            if wal_checkpoint_truncate_complete(conn) {
-                None
-            } else {
-                conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                })
-                .ok()
-            }
-        } else {
-            conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })
-            .ok()
-        };
-        if let Some((busy, log, checkpointed)) = passive_res {
+        let mut pending = false;
+        if !(try_idle_truncate && wal_checkpoint_truncate_complete(conn)) {
+            let (busy, log, checkpointed) = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            }).map_err(|e| map_err(e.into()))?;
+            pending = busy != 0 || log != checkpointed;
             if log >= WAL_TRUNCATE_THRESHOLD_FRAMES {
                 // Stage 2: Briefly wait for in-flight readers/writers so SQLite resets the WAL
                 // back to frame 1 and truncates it, preventing unbounded SHM hash-table growth.
                 let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
                 let truncated = wal_checkpoint_truncate_complete(conn);
                 let _ = conn.busy_timeout(std::time::Duration::from_millis(20));
+                pending = !truncated;
                 if !truncated && log >= 32_768 && (tick == 1 || tick % 10 == 0) {
                     eprintln!(
                         "[dedupfs] warning: WAL checkpoint falling behind (busy={busy}, log={log} frames, checkpointed={checkpointed} frames)"
@@ -2859,6 +2867,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                 }
             }
         }
+        self.checkpoint_pending.store(pending, Ordering::Relaxed);
         Ok(())
     }
 

@@ -306,6 +306,10 @@ fn live_winfsp_mount_io_background_dedup_and_umount() {
         b"hello unity dedupfs"
     );
 
+    let route = |ws: &str| fs_dedup::mount::forward_dedup_if_mounted(&store_dir, Some(ws), 0);
+    assert!(route("not-mounted").is_err());
+    assert!(route("main_ws").unwrap().unwrap().contains("OK deduped_files="));
+
     // Walk a nested directory symlink and a relative file symlink through WinFsp.
     let alias = mount_point.join("Assets/alias");
     let file_link = mount_point.join("file-link");
@@ -354,6 +358,21 @@ fn live_winfsp_mount_io_background_dedup_and_umount() {
         "file must remain readable after background dedup moves it to pack CAS"
     );
 
+    let held: Vec<_> = (0..128).map(|_| std::fs::File::open(&hello_path).unwrap()).collect();
+    let mount = fs_dedup::mount::list_active_mounts().into_iter()
+        .find(|m| std::path::Path::new(&m.mount_point) == mount_point).unwrap();
+    assert!(mount.responsive);
+    let stats = mount.runtime.unwrap();
+    assert!(stats.open_files >= 128);
+    assert_eq!(stats.cache.limit, 32 * 1024 * 1024);
+    assert!(stats.cache.misses > 0);
+    assert!(stats.maintenance.flush.unwrap().1);
+    assert!(stats.maintenance.dedup.unwrap().2.is_some());
+    assert_eq!(stats.maintenance.errors, 0);
+    let blocked = fs_dedup::request_umount(&mount_point, false).unwrap_err();
+    assert!(blocked.to_string().contains("open file handle"));
+    drop(held);
+
     // Unmount cleanly via `dedupfs umount <mount_point>`.
     let umount_out = Command::new(bin)
         .args(["umount", mount_point.to_str().unwrap()])
@@ -366,20 +385,11 @@ fn live_winfsp_mount_io_background_dedup_and_umount() {
         String::from_utf8_lossy(&umount_out.stderr)
     );
 
-    // Wait for mount process to exit cleanly.
+    assert_eq!(String::from_utf8_lossy(&umount_out.stdout).trim(), "OK unmounted");
     let mut child = child_guard.0.take().unwrap();
-    let wait_deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "mount process exited with {status:?}");
-            break;
-        }
-        if Instant::now() >= wait_deadline {
-            let _ = child.kill();
-            panic!("dedupfs mount process did not exit after umount");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    assert!(child.try_wait().unwrap().unwrap().success());
+    assert!(fs_dedup::mount::has_active_mount_lock(&store_dir).is_none());
+    DedupStore::open(&store_dir).unwrap().gc(100).unwrap();
 
     // Reopen store offline and confirm `new_asset.txt` was deduplicated into pack CAS (0 overlay files left!).
     let reopened = DedupStore::open(&store_dir).unwrap();
@@ -389,6 +399,56 @@ fn live_winfsp_mount_io_background_dedup_and_umount() {
         "background dedup should have moved new_asset.txt out of overlay into packs"
     );
     assert!(stats.unique_chunks >= 2);
+}
+
+#[cfg(windows)]
+#[test]
+fn live_winfsp_mount_reports_failed_shutdown_marker() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new("shutdown_marker");
+    let root = tmp.0.join("store");
+    let src = tmp.0.join("src");
+    let mount = tmp.0.join("mnt");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a"), b"a").unwrap();
+    let store = DedupStore::init(&root, StoreConfig::default()).unwrap();
+    store.import_dir(&src, "ws", 1, None).unwrap();
+    let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+    let marker = store.overlay().clean_marker_path(backend.ws_id());
+    drop(backend);
+    let block_marker = || std::fs::OpenOptions::new().read(true).share_mode(1).open(&marker).unwrap();
+    let held = block_marker();
+    assert!(DedupWorkspaceBackend::open(store.clone(), "ws").is_err());
+    drop(held);
+    drop(store);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dedupfs"))
+        .arg("--store").arg(&root).args(["mount", "ws"]).arg(&mount).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fs_dedup::mount::active_mount_info_for_store(&root).is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("test mount failed to start");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let held = block_marker();
+    let result = fs_dedup::request_umount(&mount, false);
+    if child.try_wait().unwrap().is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("unmount returned before exit: {result:?}");
+    }
+    drop(held);
+    assert!(result.unwrap_err().to_string().contains("异常退出"));
+    assert_eq!(std::fs::read(&marker).unwrap(), b"dirty");
+    let reopened = DedupStore::open(&root).unwrap();
+    drop(DedupWorkspaceBackend::open(reopened, "ws").unwrap());
+    assert_eq!(std::fs::read(&marker).unwrap(), b"clean");
 }
 
 #[test]
@@ -1016,22 +1076,29 @@ fn parallel_import_preserves_exact_refcounts_and_fsck_repairs_drift() {
     assert_eq!(check.missing_chunks, 0);
     assert_eq!(check.mismatched_refcounts, 0);
     assert_eq!(check.orphan_chunks, 0);
-    assert_eq!(check.pack_accounting_fixed, 0);
+    assert_eq!(check.pack_accounting_diffs, 0);
 
     // Deliberately corrupt a refcount in SQLite and verify `fsck(true)` detects and repairs it!
     {
         let conn = store.open_conn().unwrap();
         conn.execute("UPDATE chunks SET refcount = 1", []).unwrap();
     }
+    store.open_conn().unwrap().execute("UPDATE packs SET dead_bytes = dead_bytes + 1", []).unwrap();
     let broken = store.fsck(false).unwrap();
     assert!(broken.mismatched_refcounts > 0);
+    assert!(broken.pack_accounting_diffs > 0);
+    assert_eq!(broken.pack_accounting_fixed, 0);
+    assert!(!broken.fixed);
 
     let fixed = store.fsck(true).unwrap();
     assert!(fixed.mismatched_refcounts > 0);
+    assert!(fixed.fixed);
+    assert_eq!(fixed.pack_accounting_fixed, broken.pack_accounting_diffs);
+    assert!(!store.fsck(true).unwrap().fixed);
     let after = store.fsck(false).unwrap();
     assert_eq!(after.mismatched_refcounts, 0);
     assert_eq!(after.missing_chunks, 0);
-    assert_eq!(after.pack_accounting_fixed, 0);
+    assert_eq!(after.pack_accounting_diffs, 0);
 }
 
 #[test]
@@ -1969,7 +2036,7 @@ fn r5_m1_m3_m6_dedup_duplicate_spill_accounting_and_blocked_checkpoint_clean_mar
 
     // 1. M6: Two identical ~5 MiB incompressible files (> DEDUP_MAX_BUFFER_BYTES = 4 MiB) in
     //    the SAME dedup batch both speculatively spill identical chunks into `.pack`.
-    //    `packs.live_bytes + dead_bytes` must stay 100% exact (`pack_accounting_fixed == 0`).
+    //    `packs.live_bytes + dead_bytes` must stay 100% exact (`pack_accounting_diffs == 0`).
     let mut big = vec![0u8; 5 * 1024 * 1024];
     let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
     for chunk in big.chunks_exact_mut(8) {
@@ -1996,7 +2063,7 @@ fn r5_m1_m3_m6_dedup_duplicate_spill_accounting_and_blocked_checkpoint_clean_mar
     assert_eq!(check.mismatched_refcounts, 0);
     assert_eq!(check.orphan_chunks, 0);
     assert_eq!(
-        check.pack_accounting_fixed, 0,
+        check.pack_accounting_diffs, 0,
         "duplicate speculative spills in the same dedup batch must be accounted in dead_bytes"
     );
 
@@ -2136,7 +2203,7 @@ fn r6_q3_interrupted_import_marker_forces_reverify_and_heals_torn_pack_and_overl
     assert_eq!(check.missing_chunks, 0);
     assert_eq!(check.mismatched_refcounts, 0);
     assert_eq!(check.orphan_chunks, 0);
-    assert_eq!(check.pack_accounting_fixed, 0);
+    assert_eq!(check.pack_accounting_diffs, 0);
 
     // Subsequent `--update` sees the cleared marker and takes the fast path again!
     let fast_again = reopened.import_dir_update(&src, "ws", 2, None).unwrap();
@@ -2361,7 +2428,7 @@ fn r7_r1_r3_store_wide_unsealed_scrub_and_epoch_scoped_update_recovery() {
     assert_eq!(check.missing_chunks, 0);
     assert_eq!(check.mismatched_refcounts, 0);
     assert_eq!(check.orphan_chunks, 0);
-    assert_eq!(check.pack_accounting_fixed, 0);
+    assert_eq!(check.pack_accounting_diffs, 0);
     assert_eq!(check.corrupt_chunks, 0);
 }
 

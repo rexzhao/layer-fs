@@ -197,6 +197,29 @@ hits and fallbacks count inode probes. Index and name-cache sizes are estimates,
 excluding process overhead and directory snapshots held by open handles.
 See the [read-write measurements](docs/perf-results/2026-12-17-p3-ghi/README.md).
 
+### Mount health and maintenance
+
+The GUI refreshes mount health every ten seconds. Expand the status row to see
+file and directory handles, decoded block cache counters, pending metadata,
+WAL size, checkpoint progress and the latest deduplication sweep. These values
+also appear under `runtime` in `dedupfs mounts`. Older daemons have no runtime
+snapshot. A daemon with a held lock and an unavailable control pipe appears as
+`responsive: false`. Retry after checking the mount log.
+
+- Dirty bytes sum the logical sizes of files awaiting size updates. Overlay
+  totals include busy and excluded files. A busy snapshot may omit these sizes.
+- Cache counts cover decoded block lookups within this daemon. Windows can
+  serve reads without making a lookup. Maintenance errors count failed flush,
+  checkpoint and deduplication jobs since startup.
+- Online deduplication runs inside the requested workspace's mount. A live
+  lock blocks offline deduplication even when the control pipe is unavailable.
+- `umount` waits up to 60 seconds after acknowledgement for the daemon to
+  exit. A timeout leaves shutdown unconfirmed. The GUI skips automatic GC
+  on failure. Use `--force` only after saving changes and closing applications.
+- FSCK distinguishes metadata differences from missing or corrupt chunks.
+  Enable `--verify-packs` for payload checks. After a metadata repair the GUI
+  repeats the metadata check and retains the original payload findings.
+
 ## Store layout
 
 ```

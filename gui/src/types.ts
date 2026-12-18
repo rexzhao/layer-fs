@@ -25,7 +25,30 @@ export interface AppConfig {
   dedupfsExeOverride: string | null;
 }
 
+export type MountTask = "启动中" | "卸载中" | "正在回收空间";
+export interface RuntimeStats {
+  uptime_secs: number;
+  open_files: number;
+  open_dirs: number;
+  cache: { bytes: number; limit: number; hits: number; misses: number; evictions: number };
+  dirty_inodes: number;
+  dirty_logical_bytes: number | null;
+  overlay: [number, number] | null;
+  wal_bytes: number | null;
+  checkpoint_pending: boolean;
+  dedup_running: boolean;
+  maintenance: {
+    flush: [number, boolean] | null;
+    checkpoint: [number, boolean] | null;
+    dedup: [number, number, DedupSummary | null] | null;
+    errors: number;
+    last_error: [number, string] | null;
+  };
+}
+
 export interface ActiveMountInfo {
+  runtime: RuntimeStats | null;
+  responsive: boolean;
   meta_mode: MountPrefs["metaMode"];
   resident: {
     inodes: number;
@@ -182,6 +205,7 @@ export interface FsckSummary {
   missing_chunks: number;
   mismatched_refcounts: number;
   orphan_chunks: number;
+  pack_accounting_diffs: number;
   pack_accounting_fixed: number;
   verified_chunks: number;
   corrupt_chunks: number;

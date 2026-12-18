@@ -157,24 +157,27 @@ fn push_unique(list: &mut Vec<String>, pat: &str) {
 }
 
 #[tauri::command]
-pub fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String> {
+pub async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String> {
     let config = state.config.lock().unwrap().clone();
     let dedupfs_exe = state
         .resolve_dedupfs_exe()
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
+    let (active_mounts, available_drive_letters) = refresh_mounts().await?;
     Ok(BootstrapPayload {
         config,
-        active_mounts: list_active_mounts(),
+        active_mounts,
         winfsp_ready: is_winfsp_installed(),
         dedupfs_exe,
-        available_drive_letters: available_drive_letters(),
+        available_drive_letters,
     })
 }
 
 #[tauri::command]
-pub fn refresh_mounts() -> Result<(Vec<ActiveMountInfo>, Vec<String>), String> {
-    Ok((list_active_mounts(), available_drive_letters()))
+pub async fn refresh_mounts() -> Result<(Vec<ActiveMountInfo>, Vec<String>), String> {
+    tauri::async_runtime::spawn_blocking(|| (list_active_mounts(), available_drive_letters()))
+        .await
+        .map_err(|e| format!("mount refresh failed: {e}"))
 }
 
 #[tauri::command]
@@ -735,9 +738,9 @@ pub async fn run_dedup(
 ) -> Result<DedupResult, String> {
     let entry = state.get_store(&store_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        if let Some(m) = find_active_mount_for_entry(&entry) {
-            let reply = fs_dedup::mount::trigger_live_dedup(&m.pipe_name, idle_secs)
-                .map_err(|e| e.to_string())?;
+        if let Some(reply) = fs_dedup::mount::forward_dedup_if_mounted(
+            Path::new(&entry.path), Some(&entry.active_workspace), idle_secs,
+        ).map_err(|e| e.to_string())? {
             return Ok(DedupResult {
                 mode: "live".to_owned(),
                 message: reply,

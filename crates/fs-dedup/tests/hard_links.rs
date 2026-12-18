@@ -42,7 +42,7 @@ impl Fixture {
                 s.corrupt_chunks,
                 s.mismatched_refcounts,
                 s.orphan_chunks,
-                s.pack_accounting_fixed
+                s.pack_accounting_diffs
             ),
             (0, 0, 0, 0, 0)
         );

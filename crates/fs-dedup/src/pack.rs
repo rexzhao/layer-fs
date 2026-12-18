@@ -256,7 +256,19 @@ impl PackWriter {
 type SingleFlightOutcome = std::result::Result<Arc<[u8]>, String>;
 type SingleFlightSlot = Arc<(Mutex<Option<SingleFlightOutcome>>, Condvar)>;
 
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct CacheStats {
+    pub bytes: usize,
+    pub limit: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
 struct CacheShard {
+    hits: u64,
+    misses: u64,
+    evictions: u64,
     map: HashMap<Hash32, (Arc<[u8]>, bool), Hash32BuildHasher>,
     in_flight: HashMap<Hash32, SingleFlightSlot, Hash32BuildHasher>,
     order: VecDeque<Hash32>,
@@ -270,6 +282,9 @@ impl CacheShard {
             map: HashMap::with_hasher(Hash32BuildHasher::default()),
             in_flight: HashMap::with_hasher(Hash32BuildHasher::default()),
             order: VecDeque::new(),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
             bytes: 0,
             limit,
         }
@@ -279,8 +294,10 @@ impl CacheShard {
     fn get(&mut self, hash: &Hash32) -> Option<Arc<[u8]>> {
         if let Some((data, referenced)) = self.map.get_mut(hash) {
             *referenced = true;
+            self.hits += 1;
             return Some(Arc::clone(data));
         }
+        self.misses += 1;
         None
     }
 
@@ -305,6 +322,7 @@ impl CacheShard {
                 }
             }
             if let Some((old, _)) = self.map.remove(&cand) {
+                self.evictions += 1;
                 self.bytes = self.bytes.saturating_sub(old.len());
             }
         }
@@ -426,6 +444,20 @@ impl PackStore {
             cache_enabled: per_shard > 0,
             verify_reads: true,
         }
+    }
+
+    // Counters use the existing shard locks. Never hold two shards at once.
+    pub(crate) fn cache_stats(&self) -> CacheStats {
+        let mut stats = CacheStats::default();
+        for shard in &self.cache {
+            let s = shard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            stats.bytes += s.bytes;
+            stats.limit += s.limit;
+            stats.hits += s.hits;
+            stats.misses += s.misses;
+            stats.evictions += s.evictions;
+        }
+        stats
     }
 
     /// Configures whether uncached `read_chunk()` calls verify BLAKE3-256 checksums (Q5).
@@ -812,6 +844,16 @@ mod tests {
             "expected Corrupt checksum mismatch, got {err:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_shard_counts_probes_and_evictions() {
+        let mut shard = CacheShard::new(2);
+        assert!(shard.get(&[0; 32]).is_none());
+        shard.insert([0; 32], Arc::from([1u8, 2]));
+        assert!(shard.get(&[0; 32]).is_some());
+        shard.insert([1; 32], Arc::from([3u8, 4]));
+        assert_eq!((shard.hits, shard.misses, shard.evictions, shard.bytes), (1, 1, 1, 2));
     }
 
     #[test]

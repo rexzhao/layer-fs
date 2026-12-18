@@ -20,7 +20,7 @@ import { api, errorMessage, normPathKey } from "./api";
 import { AddStoreModal } from "./components/AddStoreModal";
 import { UpdateCheck } from "./components/UpdateCheck";
 import { LogDrawer } from "./components/LogDrawer";
-import type { ActiveMountInfo, AppConfig, StoreEntry, StoreTab } from "./types";
+import type { MountTask, ActiveMountInfo, AppConfig, StoreEntry, StoreTab } from "./types";
 import { DriveView } from "./views/DriveView";
 import { SettingsView } from "./views/SettingsView";
 import { StorageView } from "./views/StorageView";
@@ -37,6 +37,7 @@ export default function App() {
     selectedStoreId: null,
     dedupfsExeOverride: null,
   });
+  const [tasks, setTasks] = useState<Record<string, { label: MountTask; start: number }>>({});
   const [activeMounts, setActiveMounts] = useState<ActiveMountInfo[]>([]);
   const [availableDriveLetters, setAvailableDriveLetters] = useState<string[]>([]);
   const [winfspReady, setWinfspReady] = useState(true);
@@ -148,6 +149,19 @@ export default function App() {
       config.stores.find((s) => s.id === config.selectedStoreId) ?? config.stores[0]
     );
   }, [config]);
+
+  const task = selectedStore && tasks[selectedStore.id];
+  const onMountTask = (label: MountTask | null) => {
+    if (!selectedStore) return;
+    const id = selectedStore.id;
+    const start = Date.now();
+    setTasks((current) => {
+      const next = { ...current };
+      if (label) next[id] = { label, start };
+      else delete next[id];
+      return next;
+    });
+  };
 
   const selectedMount = selectedStore
     ? mountByStoreKey.get(normPathKey(selectedStore.path)) ?? null
@@ -349,7 +363,7 @@ export default function App() {
 
                       <span
                         className={`w-2 h-2 rounded-full shrink-0 ${
-                          mount ? "bg-emerald-500" : "bg-slate-300"
+                          mount ? (mount.responsive ? "bg-emerald-500" : "bg-amber-500") : "bg-slate-300"
                         }`}
                       />
 
@@ -413,7 +427,9 @@ export default function App() {
         </aside>
 
         {/* Right Main Content */}
-        <main className="flex-1 min-w-0 bg-slate-50 overflow-hidden">
+        <main className="relative flex-1 min-w-0 bg-slate-50 overflow-hidden">
+          {task && <MountProgress {...task} />}
+          <div className="h-full" inert={Boolean(task)}>
           {!selectedStore ? (
             <div className="h-full flex flex-col items-center justify-center p-8 text-center space-y-4">
               <div className="w-16 h-16 rounded-2xl bg-blue-50 border border-blue-100 flex items-center justify-center text-blue-600">
@@ -440,13 +456,16 @@ export default function App() {
               availableDriveLetters={availableDriveLetters}
               winfspReady={winfspReady}
               dedupfsExe={dedupfsExe}
+              onMountTask={onMountTask}
               onMountsChanged={refreshMounts}
               onToast={notify}
             />
           ) : activeTab === "storage" ? (
             <StorageView
+              key={selectedStore.id}
               store={selectedStore}
               activeMount={selectedMount}
+              onMountTask={onMountTask}
               onMountsChanged={refreshMounts}
               onToast={notify}
             />
@@ -464,6 +483,7 @@ export default function App() {
               onToast={notify}
             />
           )}
+          </div>
         </main>
       </div>
 
@@ -549,6 +569,19 @@ export default function App() {
           <span className="break-all">{toast.msg}</span>
         </div>
       )}
+    </div>
+  );
+}
+
+function MountProgress({ label, start }: { label: MountTask; start: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <div role="status" className="absolute inset-0 z-30 grid place-items-center bg-white/80 text-sm text-slate-700">
+      {label} · 已等待 {Math.max(0, Math.floor((now - start) / 1000))} 秒
     </div>
   );
 }

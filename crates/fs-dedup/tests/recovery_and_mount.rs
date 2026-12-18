@@ -105,7 +105,7 @@ fn p1a_corrupt_chunk_in_place_marking_preserves_refcounts_on_reimport_and_remove
     assert_eq!(check1.corrupt_chunks, 1);
     assert_eq!(check1.missing_chunks, 0);
     assert_eq!(check1.mismatched_refcounts, 0);
-    assert_eq!(check1.pack_accounting_fixed, 0);
+    assert_eq!(check1.pack_accounting_diffs, 0);
 
     // Import identical content into ws2 -> repairs the chunk row in-place with refcount = 2!
     store.import_dir(&src2, "ws2", 2, None).unwrap();
@@ -144,7 +144,7 @@ fn p1a_corrupt_chunk_in_place_marking_preserves_refcounts_on_reimport_and_remove
     assert_eq!(check2.missing_chunks, 0);
     assert_eq!(check2.mismatched_refcounts, 0);
     assert_eq!(check2.orphan_chunks, 0);
-    assert_eq!(check2.pack_accounting_fixed, 0);
+    assert_eq!(check2.pack_accounting_diffs, 0);
 }
 
 /// Problem 1b: When a corrupt chunk is NOT repaired, deleting workspaces decrements its refcount
@@ -187,7 +187,7 @@ fn p1b_corrupt_chunk_survives_ws_delete_with_exact_refcount_when_not_repaired() 
     let c1 = store.fsck(false).unwrap();
     assert_eq!(c1.corrupt_chunks, 1);
     assert_eq!(c1.mismatched_refcounts, 0);
-    assert_eq!(c1.pack_accounting_fixed, 0);
+    assert_eq!(c1.pack_accounting_diffs, 0);
 
     // Delete ws1 -> refcount drops 2 -> 1, row stays corrupt = 1, pack accounting stays exact.
     store.remove_workspace("ws1").unwrap();
@@ -204,7 +204,7 @@ fn p1b_corrupt_chunk_survives_ws_delete_with_exact_refcount_when_not_repaired() 
     let c2 = store.fsck(false).unwrap();
     assert_eq!(c2.corrupt_chunks, 1);
     assert_eq!(c2.mismatched_refcounts, 0);
-    assert_eq!(c2.pack_accounting_fixed, 0);
+    assert_eq!(c2.pack_accounting_diffs, 0);
 
     // Delete ws2 -> refcount hits 0, row is deleted, dead_bytes is NOT double-counted!
     store.remove_workspace("ws2").unwrap();
@@ -212,7 +212,7 @@ fn p1b_corrupt_chunk_survives_ws_delete_with_exact_refcount_when_not_repaired() 
     assert_eq!(c3.total_chunks, 0);
     assert_eq!(c3.corrupt_chunks, 0);
     assert_eq!(c3.missing_chunks, 0);
-    assert_eq!(c3.pack_accounting_fixed, 0);
+    assert_eq!(c3.pack_accounting_diffs, 0);
 }
 
 /// Problem 1c (S1b): A transient Windows sharing violation (`share_mode(0)`) on an unsealed pack
@@ -290,7 +290,7 @@ fn p1c_transient_io_error_during_scrub_does_not_mark_corrupt_or_fail_open() {
     assert_eq!(check.corrupt_chunks, 0);
     assert_eq!(check.missing_chunks, 0);
     assert_eq!(check.mismatched_refcounts, 0);
-    assert_eq!(check.pack_accounting_fixed, 0);
+    assert_eq!(check.pack_accounting_diffs, 0);
 
     // Reference `Error` so unused-import lint stays quiet across cfg targets.
     let _: fn() -> Option<Error> = || None;
@@ -367,10 +367,15 @@ fn p2_mount_liveness_lock_detects_live_handle_and_cleans_stale_lock() {
         "fsck --fix must be refused while liveness lock is held"
     );
 
+    // Even with no candidates, offline dedup can compact the overlay.
+    assert!(store.dedup_workspace(None, 0, |_, _| false).unwrap_err()
+        .to_string().contains("refusing offline dedup"));
+
     // 3. Releasing the handle simulates process exit/crash: next check cleans it up and unblocks ops.
     drop(live_handle);
     assert!(fs_dedup::mount::has_active_mount_lock(&store_dir).is_none());
     assert!(!live_lock_path.exists());
+    store.dedup_workspace(None, 0, |_, _| false).unwrap();
     store.import_dir(&src2, "ws2", 1, None).unwrap();
 }
 

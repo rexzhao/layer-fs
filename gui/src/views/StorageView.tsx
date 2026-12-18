@@ -1,3 +1,4 @@
+import { fsckStatus } from "../fsck";
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
@@ -23,6 +24,7 @@ import type {
 interface Props {
   store: StoreEntry;
   activeMount: ActiveMountInfo | null;
+  onMountTask: (label: import("../types").MountTask | null) => void;
   onMountsChanged: () => Promise<void>;
   onToast: (msg: string, kind?: "ok" | "err") => void;
 }
@@ -30,7 +32,7 @@ interface Props {
 // Cache manually-refreshed stats per storeId within the current GUI session
 const statsCache = new Map<string, { overview: StoreOverview; updatedAt: string }>();
 
-export function StorageView({ store, activeMount, onMountsChanged, onToast }: Props) {
+export function StorageView({ store, activeMount, onMountTask, onMountsChanged, onToast }: Props) {
   const initialCached = statsCache.get(store.id);
   const [overview, setOverview] = useState<StoreOverview | null>(initialCached?.overview ?? null);
   const [updatedAt, setUpdatedAt] = useState<string | null>(initialCached?.updatedAt ?? null);
@@ -49,7 +51,11 @@ export function StorageView({ store, activeMount, onMountsChanged, onToast }: Pr
   const [fsckFix, setFsckFix] = useState(false);
   const [fsckVerifyPacks, setFsckVerifyPacks] = useState(false);
   const [fsckBusy, setFsckBusy] = useState(false);
-  const [fsckRes, setFsckRes] = useState<FsckSummary | null>(null);
+  const [fsckRes, setFsckRes] = useState<(FsckSummary & {
+    packs: boolean;
+    recheck?: FsckSummary;
+  }) | null>(null);
+  const status = fsckRes && fsckStatus(fsckRes, fsckRes.recheck);
 
   const load = async () => {
     setLoading(true);
@@ -94,29 +100,36 @@ export function StorageView({ store, activeMount, onMountsChanged, onToast }: Pr
     setGcBusy(true);
     try {
       if (unmountFirst && activeMount) {
-        await api.unmountPoint(activeMount.mount_point, false);
-        await onMountsChanged();
+        onMountTask("卸载中");
+        try {
+          await api.unmountPoint(activeMount.mount_point, false);
+        } finally {
+          await onMountsChanged();
+        }
       }
+      onMountTask("正在回收空间");
       const res = await api.runGc(store.id, gcThreshold);
       setGcRes(res);
       onToast(`GC 完成，回收 ${fmtBytes(res.reclaimed_disk_bytes)}（可点击「刷新统计」查看最新空间）`);
     } catch (e) {
       onToast(errorMessage(e), "err");
     } finally {
+      onMountTask(null);
       setGcBusy(false);
     }
   };
 
   const handleFsck = async () => {
     setFsckBusy(true);
+    setFsckRes(null);
     try {
       const res = await api.runFsck(store.id, fsckFix, fsckVerifyPacks);
-      setFsckRes(res);
-      const healthy = res.missing_chunks === 0 && res.corrupt_chunks === 0;
-      onToast(
-        healthy ? "FSCK 校验通过" : `发现 ${res.missing_chunks} 缺失 / ${res.corrupt_chunks} 损坏块`,
-        healthy ? "ok" : "err",
-      );
+      const result = { ...res, packs: fsckVerifyPacks };
+      setFsckRes(result);
+      const recheck = res.fixed ? await api.runFsck(store.id, false, false) : undefined;
+      setFsckRes({ ...result, recheck });
+      const outcome = fsckStatus(res, recheck);
+      onToast(`FSCK ${res.fixed ? "修复后复查" : ""}${outcome}`, outcome === "正常" ? "ok" : "err");
     } catch (e) {
       onToast(errorMessage(e), "err");
     } finally {
@@ -337,7 +350,7 @@ export function StorageView({ store, activeMount, onMountsChanged, onToast }: Pr
           </div>
           <button
             onClick={handleDedup}
-            disabled={dedupBusy}
+            disabled={dedupBusy || activeMount?.responsive === false}
             className="w-full flex items-center justify-center gap-1.5 py-2 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 disabled:opacity-50"
           >
             {dedupBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -387,7 +400,7 @@ export function StorageView({ store, activeMount, onMountsChanged, onToast }: Pr
           {activeMount ? (
             <button
               onClick={() => handleGc(true)}
-              disabled={gcBusy}
+              disabled={gcBusy || activeMount?.responsive === false}
               className="w-full flex items-center justify-center gap-1.5 py-2 rounded-lg bg-amber-600 text-white text-xs font-medium hover:bg-amber-700 disabled:opacity-50"
             >
               {gcBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -438,23 +451,33 @@ export function StorageView({ store, activeMount, onMountsChanged, onToast }: Pr
             {fsckRes && (
               <div
                 className={`rounded-lg border p-2.5 text-xs font-mono space-y-0.5 ${
-                  fsckRes.missing_chunks === 0 && fsckRes.corrupt_chunks === 0
-                    ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-                    : "bg-red-50 border-red-200 text-red-800"
+                  status === "正常" ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                    : status === "数据异常" ? "bg-red-50 border-red-200 text-red-800"
+                    : "bg-amber-50 border-amber-200 text-amber-800"
                 }`}
               >
                 <div className="flex items-center gap-1 font-semibold">
-                  {fsckRes.missing_chunks === 0 && fsckRes.corrupt_chunks === 0 ? (
+                  {status === "正常" ? (
                     <CheckCircle2 className="w-3.5 h-3.5" />
                   ) : (
                     <AlertTriangle className="w-3.5 h-3.5" />
                   )}
-                  扫描 {fmtNum(fsckRes.files_scanned)} 文件 / {fmtNum(fsckRes.total_chunks)} 块
+                  {status} · 扫描 {fmtNum(fsckRes.files_scanned)} 文件 / {fmtNum(fsckRes.total_chunks)} 块
                 </div>
                 <div>
-                  缺失={fsckRes.missing_chunks} 损坏={fsckRes.corrupt_chunks} 孤儿=
-                  {fsckRes.orphan_chunks} 引用偏差={fsckRes.mismatched_refcounts}
+                  {fsckRes.packs ? `已验证 ${fmtNum(fsckRes.verified_chunks)} 块内容` : "仅检查元数据，未验证块内容"}
                 </div>
+                <div>初检缺失 {fsckRes.missing_chunks} · 损坏 {fsckRes.corrupt_chunks}</div>
+                <div>
+                  孤立块 {fsckRes.orphan_chunks} · 引用偏差 {fsckRes.mismatched_refcounts} · Pack 偏差 {fsckRes.pack_accounting_diffs}
+                </div>
+                {fsckRes.fixed && <div>
+                  已清理 {fsckRes.orphan_chunks} 个孤立块，修正 {fsckRes.mismatched_refcounts} 项引用和 {fsckRes.pack_accounting_fixed} 项 Pack 统计
+                </div>}
+                {fsckRes.recheck && <div>
+                  元数据复查剩余 {fsckRes.recheck.mismatched_refcounts + fsckRes.recheck.orphan_chunks + fsckRes.recheck.pack_accounting_diffs} 项偏差，
+                  缺失 {fsckRes.recheck.missing_chunks} · 损坏标记 {fsckRes.recheck.corrupt_chunks}
+                </div>}
               </div>
             )}
           </div>

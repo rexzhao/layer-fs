@@ -142,7 +142,7 @@ pub struct ImportSummary {
 }
 
 /// Summary returned by `dedup_workspace`.
-#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct DedupSummary {
     pub scanned: u64,
     pub deduped_files: u64,
@@ -195,6 +195,7 @@ pub struct FsckSummary {
     pub missing_chunks: u64,
     pub mismatched_refcounts: u64,
     pub orphan_chunks: u64,
+    pub pack_accounting_diffs: u64,
     pub pack_accounting_fixed: u64,
     pub verified_chunks: u64,
     pub corrupt_chunks: u64,
@@ -704,6 +705,16 @@ impl DedupStore {
     /// Opens an additional WAL SQLite connection for concurrent workspace reads/writes.
     pub fn open_conn(&self) -> Result<Connection> {
         open_meta_connection(&self.meta_path)
+    }
+
+    // Point lookup in the existing per-workspace summary. Skip a busy writer.
+    pub(crate) fn overlay_counts(&self, ws_id: u64) -> Option<(u64, u64)> {
+        let conn = self.meta.try_lock().ok()?;
+        conn.query_row(
+            "SELECT overlay_files, overlay_bytes FROM workspace_stats WHERE ws_id = ?1",
+            [ws_id as i64],
+            |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+        ).ok()
     }
 
     /// Acquires the single shared SQLite write connection for this store so foreground workspace
@@ -3555,6 +3566,31 @@ impl DedupStore {
     where
         F: Fn(u64, u64) -> bool,
     {
+        // Serialize even the empty-candidate compaction path with mount registration.
+        let guard = self.acquire_pack_lock_only_with_timeout(Duration::from_secs(5))?;
+        if let Some(mp) = crate::mount::active_mount_for_store(&self.root) {
+            return Err(Error::Other(format!("refusing offline dedup while mounted at {mp}")));
+        }
+        self.sync_pack_writer_from_db()?;
+        self.dedup_inner(ws_name, idle_secs, is_busy, Some(guard))
+    }
+
+    pub(crate) fn dedup_mounted(
+        &self,
+        workspace: &str,
+        idle_secs: u64,
+        is_busy: impl Fn(u64, u64) -> bool,
+    ) -> Result<DedupSummary> {
+        self.dedup_inner(Some(workspace), idle_secs, is_busy, None)
+    }
+
+    fn dedup_inner(
+        &self,
+        ws_name: Option<&str>,
+        idle_secs: u64,
+        is_busy: impl Fn(u64, u64) -> bool,
+        offline_guard: Option<PackWriteGuard<'_>>,
+    ) -> Result<DedupSummary> {
         let cutoff_ns = now_ns().saturating_sub((idle_secs as i64).saturating_mul(1_000_000_000));
         let (ws_filter, candidates) = {
             let conn = self.meta.lock().unwrap();
@@ -3630,7 +3666,10 @@ impl DedupStore {
             return Ok(summary);
         }
 
-        let _pack_guard = self.acquire_pack_write_lock()?;
+        let _pack_guard = match offline_guard {
+            Some(guard) => guard,
+            None => self.acquire_pack_write_lock()?,
+        };
         // R1: Before reusing any existing chunks during dedup, scrub unsealed packs if ANY
         // workspace has an interrupted import so dedup never references torn/corrupt chunks!
         self.scrub_unsealed_packs_if_interrupted_locked()?;
@@ -4444,10 +4483,7 @@ impl DedupStore {
         if self.link_format {
             crate::links::verify(&tx)?;
         }
-        let mut summary = FsckSummary {
-            fixed: fix,
-            ..FsckSummary::default()
-        };
+        let mut summary = FsckSummary::default();
 
         // 1. Scan all chunk-backed file manifests within one consistent transaction snapshot.
         let invalid: bool = tx.query_row(
@@ -4565,7 +4601,7 @@ impl DedupStore {
                 let data_bytes = size_bytes.saturating_sub(crate::pack::PACK_HEADER_BYTES);
                 let real_dead = data_bytes.saturating_sub(real_live);
                 if real_live != db_live || real_dead != db_dead {
-                    summary.pack_accounting_fixed += 1;
+                    summary.pack_accounting_diffs += 1;
                     pack_fixes.push((pack_id, real_live, real_dead));
                 }
             }
@@ -4592,6 +4628,8 @@ impl DedupStore {
                 }
             }
             tx.commit()?;
+            summary.fixed = true;
+            summary.pack_accounting_fixed = pack_fixes.len() as u64;
             self.clear_chunk_loc_cache();
         } else {
             tx.finish()?;

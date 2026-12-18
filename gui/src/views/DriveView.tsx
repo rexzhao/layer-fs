@@ -1,3 +1,4 @@
+import { RuntimePanel } from "../components/RuntimePanel";
 import { useEffect, useMemo, useState } from "react";
 import {
   ChevronRight,
@@ -34,6 +35,7 @@ interface Props {
   availableDriveLetters: string[];
   winfspReady: boolean;
   dedupfsExe: string | null;
+  onMountTask: (label: import("../types").MountTask | null) => void;
   onMountsChanged: () => Promise<void>;
   onToast: (msg: string, kind?: "ok" | "err") => void;
 }
@@ -44,13 +46,14 @@ export function DriveView({
   availableDriveLetters,
   winfspReady,
   dedupfsExe,
+  onMountTask,
   onMountsChanged,
   onToast,
 }: Props) {
   const [mountPoint, setMountPoint] = useState(store.mountPrefs.mountPoint || "Z:");
   const [mounting, setMounting] = useState(false);
   const [unmounting, setUnmounting] = useState(false);
-  const [forceUnmountOffer, setForceUnmountOffer] = useState<string | null>(null);
+  const [forceUnmountOffer, setForceUnmountOffer] = useState<{ pid: number; message: string } | null>(null);
 
   const [relPath, setRelPath] = useState("");
   const [entries, setEntries] = useState<DirEntryWithVcs[]>([]);
@@ -118,6 +121,7 @@ export function DriveView({
   }, [entries, search]);
 
   const handleMount = async () => {
+    onMountTask("启动中");
     setMounting(true);
     setForceUnmountOffer(null);
     try {
@@ -127,26 +131,29 @@ export function DriveView({
     } catch (e) {
       onToast(errorMessage(e), "err");
     } finally {
+      onMountTask(null);
       setMounting(false);
     }
   };
 
   const handleUnmount = async (force: boolean) => {
     if (!activeMount) return;
+    onMountTask("卸载中");
     setUnmounting(true);
     setForceUnmountOffer(null);
     try {
-      const [reply] = await api.unmountPoint(activeMount.mount_point, force);
-      await onMountsChanged();
-      onToast(`已卸载 ${activeMount.mount_point}（${reply}）`);
+      await api.unmountPoint(activeMount.mount_point, force);
+      onToast(`已卸载 ${activeMount.mount_point}`);
     } catch (e) {
       const msg = errorMessage(e);
-      if (!force) {
-        setForceUnmountOffer(msg);
+      if (!force && /^[1-9]\d* open file handle\(s\); close files or pass --force$/.test(msg)) {
+        setForceUnmountOffer({ pid: activeMount.pid, message: msg });
       } else {
         onToast(msg, "err");
       }
     } finally {
+      await onMountsChanged();
+      onMountTask(null);
       setUnmounting(false);
     }
   };
@@ -187,7 +194,11 @@ export function DriveView({
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="text-base font-semibold text-slate-900 truncate">{store.name}</h1>
-                {activeMount ? (
+                {activeMount && !activeMount.responsive ? (
+                  <button onClick={onMountsChanged} className="text-xs text-amber-700">
+                    {activeMount.mount_point} 服务未响应 · 点击重试
+                  </button>
+                ) : activeMount ? (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
                     已挂载 · {activeMount.mount_point} · {activeMount.meta_mode === "resident" ? "常驻" : "SQLite"}
@@ -217,6 +228,7 @@ export function DriveView({
             {activeMount ? (
               <>
                 <button
+                  disabled={!activeMount.responsive}
                   onClick={() => mountedRootPath && api.openInExplorer(mountedRootPath)}
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50"
                 >
@@ -224,6 +236,7 @@ export function DriveView({
                   打开 {activeMount.mount_point}
                 </button>
                 <button
+                  disabled={!activeMount.responsive}
                   onClick={() => mountedRootPath && api.openInTerminal(mountedRootPath)}
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50"
                 >
@@ -232,7 +245,7 @@ export function DriveView({
                 </button>
                 <button
                   onClick={() => handleUnmount(false)}
-                  disabled={unmounting}
+                  disabled={unmounting || !activeMount.responsive}
                   className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-red-200 bg-red-50 text-xs font-medium text-red-700 hover:bg-red-100 disabled:opacity-50"
                 >
                   {unmounting ? (
@@ -277,9 +290,9 @@ export function DriveView({
           </div>
         </div>
 
-        {forceUnmountOffer && (
+        {activeMount?.responsive && forceUnmountOffer?.pid === activeMount.pid && (
           <div className="flex items-center justify-between gap-3 rounded-lg bg-amber-50 border border-amber-200 px-3.5 py-2 text-xs text-amber-800">
-            <span className="truncate">常规卸载失败（可能有程序占用文件句柄）：{forceUnmountOffer}</span>
+            <span className="truncate">仍有打开的文件，强制卸载可能丢失未保存的写入。{forceUnmountOffer.message}</span>
             <button
               onClick={() => handleUnmount(true)}
               className="shrink-0 px-3 py-1 rounded-md bg-red-600 text-white font-medium hover:bg-red-700"
@@ -289,6 +302,8 @@ export function DriveView({
           </div>
         )}
       </div>
+
+      {activeMount?.runtime && <RuntimePanel key={activeMount.pid} stats={activeMount.runtime} />}
 
       {/* Directory Toolbar */}
       <div className="px-6 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
