@@ -143,8 +143,11 @@ pub struct ImportSummary {
 
 /// Summary returned by `dedup_workspace`.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct DedupSummary {
     pub scanned: u64,
+    pub candidate_scan_us: u64,
+    pub commit_wait_us: u64,
     pub deduped_files: u64,
     pub skipped_busy: u64,
     pub skipped_changed: u64,
@@ -168,6 +171,7 @@ pub struct GcSummary {
 /// One directory entry returned by read-only store browsing.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct StoreDirEntry {
+    pub vcs_candidate: bool,
     pub name: String,
     pub rel_path: String,
     pub is_dir: bool,
@@ -1773,12 +1777,16 @@ impl DedupStore {
         }
         let prefix = rel_path.trim_matches(['/', '\\']).replace('\\', "/");
         let mut stmt = conn.prepare(
-            "SELECT display_name(d.folded_name,d.case_mask), d.kind, COALESCE(i.size, 0), COALESCE(i.storage_mode, 0), COALESCE(i.written_ns, 0)
+            "SELECT display_name(d.folded_name,d.case_mask), d.kind, COALESCE(i.size, 0), COALESCE(i.storage_mode, 0), COALESCE(i.written_ns, 0),
+                    CASE WHEN d.kind = ?3 THEN EXISTS (
+                        SELECT 1 FROM dentries v WHERE v.ws_id = d.ws_id AND v.parent_id = d.child_id
+                        AND v.folded_name IN (CAST('.GIT' AS BLOB), CAST('.SVN' AS BLOB))
+                    ) ELSE 0 END
              FROM dentries d
              LEFT JOIN inodes i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
              WHERE d.ws_id = ?1 AND d.parent_id = ?2",
         )?;
-        let rows = stmt.query_map(params![ws_id as i64, dir_inode as i64], |r| {
+        let rows = stmt.query_map(params![ws_id as i64, dir_inode as i64, KIND_DIR], |r| {
             let raw_name: Vec<u8> = r.get(0)?;
             let name = String::from_utf8_lossy(&raw_name).into_owned();
             let k: i64 = r.get(1)?;
@@ -1791,6 +1799,7 @@ impl DedupStore {
                 format!("{prefix}/{name}")
             };
             Ok(StoreDirEntry {
+                vcs_candidate: r.get(5)?,
                 name,
                 rel_path: entry_rel,
                 is_dir: k as u8 == KIND_DIR,
@@ -1803,11 +1812,7 @@ impl DedupStore {
         for row in rows {
             out.push(row?);
         }
-        out.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-        });
+        out.sort_by_cached_key(|item| (!item.is_dir, item.name.to_ascii_lowercase()));
         Ok(out)
     }
 
@@ -3592,69 +3597,56 @@ impl DedupStore {
         offline_guard: Option<PackWriteGuard<'_>>,
     ) -> Result<DedupSummary> {
         let cutoff_ns = now_ns().saturating_sub((idle_secs as i64).saturating_mul(1_000_000_000));
-        let (ws_filter, candidates) = {
-            let conn = self.meta.lock().unwrap();
-            let ws_filter = match ws_name {
-                Some(name) => Some(find_workspace_id(&conn, name)?),
-                None => None,
-            };
-            let mut out = Vec::new();
-            if let Some(ws_id) = ws_filter {
-                let mut stmt = conn.prepare(
-                    "SELECT ws_id, inode_id, size, written_ns FROM inodes
-                     WHERE ws_id = ?1 AND kind = ?2 AND storage_mode = ?3 AND pinned_overlay = 0 AND dirty_since_ns <= ?4",
+        let ro_conn = self.open_readonly_conn()?;
+        let ws_filter = ws_name.map(|name| find_workspace_id(&ro_conn, name)).transpose()?;
+        let mut workspaces = match ws_filter {
+            Some(id) => vec![id],
+            None => {
+                let mut stmt = ro_conn.prepare("SELECT ws_id FROM workspaces ORDER BY ws_id")?;
+                let ids = stmt.query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+                ids.collect::<rusqlite::Result<Vec<_>>>()?
+            }
+        }.into_iter();
+
+        // Resume in idx_inodes_overlay order. OFFSET would skip rows removed by our own
+        // commits. Never retain a read transaction across hashing, callbacks or WAL writes.
+        const PAGE_SIZE: usize = 1024;
+        let mut workspace = workspaces.next();
+        let mut cursor = (i64::MIN, -1i64);
+        let mut next_page = |summary: &mut DedupSummary| -> Result<_> {
+            let start = Instant::now();
+            let mut page = Vec::new();
+            while let Some(ws_id) = workspace {
+                let mut stmt = ro_conn.prepare_cached(
+                    "SELECT inode_id, size, written_ns, dirty_since_ns FROM inodes
+                     WHERE ws_id=?1 AND storage_mode=1 AND pinned_overlay=0 AND kind=?2
+                       AND dirty_since_ns<=?3 AND (dirty_since_ns,inode_id)>(?4,?5)
+                     ORDER BY dirty_since_ns,inode_id LIMIT ?6",
                 )?;
-                let rows = stmt.query_map(
-                    params![
-                        ws_id as i64,
-                        i64::from(KIND_FILE),
-                        i64::from(STORAGE_OVERLAY),
-                        cutoff_ns
-                    ],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)? as u64,
-                            r.get::<_, i64>(1)? as u64,
-                            r.get::<_, i64>(2)? as u64,
-                            r.get::<_, i64>(3)?,
-                        ))
-                    },
-                )?;
-                for row in rows {
-                    out.push(row?);
+                let mut rows = stmt.query(params![
+                    ws_id as i64, KIND_FILE, cutoff_ns, cursor.0, cursor.1, PAGE_SIZE as i64
+                ])?;
+                while let Some(row) = rows.next()? {
+                    let inode = row.get::<_, i64>(0)?;
+                    cursor = (row.get(3)?, inode);
+                    page.push((ws_id, inode as u64, row.get::<_, i64>(1)? as u64, row.get::<_, i64>(2)?, cursor.0));
                 }
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT ws_id, inode_id, size, written_ns FROM inodes
-                     WHERE kind = ?1 AND storage_mode = ?2 AND pinned_overlay = 0 AND dirty_since_ns <= ?3",
-                )?;
-                let rows = stmt.query_map(
-                    params![
-                        i64::from(KIND_FILE),
-                        i64::from(STORAGE_OVERLAY),
-                        cutoff_ns
-                    ],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)? as u64,
-                            r.get::<_, i64>(1)? as u64,
-                            r.get::<_, i64>(2)? as u64,
-                            r.get::<_, i64>(3)?,
-                        ))
-                    },
-                )?;
-                for row in rows {
-                    out.push(row?);
+                if page.len() < PAGE_SIZE {
+                    workspace = workspaces.next();
+                    cursor = (i64::MIN, -1);
+                }
+                if !page.is_empty() {
+                    break;
                 }
             }
-            (ws_filter, out)
+            summary.candidate_scan_us += start.elapsed().as_micros() as u64;
+            summary.scanned += page.len() as u64;
+            Ok(page.into_iter())
         };
 
-        let mut summary = DedupSummary {
-            scanned: candidates.len() as u64,
-            ..Default::default()
-        };
-        if candidates.is_empty() {
+        let mut summary = DedupSummary::default();
+        let mut candidates = next_page(&mut summary)?;
+        if candidates.len() == 0 {
             match ws_filter {
                 Some(ws_id) => {
                     let _ = self.overlay.compact_if_needed(ws_id);
@@ -3673,10 +3665,6 @@ impl DedupStore {
         // R1: Before reusing any existing chunks during dedup, scrub unsealed packs if ANY
         // workspace has an interrupted import so dedup never references torn/corrupt chunks!
         self.scrub_unsealed_packs_if_interrupted_locked()?;
-
-        // Open a dedicated read-only connection so path resolution and chunk existence checks
-        // never contend with `self.meta` write locks during background dedup.
-        let ro_conn = self.open_readonly_conn()?;
 
         // Reconstruct relative path for each candidate when `no_dedup` directory rules are configured.
         // Force `INDEXED BY idx_dentries_child` because `dentries` is `WITHOUT ROWID` and without
@@ -3791,6 +3779,7 @@ impl DedupStore {
             inode_id: u64,
             expected_size: u64,
             expected_written_ns: i64,
+            expected_dirty_ns: i64,
             actual_len: u64,
             entries: Vec<ManifestEntry>,
             entry_first_span: HashMap<Hash32, (u64, u32)>,
@@ -3826,6 +3815,7 @@ impl DedupStore {
                         && !cur.pinned_overlay
                         && cur.size == item.expected_size
                         && cur.written_ns == item.expected_written_ns
+                        && cur.dirty_since_ns == item.expected_dirty_ns
                         && cur.size == item.actual_len
                 });
                 if !valid {
@@ -3930,7 +3920,9 @@ impl DedupStore {
                 }
 
                 {
+                    let wait = Instant::now();
                     let mut conn = self.meta.lock().unwrap();
+                    summary.commit_wait_us += wait.elapsed().as_micros() as u64;
                     let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
                     let tx_res: Result<()> = (|| {
                         let tx = begin_write_tx(&mut conn)?;
@@ -3945,6 +3937,7 @@ impl DedupStore {
                                     && !c.pinned_overlay
                                     && c.size == item.expected_size
                                     && c.written_ns == item.expected_written_ns
+                                    && c.dirty_since_ns == item.expected_dirty_ns
                                     && c.size == item.actual_len
                             });
                             if ok {
@@ -4102,7 +4095,19 @@ impl DedupStore {
         let mut pending_batch_bytes: u64 = 0;
         let mut touched_workspaces: HashSet<u64> = HashSet::new();
 
-        for (ws_id, inode_id, expected_size, expected_written_ns) in candidates {
+        loop {
+            let Some((ws_id, inode_id, expected_size, expected_written_ns, expected_dirty_ns)) =
+                candidates.next()
+            else {
+                // Finish pending spills before issuing another fallible query.
+                flush_dedup_batch(&mut pending_batch, &mut summary)?;
+                pending_batch_bytes = 0;
+                candidates = next_page(&mut summary)?;
+                if candidates.len() == 0 {
+                    break;
+                }
+                continue;
+            };
             if is_busy(ws_id, inode_id) {
                 summary.skipped_busy += 1;
                 continue;
@@ -4183,6 +4188,7 @@ impl DedupStore {
                 inode_id,
                 expected_size,
                 expected_written_ns,
+                expected_dirty_ns,
                 actual_len,
                 entries,
                 entry_first_span,
@@ -4201,7 +4207,6 @@ impl DedupStore {
             }
         }
 
-        flush_dedup_batch(&mut pending_batch, &mut summary)?;
         for ws_id in touched_workspaces {
             let _ = self.overlay.compact_if_needed(ws_id);
         }

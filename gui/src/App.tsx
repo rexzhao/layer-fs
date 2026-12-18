@@ -451,6 +451,7 @@ export default function App() {
             </div>
           ) : activeTab === "drive" ? (
             <DriveView
+              key={selectedStore.id}
               store={selectedStore}
               activeMount={selectedMount}
               availableDriveLetters={availableDriveLetters}

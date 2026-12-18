@@ -1,5 +1,6 @@
 import { RuntimePanel } from "../components/RuntimePanel";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { filterEntries, probeBranches, probePaths, rowHeight, visibleRange } from "../directory";
 import {
   ChevronRight,
   Copy,
@@ -23,7 +24,7 @@ import { DeleteModal } from "../components/DeleteModal";
 import { ImportModal } from "../components/ImportModal";
 import type {
   ActiveMountInfo,
-  DirEntryWithVcs,
+  VcsInfo,
   StoreDirEntry,
   StoreEntry,
   SubtreeSummary,
@@ -56,7 +57,15 @@ export function DriveView({
   const [forceUnmountOffer, setForceUnmountOffer] = useState<{ pid: number; message: string } | null>(null);
 
   const [relPath, setRelPath] = useState("");
-  const [entries, setEntries] = useState<DirEntryWithVcs[]>([]);
+  const [entries, setEntries] = useState<StoreDirEntry[]>([]);
+  const listingId = useRef(0);
+  const list = useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [height, setHeight] = useState(0);
+  const [probing, setProbing] = useState(false);
+  const [probeError, setProbeError] = useState("");
+  const [branchVersion, setBranchVersion] = useState(0);
+  const branches = useMemo(() => new Map<string, VcsInfo | null>(), [entries, activeMount?.pid]);
   const [loadingEntries, setLoadingEntries] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -79,22 +88,40 @@ export function DriveView({
   }, [store.id]);
 
   const loadEntries = async (targetRel = relPath) => {
+    const id = ++listingId.current;
     setLoadingEntries(true);
+    setEntries([]);
+    setSummaries({});
+    setProbeError("");
     setListError(null);
     try {
       const items = await api.listStoreEntries(store.id, targetRel);
-      setEntries(items);
+      if (id === listingId.current) setEntries(items);
     } catch (e) {
-      setEntries([]);
+      if (id !== listingId.current) return;
       setListError(errorMessage(e));
     } finally {
-      setLoadingEntries(false);
+      if (id === listingId.current) setLoadingEntries(false);
     }
   };
 
   useEffect(() => {
     void loadEntries(relPath);
-  }, [store.id, relPath, activeMount?.mount_point]);
+    return () => { listingId.current++; };
+  }, [store.id, store.activeWorkspace, relPath, activeMount?.pid]);
+
+  useLayoutEffect(() => {
+    const el = list.current!;
+    const observer = new ResizeObserver(() => setHeight(el.clientHeight));
+    observer.observe(el);
+    setHeight(el.clientHeight);
+    return () => observer.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    list.current!.scrollTop = 0;
+    setScrollTop(0);
+  }, [entries, search]);
 
   const driveOptions = useMemo(
     () => buildMountPointOptions([mountPoint], availableDriveLetters),
@@ -110,15 +137,34 @@ export function DriveView({
     }));
   }, [relPath]);
 
-  const filteredEntries = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return entries;
-    return entries.filter(
-      (item) =>
-        item.entry.name.toLowerCase().includes(q) ||
-        item.vcs?.branch.toLowerCase().includes(q),
-    );
-  }, [entries, search]);
+  const filteredEntries = useMemo(
+    () => filterEntries(entries, search, branches),
+    [entries, search, branches, branchVersion],
+  );
+  const { start, end } = visibleRange(filteredEntries.length, scrollTop, height);
+  const searching = Boolean(search.trim());
+  const probeStart = searching ? 0 : start;
+  const probeEnd = searching ? entries.length : end;
+  const mountPid = activeMount?.responsive ? activeMount.pid : null;
+
+  useEffect(() => {
+    const paths = mountPid ? probePaths(entries, probeStart, probeEnd, branches) : [];
+    setProbing(paths.length > 0);
+    if (!mountPid || !paths.length) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    // Let the names paint first and coalesce fast scrolling.
+    const timer = setTimeout(() => {
+      void probeBranches(paths, batch => api.detectDirectoryVcs(store.id, mountPid, batch),
+        branches, signal, () => setBranchVersion(v => v + 1))
+        .catch(e => { if (!signal.aborted) setProbeError(errorMessage(e)); })
+        .finally(() => { if (!signal.aborted) setProbing(false); });
+    }, 75);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [entries, branches, store.id, mountPid, probeStart, probeEnd]);
 
   const handleMount = async () => {
     onMountTask("启动中");
@@ -369,7 +415,13 @@ export function DriveView({
       </div>
 
       {/* Directory Entries List */}
-      <div className="flex-1 overflow-auto p-6">
+      {(probeError || (searching && probing)) && (
+        <div className="px-6 py-1 text-xs text-slate-600" role="status">
+          {probeError ? `部分分支信息未加载 · ${probeError}` : "正在搜索其他目录的分支…"}
+        </div>
+      )}
+      <div ref={list} onScroll={e => setScrollTop(e.currentTarget.scrollTop)}
+        className="flex-1 overflow-auto px-6 py-4" style={{ overflowAnchor: "none" }}>
         {listError ? (
           <div className="rounded-xl bg-red-50 border border-red-200 p-4 text-xs text-red-700">
             读取目录失败：{listError}
@@ -385,7 +437,7 @@ export function DriveView({
               <Folder className="w-6 h-6" />
             </div>
             <div className="text-sm font-medium text-slate-700">
-              {entries.length === 0 ? "当前目录为空" : "没有匹配的条目"}
+              {entries.length === 0 ? "当前目录为空" : probing ? "正在检查分支…" : "没有匹配的条目"}
             </div>
             {entries.length === 0 && (
               <div className="text-xs text-slate-500 max-w-md">
@@ -394,14 +446,18 @@ export function DriveView({
             )}
           </div>
         ) : (
-          <div className="space-y-2">
-            {filteredEntries.map((item) => {
-              const e = item.entry;
+          <div className="relative" style={{ height: filteredEntries.length * rowHeight }}>
+            {filteredEntries.slice(start, end).map((e, offset) => {
+              const vcs = branches.get(e.rel_path);
+              const osPath = e.is_dir && mountedRootPath
+                ? mountedRootPath.replace(/[\\/]+$/, "") + "\\" + e.rel_path.replaceAll("/", "\\")
+                : null;
               const sum = summaries[e.rel_path];
               return (
                 <div
                   key={e.rel_path}
-                  className="group rounded-xl border border-slate-200 bg-white px-4 py-3 hover:border-blue-300/80 hover:shadow-xs transition flex items-center justify-between gap-4"
+                  style={{ top: (start + offset) * rowHeight, height: rowHeight - 8 }}
+                  className="absolute inset-x-0 group rounded-xl border border-slate-200 bg-white px-4 py-3 hover:border-blue-300/80 hover:shadow-xs transition flex items-center justify-between gap-4"
                 >
                   <div
                     className={`flex items-center gap-3 min-w-0 flex-1 ${
@@ -422,18 +478,19 @@ export function DriveView({
                     </div>
 
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-medium text-slate-900 truncate">{e.name}</span>
-                        {item.vcs && (
+                      <div className="flex items-center gap-2">
+                        <span title={e.name} className="font-medium text-slate-900 truncate">{e.name}</span>
+                        {vcs && (
                           <span
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono font-medium border ${
-                              item.vcs.kind === "git"
+                            title={vcs.branch}
+                            className={`inline-flex max-w-[50%] items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono font-medium border ${
+                              vcs.kind === "git"
                                 ? "bg-orange-50 text-orange-700 border-orange-200"
                                 : "bg-indigo-50 text-indigo-700 border-indigo-200"
                             }`}
                           >
                             <GitBranch className="w-3 h-3" />
-                            {item.vcs.kind.toUpperCase()}: {item.vcs.branch}
+                            <span className="truncate">{vcs.kind.toUpperCase()}: {vcs.branch}</span>
                           </span>
                         )}
                       </div>
@@ -441,7 +498,7 @@ export function DriveView({
                       <div className="text-xs text-slate-500 flex items-center gap-3 mt-0.5">
                         {e.is_dir ? (
                           sum ? (
-                            <span className="font-mono">
+                            <span className="font-mono truncate">
                               {fmtNum(sum.files)} 文件 · {fmtBytes(sum.logical_bytes)}
                               {sum.overlay_bytes > 0 && (
                                 <span className="text-amber-600">
@@ -484,17 +541,17 @@ export function DriveView({
                       </button>
                     )}
 
-                    {item.mountedOsPath && e.is_dir && (
+                    {osPath && (
                       <>
                         <button
-                          onClick={() => api.openInExplorer(item.mountedOsPath!)}
+                          onClick={() => api.openInExplorer(osPath)}
                           className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                           title="在资源管理器中打开"
                         >
                           <FolderOpen className="w-3.5 h-3.5" />
                         </button>
                         <button
-                          onClick={() => api.openInTerminal(item.mountedOsPath!)}
+                          onClick={() => api.openInTerminal(osPath)}
                           className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                           title="在此目录打开终端"
                         >

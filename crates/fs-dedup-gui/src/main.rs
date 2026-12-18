@@ -172,6 +172,7 @@ fn main() {
             commands::mount_store,
             commands::unmount_point,
             commands::list_store_entries,
+            commands::detect_directory_vcs,
             commands::get_subtree_summary,
             commands::check_store_path,
             commands::copy_store_path,

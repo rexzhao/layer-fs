@@ -55,6 +55,122 @@ fn add(db: &Connection, id: i64, parent: i64, kind: u8, name: &[u8]) {
 }
 
 #[test]
+fn browse_orders_children_and_only_flags_direct_vcs_markers() {
+    let (root, store) = setup();
+    let db = store.open_conn().unwrap();
+    add(&db, 1, 0, KIND_DIR, b"z");
+    add(&db, 2, 0, KIND_FILE, b"alpha");
+    add(&db, 3, 0, KIND_DIR, b"Beta");
+    add(&db, 4, 0, KIND_DIR, b"plain");
+    add(&db, 5, 1, KIND_FILE, b".git");
+    add(&db, 6, 3, KIND_DIR, b".svn");
+    add(&db, 7, 4, KIND_FILE, b".gitignore");
+    let entries = DedupStore::list_dir_readonly(&root.0, "main", "").unwrap();
+    assert_eq!(
+        entries.iter().map(|e| (e.name.as_str(), e.vcs_candidate)).collect::<Vec<_>>(),
+        [("Beta", true), ("plain", false), ("z", true), ("alpha", false)]
+    );
+    let items = DedupStore::list_dir_readonly(&root.0, "main", "z").unwrap();
+    assert_eq!(items[0].rel_path, "z/.git");
+    assert!(!items[0].vcs_candidate);
+}
+
+fn add_empty_overlays(db: &Connection, count: i64) {
+    db.execute_batch("BEGIN").unwrap();
+    db.execute(
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<?1)
+         INSERT INTO inodes SELECT 1,x,1,0,0,1,1,1,1,1,0,0,x,0,0 FROM n",
+        [count],
+    ).unwrap();
+    db.execute_batch(
+        "INSERT INTO dentries
+           SELECT 1,0,CAST(printf('ITEM%06d',inode_id) AS BLOB),
+                  case_mask(CAST(printf('Item%06d',inode_id) AS BLOB)),inode_id,1
+           FROM inodes WHERE ws_id=1 AND inode_id>0;
+         UPDATE workspaces SET next_inode=(SELECT max(inode_id)+1 FROM inodes WHERE ws_id=1) WHERE ws_id=1;
+         COMMIT;"
+    ).unwrap();
+}
+
+#[test]
+fn dedup_pages_keep_ties_and_recheck_dirty_files_without_pinning_wal() {
+    let (root, store) = setup();
+    let db = store.open_conn().unwrap();
+    add_empty_overlays(&db, 2051);
+    db.execute_batch(
+        "UPDATE inodes SET dirty_since_ns=1 WHERE storage_mode=1;
+         UPDATE inodes SET pinned_overlay=1 WHERE inode_id=2051;"
+    ).unwrap();
+    store.create_workspace("second").unwrap();
+    db.execute_batch(
+        "INSERT INTO inodes VALUES(2,1,1,0,0,1,1,1,1,1,0,0,1,0,0);
+         INSERT INTO dentries VALUES(2,0,X'41',case_mask(X'41'),1,1);
+         UPDATE workspaces SET next_inode=2 WHERE ws_id=2;"
+    ).unwrap();
+    db.busy_timeout(std::time::Duration::from_millis(50)).unwrap();
+    let sum = store.dedup_workspace(None, 0, |ws, id| {
+        if ws == 1 && id == 1 {
+            // Preserve size and mtime, but change the dirty generation after discovery.
+            db.execute("UPDATE inodes SET dirty_since_ns=? WHERE ws_id=1 AND inode_id=2", [i64::MAX]).unwrap();
+            let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0)).unwrap();
+            assert_eq!(busy, 0);
+            return true;
+        }
+        false
+    }).unwrap();
+    assert_eq!((sum.scanned, sum.deduped_files, sum.skipped_busy, sum.skipped_changed), (2051, 2049, 1, 1));
+    let remaining: String = db.query_row(
+        "SELECT group_concat(inode_id) FROM (SELECT inode_id FROM inodes WHERE storage_mode=1 ORDER BY inode_id)",
+        [], |r| r.get(0)
+    ).unwrap();
+    assert_eq!(remaining, "1,2,2051");
+    verify_clean(&root);
+}
+
+// Keep all candidates busy to isolate discovery from hashing, fsync and mutations.
+#[test]
+#[ignore = "P7 large directory and foreground lock contention probe"]
+fn p7_directory_and_candidate_scan() {
+    use std::time::{Duration, Instant};
+    let (root, store) = setup();
+    let db = store.open_conn().unwrap();
+    add_empty_overlays(&db, 100_000);
+    for _ in 0..3 {
+        let t = Instant::now();
+        let entries = DedupStore::list_dir_readonly(&root.0, "main", "").unwrap();
+        assert_eq!(entries.len(), 100_000);
+        assert_eq!(entries[99999].name, "Item100000");
+        eprintln!("listing_ms={}", t.elapsed().as_millis());
+    }
+    let worker = store.clone();
+    let task = std::thread::spawn(move || {
+        let mut timings = Vec::new();
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(10));
+            let t = Instant::now();
+            let sum = worker.dedup_workspace(Some("main"), 0, |_, _| true).unwrap();
+            assert_eq!((sum.scanned, sum.skipped_busy), (100_000, 100_000));
+            timings.push(t.elapsed().as_micros());
+        }
+        timings
+    });
+    let mut latencies = Vec::new();
+    while !task.is_finished() {
+        let t = Instant::now();
+        store.list_workspaces().unwrap();
+        latencies.push(t.elapsed().as_micros());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut scans = task.join().unwrap();
+    scans.sort_unstable();
+    latencies.sort_unstable();
+    let n = latencies.len();
+    eprintln!("sweep_us={scans:?} n={n} foreground_us p95={} p99={} max={} over5ms={}",
+        latencies[n * 95 / 100], latencies[n * 99 / 100], latencies[n - 1],
+        latencies.iter().filter(|&&us| us > 5000).count());
+}
+
+#[test]
 fn mixed_workspaces_preserve_real_pack_locations_and_overlay() {
     let (root, store) = setup();
     let src = root.0.join("input");

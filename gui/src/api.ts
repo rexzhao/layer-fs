@@ -7,7 +7,7 @@ import type {
   CopyResult,
   DedupResult,
   DeleteResult,
-  DirEntryWithVcs,
+  StoreDirEntry,
   FilterTestResult,
   FsckSummary,
   GcSummary,
@@ -84,7 +84,9 @@ export const api = {
     invoke<[string, ActiveMountInfo[]]>("unmount_point", { mountPoint, force }),
 
   listStoreEntries: (storeId: string, relPath: string) =>
-    invoke<DirEntryWithVcs[]>("list_store_entries", { storeId, relPath }),
+    invoke<StoreDirEntry[]>("list_store_entries", { storeId, relPath }),
+  detectDirectoryVcs: (storeId: string, pid: number, paths: string[]) =>
+    invoke<(VcsInfo | null)[]>("detect_directory_vcs", { storeId, pid, paths }),
   getSubtreeSummary: (storeId: string, relPath: string) =>
     invoke<SubtreeSummary>("get_subtree_summary", { storeId, relPath }),
   checkStorePath: (storeId: string, relPath: string) =>

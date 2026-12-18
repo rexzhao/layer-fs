@@ -33,14 +33,6 @@ pub struct BootstrapPayload {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DirEntryWithVcs {
-    pub entry: StoreDirEntry,
-    pub vcs: Option<VcsInfo>,
-    pub mounted_os_path: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct StoreOverview {
     pub stats: StoreStats,
     pub config: StoreConfig,
@@ -517,7 +509,7 @@ pub async fn list_store_entries(
     state: State<'_, AppState>,
     store_id: String,
     rel_path: String,
-) -> Result<Vec<DirEntryWithVcs>, String> {
+) -> Result<Vec<StoreDirEntry>, String> {
     let entry = state.get_store(&store_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let active_mount = find_active_mount_for_entry(&entry);
@@ -525,32 +517,33 @@ pub async fn list_store_entries(
             .as_ref()
             .map(|m| m.workspace.as_str())
             .unwrap_or(&entry.active_workspace);
-        let items = DedupStore::list_dir_readonly(&entry.path, ws, &rel_path)
-            .map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let mounted_os_path = active_mount.as_ref().map(|m| {
-                join_mounted_path(&m.mount_point, &item.rel_path)
-                    .to_string_lossy()
-                    .into_owned()
-            });
-            let vcs = if item.is_dir {
-                mounted_os_path
-                    .as_deref()
-                    .and_then(|p| vcs::detect_vcs(Path::new(p)))
-            } else {
-                None
-            };
-            out.push(DirEntryWithVcs {
-                entry: item,
-                vcs,
-                mounted_os_path,
-            });
-        }
-        Ok(out)
+        DedupStore::list_dir_readonly(&entry.path, ws, &rel_path).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("list dir task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn detect_directory_vcs(
+    state: State<'_, AppState>,
+    store_id: String,
+    pid: u32,
+    paths: Vec<String>,
+) -> Result<Vec<Option<VcsInfo>>, String> {
+    if paths.len() > 32 || paths.iter().any(|path| {
+        path.contains([':', '\\']) || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+    }) {
+        return Err("invalid directory probe".into());
+    }
+    let entry = state.get_store(&store_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mount = find_active_mount_for_entry(&entry)
+            .filter(|m| m.responsive && m.pid == pid)
+            .ok_or("挂载已变化，请刷新目录")?;
+        Ok(paths.iter().map(|p| vcs::detect_vcs(&join_mounted_path(&mount.mount_point, p))).collect())
+    })
+    .await
+    .map_err(|e| format!("VCS detection failed: {e}"))?
 }
 
 #[tauri::command]

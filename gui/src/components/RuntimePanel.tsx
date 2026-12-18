@@ -38,6 +38,8 @@ export function RuntimePanel({ stats }: { stats: RuntimeStats }) {
         {sweep && dedup && <div className="col-span-full">
           扫描 {fmtNum(sweep.scanned)} · 已去重 {fmtNum(sweep.deduped_files)}
           {" · "}占用 {sweep.skipped_busy} · 已变更 {sweep.skipped_changed} · 过滤 {sweep.skipped_filtered}
+          {" · "}候选扫描 {(sweep.candidate_scan_us / 1000).toFixed(2)} ms
+          {" · "}提交等锁 {(sweep.commit_wait_us / 1000).toFixed(2)} ms
           {" · "}回收 {fmtBytes(sweep.reclaimed_overlay_bytes)}
           {dedup[1] > 0 && ` · ${fmtBytes(1000 * sweep.raw_bytes / dedup[1])}/s`}
         </div>}

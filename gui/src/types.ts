@@ -128,6 +128,7 @@ export interface StoreSettingsMeta {
 }
 
 export interface StoreDirEntry {
+  vcs_candidate: boolean;
   name: string;
   rel_path: string;
   is_dir: boolean;
@@ -141,12 +142,6 @@ export interface VcsInfo {
   branch: string;
   repoRootUrl: string | null;
   currentUrl: string | null;
-}
-
-export interface DirEntryWithVcs {
-  entry: StoreDirEntry;
-  vcs: VcsInfo | null;
-  mountedOsPath: string | null;
 }
 
 export interface SubtreeSummary {
@@ -174,6 +169,8 @@ export interface DeleteResult {
 
 export interface DedupSummary {
   scanned: number;
+  candidate_scan_us: number;
+  commit_wait_us: number;
   deduped_files: number;
   skipped_busy: number;
   skipped_changed: number;
