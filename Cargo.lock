@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "fs-dedup"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "fs-semantics",
@@ -889,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "fs-dedup-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fs-dedup",
  "rusqlite",
@@ -902,18 +902,18 @@ dependencies = [
 
 [[package]]
 name = "fs-semantics"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "fs-windows"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fs-semantics",
 ]
 
 [[package]]
 name = "fs-winfsp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fs-semantics",
  "fs-windows",
@@ -1689,7 +1689,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-win32-host"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "libappindicator"
