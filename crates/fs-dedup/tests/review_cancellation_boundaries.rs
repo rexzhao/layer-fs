@@ -25,6 +25,118 @@ impl Drop for TempDir {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn locked_pinned_update_preserves_old_contents_until_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let temp = TempDir::new("locked");
+    let src = temp.0.join("src");
+    std::fs::create_dir(&src).unwrap();
+    let file = src.join("wc.db");
+    std::fs::write(&file, b"old").unwrap();
+    let store = DedupStore::init(temp.0.join("store"), StoreConfig::default()).unwrap();
+    let original = store.import_dir(&src, "ws", 1, None).unwrap();
+    let inode = || {
+        store
+            .open_conn()
+            .unwrap()
+            .query_row("SELECT inode_id FROM inodes WHERE kind=1", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap() as u64
+    };
+    let old = store.overlay().file_path(original.ws_id, inode());
+    std::fs::write(&file, b"changed").unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&file)
+        .unwrap();
+    let update = || {
+        store
+            .import_controlled(
+                &src,
+                "ws",
+                None,
+                1,
+                &[],
+                true,
+                fs_dedup::ImportControl::default().stream_pinned(true),
+                None,
+            )
+            .unwrap()
+    };
+    assert_eq!(update().errors, 1);
+    assert_eq!(std::fs::read(&old).unwrap(), b"old");
+    drop(lock);
+    assert_eq!(update().updated_files, 1);
+    assert!(!old.exists());
+    assert_eq!(
+        std::fs::read(store.overlay().file_path(original.ws_id, inode())).unwrap(),
+        b"changed"
+    );
+}
+
+#[test]
+fn cancel_update_drains_publishers_and_allows_retry() {
+    let temp = TempDir::new("retry");
+    let source = temp.0.join("src");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("keep.txt"), b"existing").unwrap();
+    let root = temp.0.join("store");
+    let store = DedupStore::init(&root, StoreConfig::default()).unwrap();
+    store.import_dir(&source, "ws", 1, None).unwrap();
+    let control = fs_dedup::ImportControl::default().stream_pinned(true);
+    let conn = store.open_conn().unwrap();
+    for i in 0..600 {
+        std::fs::write(source.join(format!("{i}.db")), [42; 8192]).unwrap();
+    }
+    let token = control.clone();
+    let reader = source.clone();
+    let task = std::thread::spawn(move || {
+        store.import_controlled(reader, "ws", None, 1, &[], true, token, None)
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while conn
+        .query_row("SELECT in_progress FROM import_state LIMIT 1", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+        == 0
+    {
+        assert!(!task.is_finished() && Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(control.cancel());
+    assert!(matches!(
+        task.join().unwrap(),
+        Err(fs_dedup::Error::ImportCancelled)
+    ));
+    assert_eq!(
+        conn.query_row("SELECT in_progress FROM import_state LIMIT 1", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    drop(conn);
+    let store = DedupStore::open(&root).unwrap();
+    let summary = store
+        .import_controlled(
+            &source,
+            "ws",
+            None,
+            4,
+            &[],
+            true,
+            fs_dedup::ImportControl::default().stream_pinned(true),
+            None,
+        )
+        .unwrap();
+    assert_eq!((summary.files, summary.errors), (601, 0));
+    assert!(summary.unchanged_files >= 1);
+    assert_eq!(store.fsck(false).unwrap().missing_chunks, 0);
+}
+
 #[test]
 fn committer_failure_unblocks_a_full_walker_queue() {
     const CHILD_ENV: &str = "FS_DEDUP_FULL_WALKER_QUEUE_CHILD";

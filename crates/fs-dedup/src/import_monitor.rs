@@ -10,9 +10,27 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Default)]
 pub struct ImportControl {
     pub(crate) stream: bool,
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl ImportControl {
+    /// One control per import. Stop accepting work, then drain already prepared payloads.
+    /// Returns false once finalization owns the result.
+    pub fn cancel(&self) -> bool {
+        self.state
+            .compare_exchange(0, 1, Relaxed, Relaxed)
+            .unwrap_or_else(|s| s)
+            != 2
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.state.load(Relaxed) == 1
+    }
+
+    pub(crate) fn finalize(&self) -> bool {
+        self.state.compare_exchange(0, 2, Relaxed, Relaxed).is_ok()
+    }
+
     /// Opt into bounded, observable copies of the main data stream of pinned files.
     pub fn stream_pinned(mut self, enabled: bool) -> Self {
         self.stream = enabled;
@@ -95,6 +113,7 @@ impl Monitor {
 
     pub fn copy_stream(
         &self,
+        control: &ImportControl,
         mut src: impl Read,
         mut dst: impl Write,
         buf: &mut Vec<u8>,
@@ -102,6 +121,9 @@ impl Monitor {
         buf.resize(1024 * 1024, 0);
         let mut len = 0;
         loop {
+            if control.cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let n = match src.read(buf) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 r => r?,
@@ -158,6 +180,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancel_stops_stream_and_finalization_rejects_late_requests() {
+        let token = ImportControl::default();
+        assert!(token.clone().cancel());
+        let err = Monitor::new(0)
+            .copy_stream(&token, &[1u8][..], io::sink(), &mut Vec::new())
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(!token.finalize());
+        let done = ImportControl::default();
+        assert!(done.finalize());
+        assert!(!done.cancel());
+    }
+
+    #[test]
     fn slow_file_age_is_not_progress() {
         let m = Monitor::new(1);
         *m.workers[0].lock().unwrap() = Some((Instant::now() - Duration::from_secs(7), 42, true));
@@ -181,12 +217,18 @@ mod tests {
         let data = vec![7; 1024 * 1024 + 3];
         let mut out = Vec::new();
         assert_eq!(
-            m.copy_stream(&data[..], &mut out, &mut buf).unwrap(),
+            m.copy_stream(&ImportControl::default(), &data[..], &mut out, &mut buf)
+                .unwrap(),
             data.len() as u64
         );
         assert_eq!(data, out);
         assert!(m
-            .copy_stream(&data[..], &mut [0u8; 1][..], &mut buf)
+            .copy_stream(
+                &ImportControl::default(),
+                &data[..],
+                &mut [0u8; 1][..],
+                &mut buf
+            )
             .is_err());
         assert_eq!(m.sample().copied_bytes, data.len() as u64);
     }

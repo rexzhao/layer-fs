@@ -2006,6 +2006,9 @@ impl DedupStore {
         control: crate::ImportControl,
         progress_cb: Option<Box<dyn Fn(ImportProgress) + Send + Sync>>,
     ) -> Result<ImportSummary> {
+        if control.cancelled() {
+            return Err(Error::ImportCancelled);
+        }
         let mut excludes = self.config.import_exclude.clone();
         for pat in extra_excludes {
             if !excludes.iter().any(|e| e.eq_ignore_ascii_case(pat)) {
@@ -2521,6 +2524,9 @@ impl DedupStore {
         });
         *monitor.stage.lock().unwrap() = "scan";
 
+        // Opening this connection can fail. Do so before spawning the pipeline.
+        let walker_ro_conn = if is_update { Some(self.open_readonly_conn()?) } else { None };
+
         // Spawn chunking + compression workers.
         let codec = self.config.codec;
         // M8: Collect copied pinned overlay file paths during worker phase and `sync_data()` them
@@ -2530,6 +2536,7 @@ impl DedupStore {
         let mut workers = Vec::with_capacity(threads);
         for worker in 0..threads {
             let meter = monitor.clone();
+            let control = control.clone();
             let rx = Arc::clone(&job_rx);
             let tx = prep_tx.clone();
             let lazy_known = Arc::clone(&lazy_known);
@@ -2541,7 +2548,7 @@ impl DedupStore {
                 let mut file_buf = Vec::new();
                 let mut cached_known: Option<Arc<KnownChunks>> = None;
                 loop {
-                    if budget_w.is_cancelled() {
+                    if budget_w.is_cancelled() || control.cancelled() {
                         break;
                     }
                     *meter.workers[worker].lock().unwrap() = None;
@@ -2549,7 +2556,7 @@ impl DedupStore {
                     let Ok(job) = job else {
                         break;
                     };
-                    if budget_w.is_cancelled() {
+                    if budget_w.is_cancelled() || control.cancelled() {
                         break;
                     }
                     *meter.workers[worker].lock().unwrap() = Some((Instant::now(), job.inode_id, job.pinned_overlay));
@@ -2563,7 +2570,7 @@ impl DedupStore {
                             let copied = if control.stream {
                                 let src = File::open(&job.path)?;
                                 let out = File::create_new(&dst)?;
-                                match meter.copy_stream(src, out, &mut file_buf) {
+                                match meter.copy_stream(&control, src, out, &mut file_buf) {
                                     Ok(len) if len == job.size => len,
                                     result => {
                                         let _ = fs::remove_file(&dst);
@@ -2600,6 +2607,7 @@ impl DedupStore {
                                     entries: Vec::new(),
                                 }));
                             }
+                            Err(_) if control.cancelled() => break,
                             Err(err) => {
                                 let n = errs.fetch_add(1, Ordering::Relaxed);
                                 if n < 50 {
@@ -2646,7 +2654,7 @@ impl DedupStore {
                         // RAII `ByteBudget` backpressure so peak RAM stays O(1) and failures wake
                         // all waiters immediately without deadlocking!
                         let mut handle_chunk = |chunk: &[u8]| -> Result<()> {
-                            if budget_w.is_cancelled() {
+                            if budget_w.is_cancelled() || control.cancelled() {
                                 return Err(Error::Other("import cancelled".into()));
                             }
                             meter.chunk_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -2721,7 +2729,7 @@ impl DedupStore {
                             }));
                         }
                         Err(err) => {
-                            if budget_w.is_cancelled() {
+                            if budget_w.is_cancelled() || control.cancelled() {
                                 break;
                             }
                             let n = errs.fetch_add(1, Ordering::Relaxed);
@@ -3096,14 +3104,9 @@ impl DedupStore {
         // Wrap the ENTIRE walker in a closure so EVERY early `?` error exit cancels the pipeline,
         // closes channels, and joins all workers + committer + progress BEFORE releasing `pack.lock`!
         let exclude_filter = CompiledFilter::compile(excludes);
-        let walker_ro_conn = if is_update {
-            Some(self.open_readonly_conn()?)
-        } else {
-            None
-        };
         let walk_res: Result<()> = (|| {
             while let Some((dir_path, parent_id, rel_dir)) = dir_stack.pop() {
-                if budget.is_cancelled() {
+                if budget.is_cancelled() || control.cancelled() {
                     break;
                 }
                 // In `--update` mode, load existing children via a dedicated read-only WAL
@@ -3154,7 +3157,7 @@ impl DedupStore {
                 };
                 for entry in entries {
                     monitor.scanned.fetch_add(1, Ordering::Relaxed);
-                    if budget.is_cancelled() {
+                    if budget.is_cancelled() || control.cancelled() {
                         break;
                     }
                     let entry = match entry {
@@ -3421,7 +3424,7 @@ impl DedupStore {
                             next_inode.fetch_add(1, Ordering::Relaxed)
                         };
 
-                        if budget.is_cancelled() {
+                        if budget.is_cancelled() || control.cancelled() {
                             break;
                         }
                         if job_tx
@@ -3447,12 +3450,15 @@ impl DedupStore {
                 }
 
                 // In `--update` mode, remove any children that no longer exist on the host.
-                if is_update && !budget.is_cancelled() && !existing_children.is_empty() {
+                if is_update && !control.cancelled() && !budget.is_cancelled() && !existing_children.is_empty() {
                     let mut ov = Vec::new();
                     {
                         let mut conn = self.meta.lock().unwrap();
                         let tx = begin_write_tx(&mut conn)?;
                         for (folded, child) in existing_children {
+                            if control.cancelled() {
+                                break;
+                            }
                             let n = Self::delete_subtree(
                                 &tx,
                                 ws_id,
@@ -3554,6 +3560,9 @@ impl DedupStore {
         // `synchronous = FULL` AFTER all pack & pinned-overlay `sync_data()` calls complete, so
         // both payload bytes and SQLite metadata are durable before marking the import clean (Q3).
         *monitor.stage.lock().unwrap() = "finalize";
+        // A cancelled update may have committed batches. Persist their allocation watermark,
+        // but retain the interrupted epoch so retry rechecks every possibly affected file.
+        let finished = control.finalize();
         let final_next = next_inode.load(Ordering::Relaxed);
         {
             let mut conn = self.meta.lock().unwrap();
@@ -3564,10 +3573,12 @@ impl DedupStore {
                     "UPDATE workspaces SET next_inode = MAX(next_inode, ?1) WHERE ws_id = ?2",
                     params![final_next as i64, ws_id as i64],
                 )?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO import_state (ws_id, in_progress, epoch, scrubbed) VALUES (?1, 0, ?2, 1)",
-                    params![ws_id as i64, current_epoch],
-                )?;
+                if finished {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO import_state (ws_id, in_progress, epoch, scrubbed) VALUES (?1, 0, ?2, 1)",
+                        params![ws_id as i64, current_epoch],
+                    )?;
+                }
                 tx.commit()?;
                 Ok(())
             })();
@@ -3575,6 +3586,9 @@ impl DedupStore {
             commit_res?;
         }
         self.invalidate_workspace_inodes(ws_id);
+        if !finished {
+            return Err(Error::ImportCancelled);
+        }
 
         Ok(ImportSummary {
             workspace: String::new(),

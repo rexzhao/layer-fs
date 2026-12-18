@@ -798,8 +798,59 @@ pub async fn run_fsck(
     .map_err(|e| format!("fsck task failed: {e}"))?
 }
 
+type ImportJobs = std::collections::HashMap<String, (String, fs_dedup::ImportControl)>;
+
+#[derive(Clone, Default)]
+pub struct Imports(std::sync::Arc<std::sync::Mutex<ImportJobs>>);
+
+struct ImportGuard(Imports, String);
+
+impl Drop for ImportGuard {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().remove(&self.1);
+    }
+}
+
+impl Imports {
+    fn register(&self, store: String, id: String, token: fs_dedup::ImportControl) -> Result<ImportGuard, String> {
+        let mut jobs = self.0.lock().unwrap();
+        if jobs.contains_key(&store) {
+            return Err("这个库已有导入任务".into());
+        }
+        jobs.insert(store.clone(), (id, token));
+        Ok(ImportGuard(self.clone(), store))
+    }
+
+    fn cancel(&self, store: &str, id: &str) -> bool {
+        self.0.lock().unwrap().get(store)
+            .is_some_and(|(job, token)| job == id && token.cancel())
+    }
+}
+
+#[test]
+fn late_cancel_cannot_stop_replacement_import() {
+    let imports = Imports::default();
+    let token = fs_dedup::ImportControl::default;
+    let guard = imports.register("ws".into(), "a".into(), token()).unwrap();
+    assert!(imports.register("ws".into(), "b".into(), token()).is_err());
+    assert!(imports.cancel("ws", "a"));
+    drop(guard);
+    let _guard = imports.register("ws".into(), "b".into(), token()).unwrap();
+    assert!(!imports.cancel("ws", "a"));
+    assert!(imports.cancel("ws", "b"));
+}
+
 #[tauri::command]
+pub fn cancel_import(imports: State<'_, Imports>, store_id: String, job_id: String) -> bool {
+    imports.cancel(&store_id, &job_id)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_import(
+    imports: State<'_, Imports>,
+    job_id: String,
+    stream_pinned: bool,
     state: State<'_, AppState>,
     store_id: String,
     source_dir: String,
@@ -810,7 +861,10 @@ pub async fn run_import(
     on_progress: Channel<ImportProgressEvent>,
 ) -> Result<ImportSummary, String> {
     let entry = state.get_store(&store_id)?;
+    let control = fs_dedup::ImportControl::default().stream_pinned(stream_pinned);
+    let guard = imports.register(store_id, job_id, control.clone())?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
         if let Some(m) = find_active_mount_for_entry(&entry) {
             return Err(format!(
                 "Store 当前已挂载于 {}，导入目录前请先卸载",
@@ -841,16 +895,20 @@ pub async fn run_import(
         });
 
         store
-            .import_dir_to_path(
+            .import_controlled(
                 Path::new(source_dir.trim()),
                 &entry.active_workspace,
                 clean_target.as_deref(),
                 thread_count,
                 &extra_excludes,
                 update,
+                control,
                 Some(cb),
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| match e {
+                fs_dedup::Error::ImportCancelled => "已取消导入。更新或子目录可能保留已提交的内容，请用同一源目录和目标执行更新以继续。".into(),
+                other => other.to_string(),
+            })
     })
     .await
     .map_err(|e| format!("import task failed: {e}"))?

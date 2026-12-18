@@ -499,6 +499,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             });
+            let control = fs_dedup::ImportControl::default().stream_pinned(stream_pinned);
+            #[cfg(windows)]
+            handle_import_interrupt(control.clone());
             let sum = store.import_controlled(
                 &src_path,
                 &ws,
@@ -506,7 +509,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 threads,
                 &extra_excludes,
                 update,
-                fs_dedup::ImportControl::default().stream_pinned(stream_pinned),
+                control,
                 Some(cb),
             )?;
             let target_label = match target_path.as_deref() {
@@ -1074,6 +1077,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn push_unique(list: &mut Vec<String>, pat: &str) {
     if !list.iter().any(|x| x.eq_ignore_ascii_case(pat)) {
         list.push(pat.to_owned());
+    }
+}
+
+// The CLI runs exactly one command. Keep the token alive until process exit, including
+// when a second Ctrl+C arrives while the first request is still draining I/O.
+#[cfg(windows)]
+fn handle_import_interrupt(control: fs_dedup::ImportControl) {
+    static JOB: std::sync::OnceLock<fs_dedup::ImportControl> = std::sync::OnceLock::new();
+    extern "system" fn interrupt(signal: u32) -> i32 {
+        if signal > 1 { return 0; }
+        if let Some(job) = JOB.get() {
+            job.cancel();
+        }
+        1
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
+    }
+    let _ = JOB.set(control);
+    // SAFETY: process-lifetime callback using only a static atomic cancellation token.
+    if unsafe { SetConsoleCtrlHandler(interrupt, 1) } == 0 {
+        eprintln!("could not register Ctrl+C handler: {}", std::io::Error::last_os_error());
     }
 }
 

@@ -117,10 +117,14 @@ export const api = {
     invoke<GcSummary>("run_gc", { storeId, threshold }),
   runFsck: (storeId: string, fix: boolean, verifyPacks: boolean) =>
     invoke<FsckSummary>("run_fsck", { storeId, fix, verifyPacks }),
+  cancelImport: (storeId: string, jobId: string) =>
+    invoke<boolean>("cancel_import", { storeId, jobId }),
   runImport: (
     params: {
       storeId: string;
       sourceDir: string;
+      jobId: string;
+      streamPinned: boolean;
       targetPath?: string;
       update: boolean;
       extraExcludes: string[];
@@ -133,6 +137,8 @@ export const api = {
     return invoke<ImportSummary>("run_import", {
       storeId: params.storeId,
       sourceDir: params.sourceDir,
+      jobId: params.jobId,
+      streamPinned: params.streamPinned,
       targetPath: params.targetPath || null,
       update: params.update,
       extraExcludes: params.extraExcludes,

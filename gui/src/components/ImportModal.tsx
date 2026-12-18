@@ -30,7 +30,19 @@ export function ImportModal({
   const [extraExcludesRaw, setExtraExcludesRaw] = useState("");
   const [threads, setThreads] = useState(8);
 
-  const [busy, setBusy] = useState(false);
+  const [jobId, setJobId] = useState("");
+  const [cancelling, setCancelling] = useState(false);
+  const [streamPinned, setStreamPinned] = useState(false);
+  const busy = !!jobId;
+  const cancel = async () => {
+    try {
+      setCancelling(true);
+      if (!await api.cancelImport(storeId, jobId)) setCancelling(false);
+    } catch (e) {
+      setCancelling(false);
+      setError(errorMessage(e));
+    }
+  };
   const [progress, setProgress] = useState<ImportProgressEvent | null>(null);
   const meter = progress?.progress.pipeline;
   const [summary, setSummary] = useState<ImportSummary | null>(null);
@@ -53,7 +65,9 @@ export function ImportModal({
       setError("请选择要导入的本地源目录");
       return;
     }
-    setBusy(true);
+    const id = crypto.randomUUID();
+    setJobId(id);
+    setCancelling(false);
     setError(null);
     setProgress(null);
     try {
@@ -65,6 +79,8 @@ export function ImportModal({
         {
           storeId,
           sourceDir: sourceDir.trim(),
+          jobId: id,
+          streamPinned,
           targetPath: targetPath.trim() || undefined,
           update,
           extraExcludes,
@@ -77,7 +93,7 @@ export function ImportModal({
     } catch (e) {
       setError(errorMessage(e));
     } finally {
-      setBusy(false);
+      setJobId("");
     }
   };
 
@@ -187,6 +203,11 @@ export function ImportModal({
                 />
               </div>
 
+              <label className="flex items-center gap-2 text-xs text-slate-700">
+                <input type="checkbox" checked={streamPinned} disabled={busy}
+                  onChange={(e) => setStreamPinned(e.target.checked)} />
+                流式复制独立文件（只复制主数据流，支持分段取消）
+              </label>
               {busy && (
                 <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-3.5 space-y-2">
                   <div className="flex items-center justify-between text-xs font-medium text-blue-900">
@@ -202,6 +223,9 @@ export function ImportModal({
                         {progress.elapsedSecs.toFixed(1)}s · {progress.mbPerSec.toFixed(0)} MB/s
                       </span>
                     )}
+                  </div>
+                  <div className="text-xs">
+                    {cancelling ? "已请求取消，等待当前 I/O 和已完成的批次写入结束…" : "取消后，更新和子目录导入可能保留已提交的内容。"}
                   </div>
                   {progress && (
                     <div className="grid grid-cols-3 gap-2 text-[11px] text-blue-800 font-mono">
@@ -261,11 +285,11 @@ export function ImportModal({
             <>
               <button
                 type="button"
-                onClick={onClose}
-                disabled={busy}
+                onClick={busy ? cancel : onClose}
+                disabled={busy && (cancelling || meter?.stage === "finalize")}
                 className="px-3.5 py-1.5 rounded-lg border border-slate-300 text-xs font-medium text-slate-700 hover:bg-white disabled:opacity-50"
               >
-                取消
+                {busy ? (cancelling ? "取消中…" : "取消导入") : "取消"}
               </button>
               <button
                 type="button"

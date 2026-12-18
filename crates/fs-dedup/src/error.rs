@@ -9,6 +9,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Domain error type for `fs-dedup`.
 #[derive(Debug)]
 pub enum Error {
+    ImportCancelled,
     Io(io::Error),
     Sqlite(rusqlite::Error),
     NotFound(String),
@@ -21,6 +22,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ImportCancelled => write!(f, "import cancelled"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Sqlite(e) => write!(f, "SQLite error: {e}"),
             Self::NotFound(m) => write!(f, "not found: {m}"),

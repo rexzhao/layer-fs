@@ -156,6 +156,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(app_state)
+        .manage(commands::Imports::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap,
             commands::refresh_mounts,
@@ -183,6 +184,7 @@ fn main() {
             commands::run_gc,
             commands::run_fsck,
             commands::run_import,
+            commands::cancel_import,
             commands::update_store_config,
             commands::get_unity_presets,
             commands::test_filter_path,
