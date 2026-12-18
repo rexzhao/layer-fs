@@ -40,6 +40,21 @@ cargo build --release -p fs-dedup
 # Binary: target\release\dedupfs.exe
 ```
 
+## Windows releases and updates
+
+Only pushing a new tag runs Windows CI. Branch pushes and pull requests skip it.
+Use a version tag such as `v1.2.3` for a stable release or `v1.2.3-rc.1` for
+a prerelease. Non-version tags also produce a prerelease, with the fallback
+binary version `0.0.0-tag.<run number>`. After testing, CI publishes the
+Windows x64 `dedupfs-gui.exe`, `dedupfs.exe` and `SHA256SUMS.txt` on
+[GitHub Releases](https://github.com/rexzhao/layer-fs/releases).
+
+The GUI checks public releases at startup and every 12 hours. Use the sidebar
+to check manually. If GitHub rate-limits the REST API, the GUI checks the
+latest release redirect with Windows curl. Updates open the release page
+in your browser. Close the GUI and stop any mounts using the old executable
+before replacing it.
+
 ## Quick start
 
 ```powershell

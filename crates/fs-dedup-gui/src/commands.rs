@@ -992,6 +992,30 @@ pub fn check_winfsp() -> bool {
 }
 
 #[tauri::command]
+pub async fn latest_release_redirect() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        use std::os::windows::process::CommandExt;
+        let curl = PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing SystemRoot")?)
+            .join("System32").join("curl.exe");
+        let output = Command::new(curl)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .args([
+                "-q", "--silent", "--head", "--max-time", "8", "--output", "NUL",
+                "--write-out", "%{redirect_url}",
+                "https://github.com/rexzhao/layer-fs/releases/latest",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() || output.stdout.is_empty() {
+            return Err("无法查询 GitHub 发布页".to_owned());
+        }
+        String::from_utf8(output.stdout).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub fn open_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("https://") {

@@ -1,0 +1,53 @@
+import semver from "semver";
+
+const repo = "rexzhao/layer-fs";
+const releasesUrl = "https://github.com/" + repo + "/releases";
+
+export function tagVersion(tag: string) {
+  return semver.valid(tag.replace(/^V/, "v"));
+}
+
+type Release = {
+  tag_name: string;
+  draft: boolean;
+  prerelease: boolean;
+  assets: { name: string; state: string }[];
+};
+
+export async function checkForUpdate(
+  current: string,
+  signal: AbortSignal,
+  latestRedirect: () => Promise<string>,
+) {
+  const response = await fetch("https://api.github.com/repos/" + repo + "/releases?per_page=100", {
+    signal,
+    credentials: "omit",
+    cache: "no-cache",
+  });
+  // Shared networks can exhaust GitHub's anonymous REST quota.
+  if (response.status === 403 || response.status === 429) {
+    const url = await latestRedirect();
+    if (url === releasesUrl) return null;
+    const prefix = releasesUrl + "/tag/";
+    if (!url.startsWith(prefix)) throw new Error("Unexpected release redirect");
+    const tag = decodeURIComponent(url.slice(prefix.length));
+    const version = tagVersion(tag);
+    if (!version || semver.prerelease(version) || !semver.gt(version, current)) return null;
+    return { version, url: prefix + encodeURIComponent(tag) };
+  }
+  if (!response.ok) throw new Error("GitHub HTTP " + response.status);
+
+  const releases: Release[] = await response.json();
+  let latest = null;
+  for (const release of releases) {
+    if (release.draft || release.prerelease) continue;
+    const version = tagVersion(release.tag_name);
+    if (!version || semver.prerelease(version) || !semver.gt(version, latest?.version ?? current)) continue;
+    if (!release.assets.some((a) => a.name === "dedupfs-gui.exe" && a.state === "uploaded")) continue;
+    latest = {
+      version,
+      url: releasesUrl + "/tag/" + encodeURIComponent(release.tag_name),
+    };
+  }
+  return latest;
+}

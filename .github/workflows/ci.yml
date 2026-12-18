@@ -2,9 +2,10 @@ name: Windows CI
 
 on:
   push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+    tags: ['**']
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,8 +13,36 @@ env:
 jobs:
   windows-build-and-test:
     runs-on: windows-latest
+    if: github.event.created && !github.event.deleted
+    outputs:
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: gui/pnpm-lock.yaml
+
+      - name: Install GUI dependencies
+        run: pnpm --dir gui install --frozen-lockfile
+
+      - name: Set Windows release version from tag
+        id: version
+        run: node gui/scripts/release-env.mjs
+
+      - name: Test and build GUI frontend
+        run: |
+          pnpm --dir gui test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm --dir gui build
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -25,7 +54,7 @@ jobs:
 
       - name: Clippy (Windows adapter, dedup, Win32 host)
         run: >
-          cargo clippy --no-deps
+          cargo clippy --locked --no-deps
           -p fs-semantics
           -p fs-windows
           -p fs-winfsp
@@ -36,7 +65,7 @@ jobs:
 
       - name: Test Windows adapter
         run: >
-          cargo test
+          cargo test --locked
           -p fs-semantics
           -p fs-windows
           -p fs-winfsp
@@ -44,9 +73,50 @@ jobs:
 
       - name: Test fs-dedup (non-mount unit, e2e, and regression tests)
         run: >
-          cargo test
+          cargo test --locked
           -p fs-dedup
           -- --skip live_winfsp_mount --test-threads=1
 
-      - name: Build release binaries
-        run: cargo build --release -p fs-dedup
+      - name: Build Windows x64 release binaries
+        run: >
+          cargo build --locked --release --bins
+          -p fs-dedup -p fs-dedup-gui --features fs-dedup-gui/custom-protocol
+
+      - name: Test Windows GUI
+        run: cargo test --locked --release -p fs-dedup-gui --features custom-protocol
+
+      - name: Check versions and generate SHA-256 checksums
+        working-directory: target/release
+        run: |
+          if ((.\dedupfs.exe --version) -cne "dedupfs $env:DEDUPFS_VERSION") { throw 'CLI version mismatch' }
+          if ((Get-Item dedupfs-gui.exe).VersionInfo.ProductVersion -cne $env:DEDUPFS_VERSION) { throw 'GUI version mismatch' }
+          Get-FileHash dedupfs.exe,dedupfs-gui.exe -Algorithm SHA256 |
+            ForEach-Object { $_.Hash.ToLowerInvariant() + '  ' + (Split-Path $_.Path -Leaf) } |
+            Set-Content SHA256SUMS.txt -Encoding ascii
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          if-no-files-found: error
+          path: |
+            target/release/dedupfs.exe
+            target/release/dedupfs-gui.exe
+            target/release/SHA256SUMS.txt
+
+  publish:
+    needs: windows-build-and-test
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.windows-build-and-test.outputs.prerelease }}
+        run: |
+          $flags = @('--verify-tag', '--generate-notes')
+          if ($env:PRERELEASE -eq 'true') { $flags += '--prerelease' }
+          gh release create "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" @flags dedupfs-gui.exe dedupfs.exe SHA256SUMS.txt

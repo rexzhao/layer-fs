@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { api, errorMessage, normPathKey } from "./api";
 import { AddStoreModal } from "./components/AddStoreModal";
+import { UpdateCheck } from "./components/UpdateCheck";
 import { LogDrawer } from "./components/LogDrawer";
 import type { ActiveMountInfo, AppConfig, StoreEntry, StoreTab } from "./types";
 import { DriveView } from "./views/DriveView";
@@ -393,8 +394,8 @@ export default function App() {
             )}
           </div>
 
-          {/* Sidebar Footer: Mount Log viewer */}
           <div className="p-2.5 border-t border-slate-200 bg-slate-50/70 space-y-1.5">
+            <UpdateCheck />
             {selectedStore && (
               <button
                 type="button"

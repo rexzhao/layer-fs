@@ -162,6 +162,7 @@ export const api = {
   checkWinfsp: () => invoke<boolean>("check_winfsp"),
   installWinfsp: (localMsiPath?: string) =>
     invoke<InstallWinfspResult>("install_winfsp", { localMsiPath: localMsiPath || null }),
+  latestReleaseRedirect: () => invoke<string>("latest_release_redirect"),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   restartExplorer: () => invoke<void>("restart_explorer"),
 

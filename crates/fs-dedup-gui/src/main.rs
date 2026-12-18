@@ -191,6 +191,7 @@ fn main() {
             commands::open_in_terminal,
             commands::check_winfsp,
             commands::install_winfsp,
+            commands::latest_release_redirect,
             commands::open_url,
             commands::restart_explorer,
         ])

@@ -131,6 +131,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match args[0].as_str() {
+        "-V" | "--version" => {
+            let version = option_env!("DEDUPFS_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+            println!("dedupfs {version}");
+        }
         "migrate" => {
             use fs_dedup::migrate::{self, Mode};
             let usage = "usage: dedupfs migrate <store> [--dry-run | --to <new-dir> | --status | --rollback]";

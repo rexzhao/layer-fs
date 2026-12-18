@@ -3443,7 +3443,7 @@ impl DedupStore {
         F: Fn(u64, u64) -> bool,
     {
         let cutoff_ns = now_ns().saturating_sub((idle_secs as i64).saturating_mul(1_000_000_000));
-        let (ws_filter, candidates): (Option<u64>, Vec<(u64, u64, u64, i64)>) = {
+        let (ws_filter, candidates) = {
             let conn = self.meta.lock().unwrap();
             let ws_filter = match ws_name {
                 Some(name) => Some(find_workspace_id(&conn, name)?),
