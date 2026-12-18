@@ -71,6 +71,8 @@ fn new_handle_shards() -> [std::sync::Mutex<HandleTable>; HANDLE_SHARDS] {
 /// A backend plus the handle table that gives its operations Windows handle semantics.
 pub struct Adapter<B: WorkspaceOps> {
     ops: B,
+    #[cfg(windows)]
+    pub(crate) resolver: Option<crate::reparse::Resolver>,
     /// Sharded handle tables so concurrent WinFsp dispatcher threads serving different files
     /// never serialize behind a single global `Mutex<HandleTable>` on `Open`/`Cleanup`/`Close`.
     handles: [std::sync::Mutex<HandleTable>; HANDLE_SHARDS],
@@ -120,6 +122,8 @@ impl<B: WorkspaceOps> Adapter<B> {
     pub fn new(ops: B) -> Self {
         Self {
             ops,
+            #[cfg(windows)]
+            resolver: None,
             handles: new_handle_shards(),
             config: AdapterConfig::default(),
             admission: crate::admission::Gatekeeper::new(),
@@ -134,6 +138,8 @@ impl<B: WorkspaceOps> Adapter<B> {
     pub fn with_config(ops: B, config: AdapterConfig) -> Self {
         Self {
             ops,
+            #[cfg(windows)]
+            resolver: None,
             handles: new_handle_shards(),
             config,
             admission: crate::admission::Gatekeeper::new(),

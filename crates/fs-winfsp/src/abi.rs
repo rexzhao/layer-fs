@@ -293,6 +293,11 @@ impl VolumeParams {
         self.or_u32(36, flags);
     }
 
+    /// Advertise ReparsePoints while leaving privilege checks to WinFsp.
+    pub fn set_reparse_points(&mut self) {
+        self.or_u32(36, 1 << 4);
+    }
+
     /// WinFsp fsctl.h, FSP_FSCTL_VOLUME_PARAMS.ReadOnlyVolume.
     pub fn set_read_only_volume(&mut self) {
         self.or_u32(36, 1 << 9);

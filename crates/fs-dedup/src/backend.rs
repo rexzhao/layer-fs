@@ -24,6 +24,7 @@ use crate::store::{CachedInode, DedupStore};
 use fs_semantics::attributes::{report as report_attributes, validate as validate_attributes};
 use fs_semantics::disposition::{decide, Action, Disposition, Exists, Failure, Outcome};
 use fs_semantics::name::fold_bytes;
+use fs_winfsp::file_info::{JUNCTION, REPARSE};
 use fs_winfsp::ops::{
     Attributes, BasicInfoUpdate, CopyOutcome, CopyPolicy, DirEntry, DirOutcome, Kind, NodeInfo, OpenOutcome,
     OpenTarget, OpsError, OpsResult, Path, RenameOutcome, Times, WorkspaceOps,
@@ -1451,6 +1452,7 @@ impl DedupWorkspaceBackend {
         }
         let mut copy_on_write = None;
         let mut updated = match self.store.get_cached_inode(self.ws_id, file_id) {
+            Some(hit) if hit.attributes & REPARSE != 0 => return Err(OpsError::AccessDenied),
             Some(hit) if hit.storage_mode == STORAGE_OVERLAY => (*hit).clone(),
             _ => {
                 // CoW needs the manifest, unlike a metadata-only open. Release the read
@@ -1463,6 +1465,9 @@ impl DedupWorkspaceBackend {
                 };
                 if row.kind == KIND_DIR {
                     return Err(OpsError::IsADirectory);
+                }
+                if row.attributes & REPARSE != 0 {
+                    return Err(OpsError::AccessDenied);
                 }
                 if let Some(d) = self.get_dirty(file_id) {
                     d.apply_to_row(&mut row);
@@ -1587,6 +1592,80 @@ fn map_err(e: Error) -> OpsError {
 }
 
 impl WorkspaceOps for DedupWorkspaceBackend {
+    fn supports_reparse(&self) -> bool {
+        true
+    }
+
+    fn get_reparse(&self, id: u64) -> OpsResult<Option<Vec<u8>>> {
+        let conn = self.ro_pool.get()?;
+        let data = crate::reparse::load(&conn, self.ws_id, id).map_err(map_sql)?;
+        if let Some(raw) = &data {
+            let node = self.get_info(id)?;
+            let tag = crate::reparse::validate(raw, node.kind == Kind::Directory)
+                .ok_or_else(|| OpsError::InvalidRecord("invalid reparse buffer".into()))?;
+            if node.attributes.0 & (REPARSE | JUNCTION) != crate::reparse::bits(tag) {
+                return Err(OpsError::InvalidRecord("mismatched reparse tag".into()));
+            }
+        }
+        Ok(data)
+    }
+
+    fn change_reparse(&self, id: u64, data: &[u8], delete: bool) -> OpsResult<()> {
+        if id == ROOT_INODE || data.len() < 8 {
+            return Err(OpsError::InvalidParameter);
+        }
+        let _lock = self.store.lock_inode(self.ws_id, id);
+        self.flush_dirty_inode(id)?;
+        let mut db = self.store.lock_meta();
+        let tx = begin_write_tx(&mut db).map_err(map_sql)?;
+        let row = load_inode(&tx, self.ws_id, id)
+            .map_err(map_err)?
+            .ok_or(OpsError::NotFound)?;
+        let key = params![self.ws_id as i64, id as i64];
+        let old = crate::reparse::load(&tx, self.ws_id, id).map_err(map_sql)?;
+        if old.as_ref().is_some_and(|v| v.get(..4) != Some(&data[..4])) {
+            return Err(OpsError::InvalidParameter);
+        }
+        let mut attrs = row.attributes & !(REPARSE | JUNCTION);
+        if delete {
+            if old.is_none() || data.len() != 8 || data[4..6] != [0, 0] {
+                return Err(OpsError::InvalidParameter);
+            }
+            tx.execute(
+                "DELETE FROM inode_reparse WHERE ws_id=?1 AND inode_id=?2",
+                key,
+            )
+            .map_err(map_sql)?;
+        } else {
+            let tag = crate::reparse::validate(data, row.kind == KIND_DIR)
+                .ok_or(OpsError::InvalidParameter)?;
+            if row.size != 0 {
+                return Err(OpsError::AccessDenied);
+            }
+            if row.kind == KIND_DIR
+                && tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM dentries WHERE ws_id=?1 AND parent_id=?2)",
+                        key,
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(map_sql)?
+            {
+                return Err(OpsError::NotEmpty);
+            }
+            attrs |= crate::reparse::bits(tag);
+            crate::reparse::put(&tx, self.ws_id, id, data).map_err(map_sql)?;
+        }
+        tx.execute(
+            "UPDATE inodes SET attributes=?3,changed_ns=?4 WHERE ws_id=?1 AND inode_id=?2",
+            params![self.ws_id as i64, id as i64, attrs, now_ns()],
+        )
+        .map_err(map_sql)?;
+        tx.commit().map_err(map_sql)?;
+        self.store.invalidate_inode(self.ws_id, id);
+        Ok(())
+    }
+
     fn create_or_open(&self, path: &Path<'_>, disposition: Disposition) -> OpsResult<OpenOutcome> {
         // Fast concurrent read-only path for `Disposition::Open` (99% of VS Code / Unity opens!).
         if disposition == Disposition::Open {
@@ -1769,6 +1848,9 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                     let mut row = load_inode(&conn, self.ws_id, child_id)
                         .map_err(map_err)?
                         .ok_or(OpsError::NotFound)?;
+                    if row.attributes & REPARSE != 0 {
+                        return Err(OpsError::AccessDenied);
+                    }
                     if let Some(d) = self.get_dirty(child_id) {
                         d.apply_to_row(&mut row);
                     }
@@ -2088,6 +2170,9 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             if hit.kind == KIND_DIR {
                 return Err(OpsError::IsADirectory);
             }
+            if hit.attributes & REPARSE != 0 {
+                return Err(OpsError::AccessDenied);
+            }
             if hit.storage_mode == STORAGE_OVERLAY {
                 self.store
                     .overlay()
@@ -2130,6 +2215,9 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         };
         if row.kind == KIND_DIR {
             return Err(OpsError::IsADirectory);
+        }
+        if row.attributes & REPARSE != 0 {
+            return Err(OpsError::AccessDenied);
         }
         if let Some(d) = self.get_dirty(file_id) {
             d.apply_to_row(&mut row);
@@ -2288,6 +2376,9 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         let prev = self
             .load_inode_cached(&mut db, file_id, false)?
             .ok_or(OpsError::NotFound)?;
+        if let Some(attrs) = &mut update.attributes {
+            attrs.0 |= prev.attributes & (REPARSE | JUNCTION);
+        }
         let attrs_changed = update.attributes.is_some_and(|a| a.0 != prev.attributes);
         if !attrs_changed
             && update.created.is_none_or(|t| t == prev.created_ns)

@@ -107,6 +107,34 @@ dedupfs mounts
 dedupfs umount <mount_point> [--force]
 ```
 
+### Windows symbolic links and junctions
+
+Both SQLite and resident mounts support file and directory symlinks and directory
+junctions. For example, in Command Prompt on a mounted workspace containing
+`Assets\hello.txt`, run `mklink greeting.txt Assets\hello.txt` or
+`mklink /D Shared Assets`. Use `mklink /J` for a directory junction.
+Hard links and other reparse tags are outside this feature.
+
+`import` (including `--update`) preserves links encountered inside a Windows
+source tree. `cp` and `clone` copy the link itself. Relative targets resolve
+from the new parent. Absolute targets retain their original paths and may point
+outside the workspace. Review links before opening untrusted projects. Deleting
+a link leaves its target intact. `fsck` checks the stored link data without
+following targets, so dangling links are allowed.
+
+Prefer `--net` drive mounts for pnpm, SVN and imports from another mounted
+workspace. Windows can return error 1005 when these tools try to obtain the
+final DOS path on a local WinFsp volume. SVN client behavior also matters.
+In local tests with SVN 1.14.0 on Windows, a committed file symlink checked
+out as a plain file containing `link <target>`. Committing a directory
+symlink or adding a junction failed. Keep shared directory links outside
+SVN version control.
+
+The first writable open adds an `inode_reparse` table and triggers to v2.
+No pack rewrite or format migration is required. Once a store contains links,
+use link-aware clients for all writes. Older versions cannot preserve links
+during operations such as copying a workspace.
+
 ### Resident metadata on Windows (experimental)
 
 SQLite is the default. For repeated scans of large trees, add `--meta-mode resident`

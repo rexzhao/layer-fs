@@ -1071,8 +1071,20 @@ mod platform {
             if let Some(prefix) = options.unc_prefix.as_deref() {
                 params.set_prefix(prefix);
             }
-            let interface: &'static FileSystemInterface =
-                Box::leak(Box::new(interface_with_callbacks()));
+            let mut table = interface_with_callbacks();
+            let resolver = if backend.supports_reparse() {
+                let addr = resolve("FspFileSystemResolveReparsePoints")?;
+                params.set_reparse_points();
+                crate::reparse::register(&mut table);
+                // SAFETY: signature from the WinFsp SDK. Dispatch stops before FreeLibrary.
+                Some(crate::reparse::Resolver {
+                    resolve: unsafe { std::mem::transmute::<*const c_void, crate::reparse::ResolveFn>(addr) },
+                    network: options.unc_prefix.is_some(),
+                })
+            } else {
+                None
+            };
+            let interface: &'static FileSystemInterface = Box::leak(Box::new(table));
 
             let device_name = if options.unc_prefix.is_some() {
                 super::NET_DEVICE
@@ -1112,14 +1124,16 @@ mod platform {
             // **Register right after `create`** — that is the first moment the pointer exists, and a callback can arrive as soon
             // as the dispatcher starts. The backend comes from the caller (the real one in production, a fixture in tests): the
             // bridge that used to synthesise one from process-wide closures is gone — that is what "the bridge dies here" meant.
-            let mounted_adapter = std::sync::Arc::new(crate::DynAdapter::with_config(
+            let mut mounted_adapter = crate::DynAdapter::with_config(
                 backend,
                 crate::adapter::AdapterConfig {
                     volume: Some(volume),
                     capacity,
                     ..crate::adapter::AdapterConfig::default()
                 },
-            ));
+            );
+            mounted_adapter.resolver = resolver;
+            let mounted_adapter = std::sync::Arc::new(mounted_adapter);
             let key = file_system as usize;
             crate::registry::mounts().insert(key, std::sync::Arc::clone(&mounted_adapter));
 

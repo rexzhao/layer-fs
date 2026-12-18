@@ -927,7 +927,7 @@ fn acquire_context(entry: EntryContext) -> u64 {
 /// The context behind `context`, if the id was really handed out.
 ///
 /// **No pointer is dereferenced.** That is the whole point: a value the OS invented cannot make us read memory.
-fn entry_of(context: *const c_void) -> Option<EntryContext> {
+pub(crate) fn entry_of(context: *const c_void) -> Option<EntryContext> {
     let id = context as usize as u64;
     if id == 0 {
         return None;
@@ -976,7 +976,7 @@ pub fn clear_contexts() {
 /// `rename_shell`; `mkdir`/`open_dir`/`dir_binding` are reached through `open_like`). Doing it in some doors and not others is worse than doing it
 /// nowhere: the same entry would be addressed by two different keys (measured — a single-door version left the create chain broken *and* reddened a
 /// mount test that had been green).
-fn fsd_path(units: &[u16]) -> String {
+pub(crate) fn fsd_path(units: &[u16]) -> String {
     let mut path = String::with_capacity(units.len());
     for ch in char::decode_utf16(units.iter().copied()) {
         let ch = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
@@ -2249,6 +2249,34 @@ pub unsafe fn get_security_by_name_shell(
         .backend()
         .lookup_info(&crate::ops::Path::new(path.as_bytes()))
     else {
+        // An intermediate component can redirect the rest of this lookup.
+        // WinFsp expects the index in WCHARs, not bytes of the UTF-8 store key.
+        if adapter.backend().supports_reparse() {
+            let mut start = 0;
+            let mut parent_id = None;
+            for (end, &unit) in slice.iter().enumerate() {
+                if unit != b'\\' as u16 {
+                    continue;
+                }
+                if end > start {
+                    let component = fsd_path(&slice[start..end]);
+                    let result = match parent_id {
+                        Some(id) => adapter.backend().lookup_child_info(id, component.as_bytes())
+                            .map(|(_, node)| node),
+                        None => adapter.backend().lookup_info(&crate::ops::Path::new(component.as_bytes())),
+                    };
+                    let Ok(parent) = result else { break };
+                    parent_id = Some(parent.file_id);
+                    if parent.attributes.0 & crate::file_info::REPARSE != 0 {
+                        if !attributes_out.is_null() {
+                            unsafe { *attributes_out = start as u32 };
+                        }
+                        return 0x104; // STATUS_REPARSE
+                    }
+                }
+                start = end + 1;
+            }
+        }
         return OURS_OBJECT_NAME_NOT_FOUND;
     };
     // SAFETY: the caller's contract covers all three out-pointers.
@@ -2402,7 +2430,7 @@ unsafe fn write_security_answer(
 ) -> i32 {
     if !attributes_out.is_null() {
         // SAFETY: the caller passes either a valid pointer or null (fsop.c:797 passes null when it only wants the size).
-        unsafe { std::ptr::write(attributes_out, node.attributes.0) };
+        unsafe { std::ptr::write(attributes_out, node.attributes.0 & !crate::file_info::JUNCTION) };
     }
     // SAFETY: the caller's contract covers both pointers; `write_descriptor` implements the in/out rule the SDK samples use.
     unsafe { write_descriptor(descriptor_out, descriptor_size_out) }

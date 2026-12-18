@@ -548,6 +548,50 @@ fn copy_entry(
     }
     let row = load_inode(conn, src_ws, src_id)?
         .ok_or_else(|| Error::NotFound(format!("inode {src_id} vanished during the copy")))?;
+    // Links are leaves even if their Windows kind is directory.
+    if row.attributes & fs_winfsp::file_info::REPARSE != 0 {
+        let data = crate::reparse::load(conn, src_ws, src_id)?
+            .ok_or_else(|| Error::Corrupt(format!("missing reparse data for inode {src_id}")))?;
+        let tag = crate::reparse::validate(&data, row.kind == KIND_DIR)
+            .ok_or_else(|| Error::Corrupt(format!("invalid reparse data for inode {src_id}")))?;
+        let id = (ctx.alloc)(conn, dst_ws)?;
+        let attrs =
+            (row.attributes & fs_semantics::attributes::WRITABLE) | crate::reparse::bits(tag);
+        conn.execute(
+            "INSERT INTO inodes (ws_id,inode_id,kind,size,attributes,created_ns,accessed_ns,
+                written_ns,changed_ns,storage_mode,dirty_since_ns,pinned_overlay)
+             VALUES (?1,?2,?3,0,?4,?5,?6,?7,?5,0,0,0)",
+            params![
+                dst_ws as i64,
+                id as i64,
+                row.kind,
+                attrs,
+                now_ns(),
+                row.accessed_ns,
+                row.written_ns
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO dentries VALUES(?1,?2,?3,case_mask(?4),?5,?6)",
+            params![
+                dst_ws as i64,
+                parent_id as i64,
+                fold_bytes(display),
+                display,
+                id as i64,
+                row.kind
+            ],
+        )?;
+        crate::reparse::put(conn, dst_ws, id, &data)?;
+        if row.kind == KIND_DIR {
+            ctx.summary.dirs += 1;
+        } else {
+            ctx.summary.files += 1;
+        }
+        ctx.inv.dentries.push((parent_id, fold_bytes(display)));
+        ctx.inv.inodes.push(id);
+        return Ok(());
+    }
     match row.kind {
         KIND_FILE => {
             copy_file(ctx, src_ws, &row, dst_ws, parent_id, display)?;
@@ -692,7 +736,7 @@ fn copy_resolved(
             "cannot copy a workspace root; name a file or directory inside it".into(),
         ));
     }
-    let Some((src_id, src_kind)) = walk(tx, src_path.ws_id, &src_path.parts)? else {
+    let Some((src_id, _)) = walk(tx, src_path.ws_id, &src_path.parts)? else {
         return Err(Error::NotFound(format!(
             "source `{src}` does not exist in the store"
         )));
@@ -758,37 +802,7 @@ fn copy_resolved(
         (parent, dst_path.displays.last().unwrap().clone())
     };
 
-    let folded_target = fold_bytes(&target_display);
-    if lookup_child(tx, dst_path.ws_id, parent_id, &folded_target)?.is_some() {
-        return Err(Error::AlreadyExists(format!(
-            "destination `{dst}` already exists; `cp` never replaces an existing entry"
-        )));
-    }
-
-    let row = load_inode(tx, src_path.ws_id, src_id)?
-        .ok_or_else(|| Error::NotFound(format!("inode {src_id} vanished")))?;
-    match src_kind {
-        KIND_FILE => {
-            copy_file(&mut ctx, src_path.ws_id, &row, dst_path.ws_id, parent_id, &target_display)?;
-        }
-        KIND_DIR => {
-            let new_dir = create_dir(
-                tx,
-                dst_path.ws_id,
-                parent_id,
-                &target_display,
-                ctx.alloc,
-                &mut ctx.inv,
-            )?;
-            ctx.summary.dirs += 1;
-            copy_children(&mut ctx, src_path.ws_id, src_id, dst_path.ws_id, new_dir)?;
-        }
-        other => {
-            return Err(Error::Corrupt(format!(
-                "inode {src_id} has unknown kind {other}"
-            )))
-        }
-    }
+    copy_entry(&mut ctx, src_path.ws_id, src_id, dst_path.ws_id, parent_id, &target_display)?;
 
     if !ctx.inv.dentries.is_empty() {
         let touch_ts = now_ns();

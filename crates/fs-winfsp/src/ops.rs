@@ -320,6 +320,19 @@ pub enum OpenTarget {
 /// Implementors: `mock::MockBackend` (this card) and the real `fs-api` adapter (P3-3b). The contract tests are generic
 /// over this trait, so a behaviour that only one backend has is a bug in that backend, not a footnote.
 pub trait WorkspaceOps {
+    /// Supports Windows reparse points.
+    fn supports_reparse(&self) -> bool {
+        false
+    }
+    /// Reads a raw REPARSE_DATA_BUFFER without following the link.
+    fn get_reparse(&self, _id: u64) -> OpsResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    /// Sets or removes the buffer (delete supplies the tag header).
+    fn change_reparse(&self, _id: u64, _data: &[u8], _delete: bool) -> OpsResult<()> {
+        Err(OpsError::AccessDenied)
+    }
+
     /// Advertise write protection to the kernel before it can accept cached writes.
     fn read_only_volume(&self) -> bool {
         false
@@ -880,6 +893,15 @@ impl WorkspaceOps for Box<dyn WorkspaceOps + Send + Sync> {
     fn read_only_volume(&self) -> bool {
         (**self).read_only_volume()
     }
+    fn supports_reparse(&self) -> bool {
+        (**self).supports_reparse()
+    }
+    fn get_reparse(&self, id: u64) -> OpsResult<Option<Vec<u8>>> {
+        (**self).get_reparse(id)
+    }
+    fn change_reparse(&self, id: u64, data: &[u8], delete: bool) -> OpsResult<()> {
+        (**self).change_reparse(id, data, delete)
+    }
     fn read_file(&self, file_id: u64, offset: u64, dst: &mut [u8]) -> OpsResult<usize> {
         (**self).read_file(file_id, offset, dst)
     }
@@ -1043,6 +1065,15 @@ impl WorkspaceOps for Box<dyn WorkspaceOps + Send + Sync> {
 impl<T: WorkspaceOps + Send + Sync + ?Sized> WorkspaceOps for std::sync::Arc<T> {
     fn read_only_volume(&self) -> bool {
         (**self).read_only_volume()
+    }
+    fn supports_reparse(&self) -> bool {
+        (**self).supports_reparse()
+    }
+    fn get_reparse(&self, id: u64) -> OpsResult<Option<Vec<u8>>> {
+        (**self).get_reparse(id)
+    }
+    fn change_reparse(&self, id: u64, data: &[u8], delete: bool) -> OpsResult<()> {
+        (**self).change_reparse(id, data, delete)
     }
     fn read_file(&self, file_id: u64, offset: u64, dst: &mut [u8]) -> OpsResult<usize> {
         (**self).read_file(file_id, offset, dst)

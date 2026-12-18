@@ -473,6 +473,7 @@ pub(crate) fn create_schema(conn: &Connection) -> Result<()> {
     register_functions(conn)?;
     conn.execute_batch("BEGIN IMMEDIATE;")?;
     conn.execute_batch(SCHEMA_SQL)?;
+    conn.execute_batch(crate::reparse::SCHEMA)?;
     conn.execute_batch(include_str!("stats.sql"))?;
     conn.pragma_update(None, "user_version", STORE_FORMAT_VERSION)?;
     conn.execute_batch("COMMIT;")?;
@@ -569,6 +570,12 @@ pub(crate) fn open_guarded_connection(path: &Path) -> Result<Connection> {
          PRAGMA temp_store = MEMORY;\
          PRAGMA foreign_keys = OFF;",
     )?;
+    // Existing v2 stores acquire the additive schema on their first writable open.
+    if !conn.table_exists(None, "inode_reparse")? {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        conn.execute_batch(crate::reparse::SCHEMA)?;
+        conn.execute_batch("COMMIT")?;
+    }
     conn.set_prepared_statement_cache_capacity(64);
     Ok(conn)
 }

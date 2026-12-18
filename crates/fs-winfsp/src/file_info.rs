@@ -15,6 +15,15 @@ use crate::abi::FileInfo;
 use crate::ops::{Attributes, Kind, NodeInfo, Times};
 use fs_windows::time;
 
+/// FILE_ATTRIBUTE_REPARSE_POINT.
+pub const REPARSE: u32 = 0x400;
+/// Private cached discriminator. Never report this bit to Windows.
+pub const JUNCTION: u32 = 0x2000_0000;
+/// Windows symbolic link tag.
+pub const SYMLINK_TAG: u32 = 0xa000000c;
+/// Windows mount point tag.
+pub const JUNCTION_TAG: u32 = 0xa0000003;
+
 /// The allocation unit this frontend reports (`AllocationSize` rounding).
 ///
 /// 4096 is the NTFS default on every volume Windows creates since Vista; the store has no cluster concept, so this is a
@@ -37,8 +46,14 @@ pub fn file_info(info: &NodeInfo) -> Result<FileInfo, fs_windows::error::Failure
     Ok(FileInfo {
         // `get_info` already reports **derived** attributes (the adapter calls `derived_attributes`), so this is a
         // pass-through: re-deriving here would be a second place where DIRECTORY/NORMAL are decided.
-        file_attributes: info.attributes.0,
-        reparse_tag: 0,
+        file_attributes: info.attributes.0 & !JUNCTION,
+        reparse_tag: if info.attributes.0 & REPARSE == 0 {
+            0
+        } else if info.attributes.0 & JUNCTION != 0 {
+            JUNCTION_TAG
+        } else {
+            SYMLINK_TAG
+        },
         allocation_size: allocation_size(info.size),
         file_size: info.size,
         creation_time: time::unix_ns_to_filetime(info.times.created)?,

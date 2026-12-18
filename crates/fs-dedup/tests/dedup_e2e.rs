@@ -306,6 +306,17 @@ fn live_winfsp_mount_io_background_dedup_and_umount() {
         b"hello unity dedupfs"
     );
 
+    // Walk a nested directory symlink and a relative file symlink through WinFsp.
+    let alias = mount_point.join("Assets/alias");
+    let file_link = mount_point.join("file-link");
+    std::os::windows::fs::symlink_dir(r"..\Assets", &alias).unwrap();
+    std::os::windows::fs::symlink_file(r"Assets\hello.txt", &file_link).unwrap();
+    assert_eq!(std::fs::read(alias.join("hello.txt")).unwrap(), b"hello unity dedupfs");
+    assert_eq!(std::fs::read(&file_link).unwrap(), b"hello unity dedupfs");
+    std::fs::remove_dir(alias).unwrap();
+    std::fs::remove_file(file_link).unwrap();
+    assert!(hello_path.is_file());
+
     // Verify empty subdirectory emits `.` and `..` so `git status` / `FindFirstFileW("*")`
     // never fails with ENOENT ("could not open directory ...: No such file or directory")!
     let empty_dir = mount_point.join(".claude").join(".session-state");
@@ -3649,4 +3660,112 @@ fn live_mount_git_untracked_cache_sees_deleted_and_created_files() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn reparse_roundtrip_copy_and_corruption() {
+    use fs_winfsp::file_info::{file_info, REPARSE, SYMLINK_TAG};
+    let tmp = TempDir::new("reparse");
+    let root = tmp.0.join("store");
+    let store = DedupStore::init(&root, StoreConfig::default()).unwrap();
+    store.create_workspace("main").unwrap();
+    // Stand in for a v2 store created before reparse points.
+    store
+        .open_conn()
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER no_link_child; DROP TRIGGER no_link_move;
+         DROP TRIGGER drop_reparse; DROP TABLE inode_reparse;",
+        )
+        .unwrap();
+    drop(store);
+    let store = DedupStore::open(&root).unwrap();
+    let backend = DedupWorkspaceBackend::open(store.clone(), "main").unwrap();
+    let data = [
+        12, 0, 0, 160, 14, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, b'x', 0,
+    ];
+    let file = backend
+        .create_or_open(&OpsPath::new(b"file"), Disposition::Create)
+        .unwrap()
+        .file_id;
+    let dir = backend.mkdir(&OpsPath::new(b"dir")).unwrap();
+    assert!(backend.change_reparse(0, &data, false).is_err());
+    for id in [file, dir] {
+        backend.change_reparse(id, &data, false).unwrap();
+        backend
+            .set_attributes(id, fs_winfsp::Attributes(2))
+            .unwrap();
+        let info = file_info(&backend.get_info(id).unwrap()).unwrap();
+        assert_eq!(info.file_attributes & (REPARSE | 2), REPARSE | 2);
+        assert_eq!(info.reparse_tag, SYMLINK_TAG);
+        assert_eq!(backend.get_reparse(id).unwrap().unwrap(), data);
+    }
+    assert!(backend.write(file, 0, b"bad").is_err());
+    assert!(backend.set_size(file, 1).is_err());
+    assert!(backend.mkdir(&OpsPath::new(b"dir/child")).is_err());
+    backend
+        .copy_tree("dir", "other", Default::default())
+        .unwrap();
+    let copy = backend.open_dir(&OpsPath::new(b"other")).unwrap();
+    assert_eq!(backend.get_reparse(copy).unwrap().unwrap(), data);
+    let delete = [12, 0, 0, 160, 0, 0, 0, 0];
+    backend.change_reparse(dir, &delete, true).unwrap();
+    backend.mkdir(&OpsPath::new(b"dir/child")).unwrap();
+    assert!(backend.change_reparse(dir, &data, false).is_err());
+    drop(backend);
+    store.clone_workspace("main", "clone").unwrap();
+    let clone = DedupWorkspaceBackend::open(store.clone(), "clone").unwrap();
+    assert_eq!(clone.get_reparse(file).unwrap().unwrap(), data);
+    clone.change_reparse(file, &delete, true).unwrap();
+    clone.write(file, 0, b"normal").unwrap();
+    assert!(clone.change_reparse(file, &data, false).is_err());
+    drop(clone);
+    store.remove_workspace("clone").unwrap();
+    store.fsck(false).unwrap();
+    store
+        .open_conn()
+        .unwrap()
+        .execute("UPDATE inode_reparse SET data=zeroblob(20)", [])
+        .unwrap();
+    assert!(store.fsck(false).is_err());
+    assert!(store.fsck(true).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn import_preserves_junction_without_traversing_its_target() {
+    use fs_winfsp::file_info::{file_info, JUNCTION_TAG};
+    let tmp = TempDir::new("junction");
+    let source = tmp.0.join("source");
+    let external = tmp.0.join("external");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&external).unwrap();
+    std::fs::write(external.join("keep"), b"target").unwrap();
+    let result = std::process::Command::new("cmd.exe")
+        .current_dir(&source)
+        .args(["/d", "/c", "mklink", "/J", "alias", r"..\external"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+
+    let store = DedupStore::init(tmp.0.join("store"), StoreConfig::default()).unwrap();
+    let first = store.import_dir(&source, "main", 1, None).unwrap();
+    assert_eq!(first.files, 0);
+    let inspect = || {
+        let backend = DedupWorkspaceBackend::open(store.clone(), "main").unwrap();
+        let id = backend.open_dir(&OpsPath::new(b"alias")).unwrap();
+        let info = file_info(&backend.get_info(id).unwrap()).unwrap();
+        assert_eq!(info.reparse_tag, JUNCTION_TAG);
+        assert!(backend.read_dir(id).unwrap().is_empty());
+        (id, backend.get_reparse(id).unwrap().unwrap())
+    };
+    let original = inspect();
+    let update = store.import_dir_update(&source, "main", 1, None).unwrap();
+    assert_eq!(update.removed_entries, 0);
+    assert_eq!(inspect(), original);
+    std::fs::remove_dir(source.join("alias")).unwrap();
+    let update = store.import_dir_update(&source, "main", 1, None).unwrap();
+    assert_eq!(update.removed_entries, 1);
+    assert_eq!(std::fs::read(external.join("keep")).unwrap(), b"target");
+    store.fsck(false).unwrap();
 }

@@ -1352,6 +1352,10 @@ impl DedupStore {
             "INSERT INTO inode_manifests SELECT ?1,inode_id,entries FROM inode_manifests WHERE ws_id=?2",
             params![dst_ws_id as i64, src_ws_id as i64],
         )?;
+        tx.execute(
+            "INSERT INTO inode_reparse SELECT ?1,inode_id,data FROM inode_reparse WHERE ws_id=?2",
+            params![dst_ws_id as i64, src_ws_id as i64],
+        )?;
         // Copy any overlay loose files from src_ws_id to dst_ws_id, and increment refcounts for all Chunks manifests.
         let mut overlay_inodes = Vec::new();
         let mut chunk_ref_adds: HashMap<i64, u64> = HashMap::new();
@@ -3085,6 +3089,7 @@ impl DedupStore {
                             continue;
                         }
                     };
+                    #[cfg(not(windows))]
                     if ft.is_symlink() {
                         continue;
                     }
@@ -3140,10 +3145,63 @@ impl DedupStore {
                         None
                     };
 
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        if meta.file_attributes() & fs_winfsp::file_info::REPARSE != 0 {
+                            let raw = crate::reparse::read_host(&child_path)?;
+                            let dir = meta.file_attributes() & 0x10 != 0;
+                            let kind = if dir { KIND_DIR } else { KIND_FILE };
+                            let tag = crate::reparse::validate(&raw, dir).ok_or_else(|| {
+                                Error::InvalidInput(format!("unsupported reparse point: {}", child_path.display()))
+                            })?;
+                            let attrs = crate::reparse::bits(tag)
+                                | (meta.file_attributes() & fs_semantics::attributes::WRITABLE);
+                            let count = if dir { &dirs_done } else { &files_done };
+                            count.fetch_add(1, Ordering::Relaxed);
+                            flush_dirs(&mut pending_dirs)?;
+                            let mut ov = Vec::new();
+                            let mut conn = self.meta.lock().unwrap();
+                            let tx = begin_write_tx(&mut conn)?;
+                            if let Some(p) = prev {
+                                // Targets can change without changing size or last-write time.
+                                if p.kind == kind && p.attributes == attrs && p.written_ns == written_ns
+                                    && p.display_name == display_name
+                                    && crate::reparse::load(&tx, ws_id, p.inode_id)?.as_ref() == Some(&raw)
+                                {
+                                    if !dir {
+                                        unchanged_done.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    tx.commit()?;
+                                    continue;
+                                }
+                                let n = Self::delete_subtree(&tx, ws_id, parent_id, &folded_name,
+                                    p.inode_id, p.kind, &mut ov)?;
+                                removed_done.fetch_add(n, Ordering::Relaxed);
+                            }
+                            let id = next_inode.fetch_add(1, Ordering::Relaxed);
+                            tx.execute(
+                                "INSERT INTO inodes (ws_id,inode_id,kind,size,attributes,created_ns,accessed_ns,
+                                    written_ns,changed_ns,storage_mode,dirty_since_ns,pinned_overlay)
+                                 VALUES (?1,?2,?3,0,?4,?5,?6,?6,?6,0,0,0)",
+                                params![ws_id as i64, id as i64, kind, attrs, created_ns, written_ns],
+                            )?;
+                            tx.execute("INSERT INTO dentries VALUES(?1,?2,?3,case_mask(?4),?5,?6)",
+                                params![ws_id as i64, parent_id as i64, folded_name, display_name, id as i64, kind])?;
+                            crate::reparse::put(&tx, ws_id, id, &raw)?;
+                            tx.commit()?;
+                            drop(conn);
+                            for old_id in ov {
+                                let _ = self.overlay.remove_file(ws_id, old_id);
+                            }
+                            continue;
+                        }
+                    }
+
                     if ft.is_dir() {
                         dirs_done.fetch_add(1, Ordering::Relaxed);
                         if let Some(p) = prev {
-                            if p.kind == KIND_DIR {
+                            if p.kind == KIND_DIR && p.attributes & fs_winfsp::file_info::REPARSE == 0 {
                                 if p.display_name != display_name {
                                     let conn = self.meta.lock().unwrap();
                                     conn.execute(
@@ -3154,7 +3212,7 @@ impl DedupStore {
                                 dir_stack.push((child_path, p.inode_id, rel_path));
                                 continue;
                             }
-                            // Previously a file, now a directory: remove the old file first.
+                            // Replace a file or directory link with a real directory.
                             let mut ov = Vec::new();
                             {
                                 let mut conn = self.meta.lock().unwrap();
@@ -3199,7 +3257,7 @@ impl DedupStore {
                             is_hot_db_name(name_str) || self.no_dedup_filter.matches(&rel_path);
                         let mut replacing_mode = None;
                         let inode_id = if let Some(p) = prev {
-                            if p.kind == KIND_FILE {
+                            if p.kind == KIND_FILE && p.attributes & fs_winfsp::file_info::REPARSE == 0 {
                                 // R3: On recovery from an interrupted import, only re-verify files
                                 // written during or after the interrupted epoch (`import_epoch >= floor`,
                                 // or all files if legacy `floor == 0`). Unchanged files from earlier
@@ -3230,7 +3288,7 @@ impl DedupStore {
                                 replacing_mode = Some(p.storage_mode);
                                 p.inode_id
                             } else {
-                                // Previously a directory, now a file: recursively remove old dir.
+                                // Replace a directory or a link without following the old target.
                                 let mut ov = Vec::new();
                                 {
                                     let mut conn = self.meta.lock().unwrap();
@@ -4327,6 +4385,7 @@ impl DedupStore {
             rusqlite::TransactionBehavior::Deferred
         };
         let tx = conn.transaction_with_behavior(behavior)?;
+        crate::reparse::verify(&tx)?;
         let mut summary = FsckSummary {
             fixed: fix,
             ..FsckSummary::default()
