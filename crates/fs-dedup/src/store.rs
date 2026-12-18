@@ -108,6 +108,7 @@ impl CachedInode {
 /// Live progress snapshot reported during `import_dir` / `import_dir_update`.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct ImportProgress {
+    pub pipeline: crate::Pipeline,
     pub files: u64,
     pub unchanged_files: u64,
     pub updated_files: u64,
@@ -1989,6 +1990,22 @@ impl DedupStore {
         update: bool,
         progress_cb: Option<Box<dyn Fn(ImportProgress) + Send + Sync>>,
     ) -> Result<ImportSummary> {
+        self.import_controlled(source, ws_name, target_path, threads, extra_excludes, update,
+            crate::ImportControl::default(), progress_cb)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_controlled(
+        self: &Arc<Self>,
+        source: impl AsRef<Path>,
+        ws_name: &str,
+        target_path: Option<&str>,
+        threads: usize,
+        extra_excludes: &[String],
+        update: bool,
+        control: crate::ImportControl,
+        progress_cb: Option<Box<dyn Fn(ImportProgress) + Send + Sync>>,
+    ) -> Result<ImportSummary> {
         let mut excludes = self.config.import_exclude.clone();
         for pat in extra_excludes {
             if !excludes.iter().any(|e| e.eq_ignore_ascii_case(pat)) {
@@ -2026,6 +2043,7 @@ impl DedupStore {
                 &canon_src,
                 &excludes,
                 threads.max(1),
+                control,
                 progress_cb,
             )?;
             summary.workspace = ws_name.to_owned();
@@ -2053,6 +2071,7 @@ impl DedupStore {
                     &canon_src,
                     &excludes,
                     threads.max(1),
+                    control,
                     progress_cb,
                 )?;
                 summary.workspace = ws_name.to_owned();
@@ -2105,6 +2124,7 @@ impl DedupStore {
             &canon_src,
             &excludes,
             threads.max(1),
+            control,
             progress_cb,
         );
         match result {
@@ -2229,6 +2249,7 @@ impl DedupStore {
         canon_src: &Path,
         excludes: &[String],
         threads: usize,
+        control: crate::ImportControl,
         progress_cb: Option<Box<dyn Fn(ImportProgress) + Send + Sync>>,
     ) -> Result<ImportSummary> {
         // R2: Acquire `pack.lock` FIRST, then check `active_mount_for_store`. Because `run_mount`
@@ -2470,10 +2491,8 @@ impl DedupStore {
             .clamp(IMPORT_INFLIGHT_BYTE_BUDGET, 32 * 1024 * 1024);
         let budget = Arc::new(ByteBudget::new(budget_bytes));
 
-        // Progress reporter thread (optional).
-        let stop_progress = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let progress_handle = progress_cb.map(|cb| {
-            let stop = Arc::clone(&stop_progress);
+        let monitor = Arc::new(crate::import_monitor::Monitor::new(threads));
+        let _reporter = progress_cb.map(|cb| {
             let f = Arc::clone(&files_done);
             let unc = Arc::clone(&unchanged_done);
             let upd = Arc::clone(&updated_done);
@@ -2485,13 +2504,8 @@ impl DedupStore {
             let s = Arc::clone(&stored_done);
             let p = Arc::clone(&pinned_done);
             let e = Arc::clone(&errors_done);
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_secs(2));
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    cb(ImportProgress {
+            crate::import_monitor::Reporter::start(monitor.clone(), cb, move || ImportProgress {
+                        pipeline: Default::default(),
                         files: f.load(Ordering::Relaxed),
                         unchanged_files: unc.load(Ordering::Relaxed),
                         updated_files: upd.load(Ordering::Relaxed),
@@ -2503,10 +2517,9 @@ impl DedupStore {
                         stored_bytes: s.load(Ordering::Relaxed),
                         overlay_pinned_files: p.load(Ordering::Relaxed),
                         errors: e.load(Ordering::Relaxed),
-                    });
-                }
             })
         });
+        *monitor.stage.lock().unwrap() = "scan";
 
         // Spawn chunking + compression workers.
         let codec = self.config.codec;
@@ -2515,7 +2528,8 @@ impl DedupStore {
         // commit instead of paying a blocking `FlushFileBuffers` syscall per file mid-import.
         let pinned_sync_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
         let mut workers = Vec::with_capacity(threads);
-        for _ in 0..threads {
+        for worker in 0..threads {
+            let meter = monitor.clone();
             let rx = Arc::clone(&job_rx);
             let tx = prep_tx.clone();
             let lazy_known = Arc::clone(&lazy_known);
@@ -2530,6 +2544,7 @@ impl DedupStore {
                     if budget_w.is_cancelled() {
                         break;
                     }
+                    *meter.workers[worker].lock().unwrap() = None;
                     let job = { rx.lock().unwrap().recv() };
                     let Ok(job) = job else {
                         break;
@@ -2537,6 +2552,7 @@ impl DedupStore {
                     if budget_w.is_cancelled() {
                         break;
                     }
+                    *meter.workers[worker].lock().unwrap() = Some((Instant::now(), job.inode_id, job.pinned_overlay));
                     if job.pinned_overlay {
                         // Copy hot DB file directly into the workspace's local sparse overlay.
                         let copy_res = (|| -> Result<u64> {
@@ -2544,7 +2560,22 @@ impl DedupStore {
                             if let Some(p) = dst.parent() {
                                 fs::create_dir_all(p)?;
                             }
-                            let copied = fs::copy(&job.path, &dst)?;
+                            let copied = if control.stream {
+                                let src = File::open(&job.path)?;
+                                let out = File::create_new(&dst)?;
+                                match meter.copy_stream(src, out, &mut file_buf) {
+                                    Ok(len) if len == job.size => len,
+                                    result => {
+                                        let _ = fs::remove_file(&dst);
+                                        result?;
+                                        return Err(Error::Other("pinned source size changed".into()));
+                                    }
+                                }
+                            } else {
+                                let n = fs::copy(&job.path, &dst)?;
+                                meter.copied_bytes.fetch_add(n, Ordering::Relaxed);
+                                n
+                            };
                             if let Ok(f) = fs::OpenOptions::new().write(true).open(&dst) {
                                 let _ = layerfs_win32_host::set_sparse_file(&f);
                             }
@@ -2618,6 +2649,7 @@ impl DedupStore {
                             if budget_w.is_cancelled() {
                                 return Err(Error::Other("import cancelled".into()));
                             }
+                            meter.chunk_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
                             let hash = blake3_hash(chunk);
                             let raw_len = chunk.len() as u32;
                             entries.push(ManifestEntry { hash, raw_len });
@@ -2733,6 +2765,7 @@ impl DedupStore {
         let u_pw = Arc::clone(&unique_done);
         let uc_pw = Arc::clone(&unique_chunks_done);
         let s_pw = Arc::clone(&stored_done);
+        let pack_meter = monitor.clone();
         let pack_writer = std::thread::spawn(move || -> Result<()> {
             let mut cancel_on_exit = CancelOnExit::new(Arc::clone(&budget_pw));
             let mut batch: Vec<PreparedFile> = Vec::with_capacity(256);
@@ -2784,6 +2817,7 @@ impl DedupStore {
                                 chunk.raw_len,
                                 &chunk.stored,
                             )?;
+                            pack_meter.packed_bytes.fetch_add(chunk.stored.len() as u64, Ordering::Relaxed);
                             pending_written_locs.insert(chunk.hash, loc);
                             if let Some(ref k) = cached_known {
                                 k.insert_one(chunk.hash);
@@ -2827,6 +2861,7 @@ impl DedupStore {
         let upd_c = Arc::clone(&updated_done);
         let l_c = Arc::clone(&logical_done);
         let p_c = Arc::clone(&pinned_done);
+        let sql_meter = monitor.clone();
         let committer = std::thread::spawn(move || -> Result<()> {
             // Ensure ANY abnormal exit from committer (including `?` SQL errors or panics)
             // immediately cancels `ByteBudget` and wakes all blocked workers/pack_writer!
@@ -2976,6 +3011,7 @@ impl DedupStore {
                         }
                     }
                     tx.commit()?;
+                    sql_meter.committed.fetch_add(cb.files.len() as u64, Ordering::Relaxed);
                 }
                 for old_id in overlays_to_remove {
                     let _ = store_c.overlay.remove_file(ws_id, old_id);
@@ -3117,6 +3153,7 @@ impl DedupStore {
                     }
                 };
                 for entry in entries {
+                    monitor.scanned.fetch_add(1, Ordering::Relaxed);
                     if budget.is_cancelled() {
                         break;
                     }
@@ -3348,7 +3385,7 @@ impl DedupStore {
                                 }
                                 // Import is a path replacement. Build changed shared files
                                 // under a fresh ID before dropping just this name at commit.
-                                if self.link_format && crate::links::multiple(
+                                if (pinned && control.stream) || self.link_format && crate::links::multiple(
                                     &self.lock_meta(), ws_id, p.inode_id,
                                 )? {
                                     split_from = Some(p.inode_id);
@@ -3446,6 +3483,7 @@ impl DedupStore {
         if walk_res.is_err() {
             budget.cancel();
         }
+        *monitor.stage.lock().unwrap() = "drain";
         drop(job_tx);
 
         let mut worker_panicked = false;
@@ -3456,11 +3494,6 @@ impl DedupStore {
         }
         let pack_join = pack_writer.join();
         let commit_join = committer.join();
-        stop_progress.store(true, Ordering::Relaxed);
-        if let Some(h) = progress_handle {
-            let _ = h.join();
-        }
-
         walk_res?;
         if worker_panicked {
             return Err(Error::Other("import worker panicked".into()));
@@ -3475,7 +3508,9 @@ impl DedupStore {
         // rolled packs were already synced in `seal_active()`) AND sync all copied pinned-overlay
         // files in parallel across worker threads BEFORE the final `PRAGMA synchronous = FULL`
         // SQLite commit!
+        *monitor.stage.lock().unwrap() = "sync_pack";
         self.packs.writer().sync_data()?;
+        *monitor.stage.lock().unwrap() = "sync_overlay";
         let to_sync = std::mem::take(&mut *pinned_sync_paths.lock().unwrap());
         if !to_sync.is_empty() {
             let sync_workers = threads.min(to_sync.len()).max(1);
@@ -3485,6 +3520,7 @@ impl DedupStore {
                 for _ in 0..sync_workers {
                     let paths = &to_sync;
                     let cur = &cursor;
+                    let synced = &monitor.synced;
                     let ferr = &first_err;
                     scope.spawn(move || loop {
                         if ferr.lock().unwrap().is_some() {
@@ -3505,6 +3541,7 @@ impl DedupStore {
                             }
                             break;
                         }
+                        synced.fetch_add(1, Ordering::Relaxed);
                     });
                 }
             });
@@ -3516,6 +3553,7 @@ impl DedupStore {
         // Update workspace's `next_inode` counter AND clear `import_state.in_progress` under
         // `synchronous = FULL` AFTER all pack & pinned-overlay `sync_data()` calls complete, so
         // both payload bytes and SQLite metadata are durable before marking the import clean (Q3).
+        *monitor.stage.lock().unwrap() = "finalize";
         let final_next = next_inode.load(Ordering::Relaxed);
         {
             let mut conn = self.meta.lock().unwrap();

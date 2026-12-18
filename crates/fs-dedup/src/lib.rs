@@ -17,6 +17,8 @@ pub mod parallel_io;
 mod reparse;
 pub mod resident;
 pub mod slab;
+mod import_monitor;
+pub use import_monitor::{ImportControl, Pipeline};
 pub mod store;
 
 pub use backend::{DedupWorkspaceBackend, RemoveSummary};

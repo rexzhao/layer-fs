@@ -210,6 +210,20 @@ export interface FsckSummary {
 }
 
 export interface ImportProgress {
+  pipeline: {
+    stage: "prepare" | "scan" | "drain" | "sync_pack" | "sync_overlay" | "finalize";
+    scanned: number;
+    active: number;
+    copying: number;
+    chunk_bytes: number;
+    copied_bytes: number;
+    packed_bytes: number;
+    committed: number;
+    synced: number;
+    oldest_secs: number;
+    oldest_inode: number;
+    idle_secs: number;
+  };
   files: number;
   unchanged_files: number;
   updated_files: number;

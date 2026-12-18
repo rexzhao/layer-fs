@@ -32,6 +32,7 @@ export function ImportModal({
 
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<ImportProgressEvent | null>(null);
+  const meter = progress?.progress.pipeline;
   const [summary, setSummary] = useState<ImportSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -191,7 +192,10 @@ export function ImportModal({
                   <div className="flex items-center justify-between text-xs font-medium text-blue-900">
                     <span className="flex items-center gap-2">
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
-                      正在分块去重并写入 Pack...
+                      {meter ? ({
+                        prepare: "准备导入", scan: "扫描目录并导入", drain: "等待剩余文件写入",
+                        sync_pack: "同步 Pack", sync_overlay: "同步独立文件", finalize: "提交元数据",
+                      })[meter.stage] : "正在准备导入…"}
                     </span>
                     {progress && (
                       <span className="font-mono">
@@ -204,6 +208,18 @@ export function ImportModal({
                       <div>文件: {fmtNum(progress.progress.files)}</div>
                       <div>逻辑: {fmtBytes(progress.progress.logical_bytes)}</div>
                       <div>实际存储: {fmtBytes(progress.progress.stored_bytes)}</div>
+                      {meter && <>
+                        <div>扫描项 {fmtNum(meter.scanned)}</div>
+                        <div>处理中 {meter.active} · 复制中 {meter.copying}</div>
+                        <div>已提交 {fmtNum(meter.committed)}</div>
+                        <div>分块 {fmtBytes(meter.chunk_bytes)}</div>
+                        <div>复制 {fmtBytes(meter.copied_bytes)}</div>
+                        <div>已同步 {fmtNum(meter.synced)}</div>
+                        {meter.oldest_secs >= 5 && <div className="col-span-3">文件 #{meter.oldest_inode} 已处理 {meter.oldest_secs} 秒</div>}
+                        {meter.idle_secs >= 15 && <div className="col-span-3 text-amber-800" role="status">
+                          {meter.idle_secs} 秒未观察到进展。{meter.idle_secs >= 180 ? "请检查磁盘和源文件占用情况。" : meter.idle_secs >= 60 ? "系统 I/O 可能仍在等待。" : "正在等待 I/O 或任务完成。"}
+                        </div>}
+                      </>}
                       {update && (
                         <>
                           <div>未变: {fmtNum(progress.progress.unchanged_files)}</div>

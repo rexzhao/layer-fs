@@ -87,7 +87,7 @@ fn print_help() {
            dedupfs init [dir] [--codec zstd1|lz4|none] [--pack-size 128M] [--exclude <pat>] [--no-dedup <pat>] [--unity-preset]\n  \
            dedupfs migrate <store> [--dry-run | --to <new-dir> | --status | --rollback]\n  \
            dedupfs config [--add-exclude <pat>] [--rm-exclude <pat>] [--add-no-dedup <pat>] [--rm-no-dedup <pat>] [--unity-preset]\n  \
-           dedupfs import <source_dir> [target_path] [--name <ws>] [--to <target_path>] [--update] [--exclude <pat>] [--threads N]  (default ws: `main`)\n  \
+           dedupfs import <source_dir> [target_path] [--name <ws>] [--to <target_path>] [--update] [--exclude <pat>] [--threads N] [--stream-pinned]  (default ws: `main`)\n  \
            dedupfs cp <src> <dst> [--ws <name>] [--into] [-k] [--allow-self]  (store-internal zero-copy; destination must not exist; default ws: `main`)\n  \
            dedupfs link [--ws name] [--upgrade] <src> <dst> | links <path|--all|--downgrade> | unlink <path>\n  \
            dedupfs create <ws>\n  \
@@ -359,6 +359,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut target_path: Option<String> = None;
             let mut update = false;
             let mut extra_excludes: Vec<String> = Vec::new();
+            let mut stream_pinned = false;
             let mut threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(8);
@@ -387,6 +388,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         i += 2;
                     }
+                    "--stream-pinned" => {
+                        stream_pinned = true;
+                        i += 1;
+                    }
                     "--threads" | "-j" => {
                         let raw = args.get(i + 1).ok_or("--threads requires a value")?;
                         threads = raw.parse::<usize>()?.max(1);
@@ -403,7 +408,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if pos.is_empty() || pos.len() > 2 || (pos.len() == 2 && target_path.is_some()) {
                 return Err(
-                    "usage: dedupfs [--store <dir>] import <source_dir> [target_path] [--name <ws>] [--to <target_path>] [--update] [--exclude <pat>] [--threads N]"
+                    "usage: dedupfs [--store <dir>] import <source_dir> [target_path] [--name <ws>] [--to <target_path>] [--update] [--exclude <pat>] [--threads N] [--stream-pinned]"
                         .into(),
                 );
             }
@@ -456,6 +461,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let cb = Box::new(move |p: ImportProgress| {
                 let secs = start.elapsed().as_secs_f64().max(0.001);
                 let mb_s = p.logical_bytes as f64 / (1024.0 * 1024.0) / secs;
+                let m = p.pipeline;
+                eprintln!("  {} scan={} active={} copying={} chunks={} copied={} packed={} committed={} synced={} idle={}s",
+                    m.stage, m.scanned, m.active, m.copying, fmt_bytes(m.chunk_bytes),
+                    fmt_bytes(m.copied_bytes), fmt_bytes(m.packed_bytes), m.committed, m.synced, m.idle_secs);
+                if m.oldest_secs >= 5 {
+                    eprintln!("  slow file inode={} elapsed={}s", m.oldest_inode, m.oldest_secs);
+                }
+                if m.idle_secs >= 15 {
+                    let level = match m.idle_secs { 180.. => "stalled", 60.. => "warning", _ => "waiting" };
+                    eprintln!("  [{level}] no observed progress for {}s (pending I/O may still complete)", m.idle_secs);
+                }
                 if update {
                     eprintln!(
                         "  [{:>5.0}s] {:>9} files (unchanged={}, updated={}, removed={}, excluded={}), {} logical -> {} new unique ({} stored), {:.0} MB/s",
@@ -483,13 +499,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             });
-            let sum = store.import_dir_to_path(
+            let sum = store.import_controlled(
                 &src_path,
                 &ws,
                 target_path.as_deref(),
                 threads,
                 &extra_excludes,
                 update,
+                fs_dedup::ImportControl::default().stream_pinned(stream_pinned),
                 Some(cb),
             )?;
             let target_label = match target_path.as_deref() {
