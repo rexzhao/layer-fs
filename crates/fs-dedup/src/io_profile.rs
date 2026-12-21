@@ -66,6 +66,11 @@ pub(crate) fn stages() -> std::collections::BTreeMap<String, [u64; 6]> {
         ("loose_insert_wait".to_owned(), LOOSE_INSERT_WAIT.summary()),
         ("loose_evict_wait".to_owned(), LOOSE_EVICT_WAIT.summary()),
         ("loose_clock_evict".to_owned(), LOOSE_CLOCK_EVICT.summary()),
+        #[cfg(feature = "bench-close")]
+        (
+            "loose_release_wait".to_owned(),
+            crate::overlay::bench_close::WAIT.summary(),
+        ),
         ("loose_release".to_owned(), LOOSE_RELEASE.summary()),
         ("loose_handle".to_owned(), LOOSE_HANDLE.summary()),
         ("dirty_flush".to_owned(), DIRTY_FLUSH.summary()),
@@ -89,6 +94,11 @@ pub(crate) static DIR_NAME_OVERFLOW: Total = Total::new();
 
 pub(crate) fn counts() -> std::collections::BTreeMap<String, u64> {
     [
+        #[cfg(feature = "bench-close")]
+        (
+            "loose_release_peak".to_owned(),
+            crate::overlay::bench_close::PEAK.load(std::sync::atomic::Ordering::Relaxed) as u64,
+        ),
         ("requested_bytes".to_owned(), REQUESTED_BYTES.get()),
         ("pack_bytes".to_owned(), PACK_BYTES.get()),
         ("decoded_bytes".to_owned(), DECODED_BYTES.get()),

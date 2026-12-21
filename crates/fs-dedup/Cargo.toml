@@ -14,6 +14,9 @@ path = "src/lib.rs"
 name = "dedupfs"
 path = "src/main.rs"
 
+[features]
+bench-close = []
+
 [dependencies]
 blake3.workspace = true
 fs-semantics.workspace = true

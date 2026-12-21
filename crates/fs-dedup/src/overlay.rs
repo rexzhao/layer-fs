@@ -20,6 +20,43 @@ use std::sync::{Arc, Mutex, RwLock};
 const MAX_OPEN_OVERLAY_HANDLES: usize = 256;
 const OVERLAY_COPY_BLOCK: usize = 256 * 1024;
 
+// Experimental CLI only. Never wait for a release slot while holding the pool lock.
+#[cfg(feature = "bench-close")]
+pub(crate) mod bench_close {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    static ACTIVE: Mutex<usize> = Mutex::new(0);
+    static READY: Condvar = Condvar::new();
+    pub(crate) static PEAK: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static WAIT: fs_winfsp::profile::Counter = fs_winfsp::profile::Counter::new();
+
+    pub(super) struct Slot;
+
+    pub(super) fn acquire() -> Slot {
+        let limit = *LIMIT.get_or_init(|| match std::env::var("DEDUPFS_BENCH_CLOSE").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => usize::MAX,
+        });
+        let _wait = WAIT.start();
+        let mut active = READY
+            .wait_while(ACTIVE.lock().unwrap(), |n| *n >= limit)
+            .unwrap();
+        *active += 1;
+        PEAK.fetch_max(*active, Relaxed);
+        Slot
+    }
+
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            *ACTIVE.lock().unwrap() -= 1;
+            READY.notify_one();
+        }
+    }
+}
+
 struct OverlayHandlePool {
     handles: HashMap<(u64, u64), (Arc<ParallelFile>, bool)>,
     order: VecDeque<(u64, u64)>,
@@ -237,6 +274,8 @@ impl OverlayStore {
         };
         // Dropping the last reference can synchronously close a Windows file handle.
         if let Some(old) = displaced {
+            #[cfg(feature = "bench-close")]
+            let _slot = bench_close::acquire();
             io::LOOSE_RELEASE.measure(|| drop(old));
         }
         file
