@@ -62,8 +62,9 @@ unsafe extern "system" fn by_name(
     };
     // SAFETY: WinFsp passes a terminated path and optional output buffer.
     let units = unsafe { std::slice::from_raw_parts(name, crate::boundary::utf16_len(name)) };
-    let path = fsd_path(units);
-    let Ok(node) = a.backend().lookup_info(&Path::new(path.as_bytes())) else {
+    let mut scratch = [0; 256];
+    let path = fsd_path(units, &mut scratch);
+    let Ok(node) = a.backend().lookup_info(&Path::new(&path)) else {
         return MISSING;
     };
     if node.attributes.0 & crate::file_info::REPARSE == 0 {

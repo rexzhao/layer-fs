@@ -342,7 +342,9 @@ impl<B: WorkspaceOps> Adapter<B> {
         binding: Option<(u64, Vec<u8>)>,
         is_dir: bool,
     ) -> OpsResult<HandleId> {
+        let wait = crate::profile::HANDLE_LOCK_WAIT.start();
         let mut table = self.shard_for_file(file_id).lock().expect("handle table");
+        drop(wait);
         if table.is_pending(file_id) {
             return Err(OpsError::DeletePending);
         }
@@ -426,8 +428,11 @@ impl<B: WorkspaceOps> Adapter<B> {
     /// delete-pending entry, performs `remove_at` synchronously (outside the table lock) and
     /// returns `true` so subsequent `RemoveDirectory` on the parent sees the entry gone immediately.
     pub fn cleanup(&self, handle: HandleId) -> bool {
+        let _timer = crate::profile::CLEANUP_BACKEND.start();
         let removal = {
+            let wait = crate::profile::HANDLE_LOCK_WAIT.start();
             let mut table = self.shard_for_handle(handle).lock().expect("handle table");
+            drop(wait);
             match table.cleanup(handle) {
                 CloseEffect::Nothing => None,
                 CloseEffect::Remove(file_id) => table
@@ -495,17 +500,19 @@ impl<B: WorkspaceOps> Adapter<B> {
     ///
     /// [`OpsError::NotFound`] for an unknown handle or a missing binding, or whatever the backend reports.
     pub fn close(&self, handle: HandleId) -> OpsResult<()> {
+        let _timer = crate::profile::CLOSE_BACKEND.start();
         let removal = {
+            let wait = crate::profile::HANDLE_LOCK_WAIT.start();
             let mut table = self.shard_for_handle(handle).lock().expect("handle table");
-            let unlinked = table
-                .get(handle)
-                .filter(|h| {
-                    h.refs == 1
-                        && !h.is_dir
-                        && self.ops.managed_links()
-                        && !table.has_binding(h.file_id)
-                })
-                .map(|h| h.file_id);
+            drop(wait);
+            let unlinked = if self.ops.managed_links() {
+                table
+                    .get(handle)
+                    .filter(|h| h.refs == 1 && !h.is_dir && !table.has_binding(h.file_id))
+                    .map(|h| h.file_id)
+            } else {
+                None
+            };
             let effect = table.close(handle)?;
             if let Some(id) = unlinked {
                 drop(table);

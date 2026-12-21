@@ -342,18 +342,25 @@ impl HandleTable {
     /// close would otherwise be able to "close" a handle that a later open reused, if ids were ever reused).
     pub fn close(&mut self, handle_id: HandleId) -> Result<CloseEffect, OpsError> {
         // **One close releases one open**, not the entry: the entry goes when its last open does.
-        if let Some(handle) = self.handles.get_mut(&handle_id) {
-            if handle.refs > 1 {
-                handle.refs -= 1;
-                handle.active_refs = handle.active_refs.min(handle.refs);
-                return Ok(CloseEffect::Nothing);
+        use std::collections::hash_map::Entry;
+        let Entry::Occupied(mut slot) = self.handles.entry(handle_id) else {
+            return Err(OpsError::NotFound);
+        };
+        let handle = slot.get_mut();
+        if handle.refs > 1 {
+            handle.refs -= 1;
+            handle.active_refs = handle.active_refs.min(handle.refs);
+            return Ok(CloseEffect::Nothing);
+        }
+        let handle = slot.remove();
+        let remaining = match self.by_file.entry(handle.file_id) {
+            Entry::Occupied(slot) if *slot.get() != handle_id => 1,
+            Entry::Occupied(slot) => {
+                slot.remove();
+                0
             }
-        }
-        let handle = self.handles.remove(&handle_id).ok_or(OpsError::NotFound)?;
-        if self.by_file.get(&handle.file_id) == Some(&handle_id) {
-            self.by_file.remove(&handle.file_id);
-        }
-        let remaining = usize::from(self.by_file.contains_key(&handle.file_id));
+            Entry::Vacant(_) => 0,
+        };
         let should_remove = close_removes(remaining, self.pending.contains(&handle.file_id));
         if should_remove {
             // Leave `pending` and `bindings` set until the adapter finishes `remove_at` and calls `removed()`.

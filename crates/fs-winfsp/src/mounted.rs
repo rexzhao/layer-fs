@@ -318,6 +318,7 @@ mod platform {
         set_allocation_size: u8,
         info_out: *mut crate::abi::FileInfo,
     ) -> i32 {
+        let _timer = crate::profile::SET_FILE_SIZE.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: WinFsp's contract — `file_context` is ours and `info_out` is its output buffer.
         unsafe {
@@ -455,6 +456,7 @@ mod platform {
         allocation_size: u64,
         file_info: *mut crate::abi::FileInfo,
     ) -> i32 {
+        let _timer = crate::profile::OVERWRITE.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: WinFsp's contract for this callback.
         unsafe {
@@ -504,6 +506,7 @@ mod platform {
         bytes_written: *mut u32,
         file_info: *mut crate::abi::FileInfo,
     ) -> i32 {
+        let _timer = crate::profile::WRITE.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: WinFsp's contract for this callback.
         unsafe {

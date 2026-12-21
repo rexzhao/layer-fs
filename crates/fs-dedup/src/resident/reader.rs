@@ -345,6 +345,7 @@ pub(super) fn first_page(
     use fs_winfsp::file_info::file_info;
     let items = index.list(id).ok_or(OpsError::NotADirectory)?;
     if !out.can_fit_records(items.len() + 2 * usize::from(id != ROOT_INODE)) {
+        crate::io_profile::DIR_TOO_WIDE.add(1);
         return Ok(None);
     }
     let mut push = |child, name: &[u16]| -> OpsResult<bool> {
@@ -359,6 +360,7 @@ pub(super) fn first_page(
     for (child, name) in items {
         let text = String::from_utf8_lossy(name);
         if text.len() > buf.len() {
+            crate::io_profile::DIR_NAME_OVERFLOW.add(1);
             out.reset();
             return Ok(None);
         }

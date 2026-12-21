@@ -15,18 +15,23 @@ use crate::abi::{dir_info, FileInfo};
 pub struct DirBuffer<'a> {
     bytes: &'a mut [u8],
     written: usize,
+    records: usize,
 }
 
 impl<'a> DirBuffer<'a> {
     /// Wraps the caller's buffer.
     pub fn new(bytes: &'a mut [u8]) -> Self {
-        Self { bytes, written: 0 }
+        Self { bytes, written: 0, records: 0 }
     }
 
     /// Bytes of complete records written so far.
     #[must_use]
     pub fn written(&self) -> usize {
         self.written
+    }
+
+    pub(crate) fn records(&self) -> usize {
+        self.records
     }
 
     /// False if even minimum-sized records cannot fit on this page.
@@ -37,6 +42,10 @@ impl<'a> DirBuffer<'a> {
 
     /// Resets the write cursor to zero (used if a zero-alloc fast path falls back before return).
     pub fn reset(&mut self) {
+        if self.written != 0 {
+            crate::profile::DIR_RESTART.add(1);
+        }
+        self.records = 0;
         self.written = 0;
     }
 
@@ -48,6 +57,7 @@ impl<'a> DirBuffer<'a> {
         let size = dir_info::record_size(name.len());
         let padded = dir_info::aligned(size);
         if self.written + padded > self.bytes.len() {
+            crate::profile::DIR_REJECTED.add(1);
             return false;
         }
         let start = self.written;
@@ -84,6 +94,7 @@ impl<'a> DirBuffer<'a> {
             record[size..padded].fill(0);
         }
         self.written += padded;
+        self.records += 1;
         true
     }
 

@@ -37,6 +37,7 @@ impl<'a> Path<'a> {
     /// Builds both fields from the bytes a frontend handed us.
     #[must_use]
     pub fn new(raw: &'a [u8]) -> Self {
+        let _timer = crate::profile::PATH_FOLD.start();
         Self {
             key: fs_semantics::name::fold_bytes(raw),
             display: raw,

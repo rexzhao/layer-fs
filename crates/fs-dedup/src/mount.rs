@@ -194,6 +194,10 @@ impl HandleStats {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<std::collections::BTreeMap<String, [u64; 6]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<std::collections::BTreeMap<String, u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callbacks: Option<std::collections::BTreeMap<String, [u64; 3]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handles: Option<HandleStats>,
@@ -1623,6 +1627,16 @@ pub(crate) mod win_pipe {
                     let wal = store.root().join(format!("{}-wal", crate::meta::META_FILE));
                     let callbacks = fs_winfsp::profile::snapshot();
                     let stats = RuntimeStats {
+                        timings: callbacks.as_ref().map(|_| {
+                            let mut times = fs_winfsp::profile::timings();
+                            times.extend(crate::io_profile::stages());
+                            times
+                        }),
+                        counts: callbacks.as_ref().map(|_| {
+                            let mut counts = fs_winfsp::profile::counts();
+                            counts.extend(crate::io_profile::counts());
+                            counts
+                        }),
                         handles: callbacks.as_ref().map(|_| HandleStats::sample(store)),
                         callbacks,
                         uptime_secs: started.elapsed().as_secs(),

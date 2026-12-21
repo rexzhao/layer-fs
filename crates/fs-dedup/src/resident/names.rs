@@ -44,6 +44,7 @@ impl NameCache {
                 let entry = s.queue.remove(i).unwrap();
                 let hit = entry.names.clone();
                 s.hits += 1;
+                crate::io_profile::DIR_CACHE_HITS.add(1);
                 s.queue.push_back(entry);
                 return Ok(hit);
             }

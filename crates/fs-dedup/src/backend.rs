@@ -15,6 +15,7 @@
 
 use crate::chunker::Hash32;
 use crate::error::Error;
+use crate::io_profile as io;
 use crate::meta::{
     begin_write_tx, decode_manifest, decrement_chunk_refs, find_workspace_id, is_hot_db_name,
     load_inode, now_ns, release_manifest_chunks, InodeRow, KIND_DIR, KIND_FILE, ROOT_INODE,
@@ -643,6 +644,7 @@ impl DedupWorkspaceBackend {
     }
 
     fn read_info(&self, db: &mut DbConn<'_>, id: u64, manifest: bool) -> OpsResult<NodeInfo> {
+        let _timer = io::INODE_LOOKUP.start();
         if let Some(info) = self.resident.as_ref().and_then(|r| r.info(id)) {
             return Ok(info);
         }
@@ -1019,6 +1021,7 @@ impl DedupWorkspaceBackend {
     /// Entries remain in `dirty_inodes` until AFTER commit; any inode mutated concurrently during
     /// commit retains its newer dirty entry and stays marked dirty.
     fn flush_all_dirty(&self) -> OpsResult<()> {
+        let _timer = io::DIRTY_FLUSH.start();
         if self.dirty_count.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
@@ -1165,6 +1168,7 @@ impl DedupWorkspaceBackend {
         path: &'a Path<'_>,
         mut canonical: Option<&mut String>,
     ) -> OpsResult<Option<(u64, &'a [u8], &'a [u8])>> {
+        let _timer = io::PARENT_WALK.start();
         let key = path.key();
         let sep = |b: &u8| matches!(b, b'/' | b'\\');
         let start = usize::from(key.first().is_some_and(sep));
@@ -1173,10 +1177,13 @@ impl DedupWorkspaceBackend {
             return Ok(None);
         }
         let mut parts = key[start..end].split(sep);
-        if parts.clone().any(|s| s.is_empty() || s == b"." || s == b"..") {
+        // Split the leaf once. Validate all components before querying the
+        // parent so malformed suffixes keep precedence over lookup errors.
+        let leaf = parts.next_back().ok_or(OpsError::InvalidParameter)?;
+        let invalid = |s: &[u8]| s.is_empty() || s == b"." || s == b"..";
+        if invalid(leaf) || parts.clone().any(invalid) {
             return Err(OpsError::InvalidParameter);
         }
-        let leaf = parts.next_back().ok_or(OpsError::InvalidParameter)?;
         let mut cur = ROOT_INODE;
         for part in parts {
             let (id, kind) = self
@@ -1611,8 +1618,8 @@ impl DedupWorkspaceBackend {
             return Err(OpsError::IsADirectory);
         }
         let offset = offset_opt.unwrap_or(updated.size);
-        let end = self.store.overlay()
-            .write_at_fast(self.ws_id, file_id, offset, bytes)
+        let end = io::OVERLAY_WRITE
+            .measure(|| self.store.overlay().write_at_fast(self.ws_id, file_id, offset, bytes))
             .map_err(map_err)?;
         let ts = now_ns();
         updated.size = updated.size.max(end);
@@ -1827,7 +1834,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
 
         loop {
             let _inode_lock = pre_lock_id.map(|id| self.store.lock_inode(self.ws_id, id));
-            let mut conn = self.store.lock_meta();
+            let mut conn = io::META_LOCK_WAIT.measure(|| self.store.lock_meta());
             let Some((parent_id, leaf_disp, leaf_fold)) =
                 self.resolve_parent(&mut DbConn::Borrowed(&conn), path)?
             else {
@@ -1836,7 +1843,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                     Outcome::Opened(_) => Err(OpsError::NotADirectory),
                 };
             };
-            let existing = self.lookup_child_db(&conn, parent_id, &leaf_fold)?;
+            let existing = io::CREATE_LOOKUP.measure(|| self.lookup_child_db(&conn, parent_id, &leaf_fold))?;
             let exists = match &existing {
                 None => Exists::Absent,
                 Some((_, kind, _)) if *kind == KIND_DIR => Exists::Directory,
@@ -1854,7 +1861,8 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                         .map(is_hot_db_name)
                         .unwrap_or(false);
                     let tx = begin_write_tx(&mut conn).map_err(map_sql)?;
-                    let inode_id = self.alloc_inode(&tx)?;
+                    let inode_id = io::INODE_ALLOC.measure(|| self.alloc_inode(&tx))?;
+                    let timer = io::INSERT_INODE.start();
                     execute_cached(
                         &tx,
                         "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, dirty_since_ns, pinned_overlay)
@@ -1869,6 +1877,8 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                         ],
                     )
                     .map_err(map_sql)?;
+                    drop(timer);
+                    let timer = io::INSERT_DENTRY.start();
                     execute_cached(
                         &tx,
                         "INSERT INTO dentries (ws_id, parent_id, folded_name, case_mask, child_id, kind)
@@ -1883,14 +1893,15 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                         ],
                     )
                     .map_err(map_sql)?;
-                    self.touch_dir_tx(&tx, parent_id, ts)?;
-                    tx.commit().map_err(map_sql)?;
+                    drop(timer);
+                    io::PARENT_TOUCH.measure(|| self.touch_dir_tx(&tx, parent_id, ts))?;
+                    io::CREATE_COMMIT.measure(|| tx.commit()).map_err(map_sql)?;
                     self.touch_dir_cache(parent_id, ts);
-                    self.store
-                        .overlay()
-                        .create_empty_new(self.ws_id, inode_id)
+                    io::SLAB_REGISTER
+                        .measure(|| self.store.overlay().create_empty_new(self.ws_id, inode_id))
                         .map_err(map_err)?;
 
+                    let _timer = io::CREATE_CACHE.start();
                     self.cache_dentry_mutation(
                         parent_id,
                         leaf_fold,
@@ -2101,6 +2112,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         // using the concurrent RO SQLite pool + RAM caches + O(log N) binary search.
         // Release ALL DB & inode locks BEFORE any `.pack` disk read or Zstd/LZ4 decompression!
         let plan = 'plan: {
+            let plan_timer = io::READ_PLAN.start();
             let _lock = self.store.lock_inode_read(self.ws_id, file_id);
             if let Some(r) = &self.resident {
                 if let Some(node) = r.inode(file_id) {
@@ -2112,11 +2124,12 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                         return Ok(0);
                     }
                     if node.storage_mode == STORAGE_OVERLAY {
+                        drop(plan_timer);
                         return self.store.overlay()
                             .read_into_known_len(self.ws_id, file_id, Some(node.size), offset, dst)
                             .map_err(map_err);
                     }
-                    if let Some(spans) = r.spans(file_id, node, offset, n) {
+                    if let Some(spans) = io::CHUNK_LOOKUP.measure(|| r.spans(file_id, node, offset, n)) {
                         break 'plan (n, spans);
                     }
                 }
@@ -2155,6 +2168,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             }
             if cached.storage_mode == STORAGE_OVERLAY {
                 // Local sparse overlay read directly into caller's `dst` buffer (zero-copy!).
+                drop(plan_timer);
                 return self
                     .store
                     .overlay()
@@ -2164,6 +2178,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
 
             let to_read = (cached.size - offset).min(dst.len() as u64) as usize;
             let end = offset + to_read as u64;
+            let _lookup = io::CHUNK_LOOKUP.start();
             let single;
             let entries = if cached.inline_chunk_id != 0 {
                 single = [crate::meta::ChunkRef {
@@ -3066,6 +3081,9 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             if r.directory(dir_id) {
                 return result;
             }
+        }
+        if self.resident.is_some() {
+            io::DIR_FALLBACK.add(1);
         }
         static DOT_NAME: std::sync::OnceLock<Arc<[u16]>> = std::sync::OnceLock::new();
         static DOTDOT_NAME: std::sync::OnceLock<Arc<[u16]>> = std::sync::OnceLock::new();

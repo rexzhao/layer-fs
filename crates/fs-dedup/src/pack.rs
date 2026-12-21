@@ -1,6 +1,7 @@
 //! Immutable append-only external `.pack` files with O(1) positional reads and a
 //! sharded in-memory LRU decoded chunk cache.
 
+use crate::io_profile as io;
 use crate::chunker::{decompress_chunk_arc, decompress_chunk_into, Codec, Hash32, Hash32BuildHasher};
 use crate::error::{Error, Result};
 use crate::parallel_io::ParallelFile;
@@ -504,6 +505,7 @@ impl PackStore {
         if dst.is_empty() {
             return Ok(());
         }
+        io::REQUESTED_BYTES.add(dst.len());
         let slice_end = slice_start
             .checked_add(dst.len())
             .ok_or_else(|| Error::Corrupt("chunk slice range overflow".into()))?;
@@ -519,7 +521,7 @@ impl PackStore {
                 loc.offset
             ))
         })?;
-        dst.copy_from_slice(slice);
+        io::COPY.measure(|| dst.copy_from_slice(slice));
         Ok(())
     }
 
@@ -532,15 +534,18 @@ impl PackStore {
         }
         let shard_idx = (hash[0] as usize) & (CACHE_SHARDS - 1);
         let leader_slot = {
+            let wait = io::CACHE_WAIT.start();
             let mut shard = self.cache[shard_idx]
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(wait);
             if let Some(hit) = shard.get(hash) {
                 return Ok(hit);
             }
             if let Some(existing) = shard.in_flight.get(hash) {
                 let wait_slot = Arc::clone(existing);
                 drop(shard);
+                let _wait = io::CACHE_WAIT.start();
                 let (lock, cvar) = &*wait_slot;
                 let mut res = lock
                     .lock()
@@ -640,12 +645,15 @@ impl PackStore {
         let file = self.open_reader(loc.pack_id)?;
         let total_len = RECORD_HEADER_BYTES + loc.stored_len as usize;
         with_pack_scratch(total_len, |record| {
-            file.read_exact_at(loc.offset, record)?;
+            io::PACK_READ.measure(|| file.read_exact_at(loc.offset, record))?;
+            io::PACK_BYTES.add(total_len);
             let codec = validate_record_header(record, hash, loc)?;
-            let raw =
-                decompress_chunk_arc(codec, &record[RECORD_HEADER_BYTES..], loc.raw_len as usize)?;
+            let raw = io::DECODE.measure(|| {
+                decompress_chunk_arc(codec, &record[RECORD_HEADER_BYTES..], loc.raw_len as usize)
+            })?;
+            io::DECODED_BYTES.add(loc.raw_len as usize);
             // R2-8 / Q5: Verify BLAKE3-256 content digest on uncached pack reads when enabled.
-            if verify_checksum && crate::chunker::blake3_hash(&raw) != *hash {
+            if verify_checksum && io::VERIFY.measure(|| crate::chunker::blake3_hash(&raw)) != *hash {
                 return Err(Error::Corrupt(format!(
                     "chunk payload checksum mismatch in pack {} at offset {}",
                     loc.pack_id, loc.offset
@@ -666,7 +674,8 @@ impl PackStore {
         let file = self.open_reader(loc.pack_id)?;
         let total_len = RECORD_HEADER_BYTES + loc.stored_len as usize;
         with_pack_scratch(total_len, |record| {
-            file.read_exact_at(loc.offset, record)?;
+            io::PACK_READ.measure(|| file.read_exact_at(loc.offset, record))?;
+            io::PACK_BYTES.add(total_len);
             let codec = validate_record_header(record, hash, loc)?;
             let stored = &record[RECORD_HEADER_BYTES..];
             let slice_end = slice_start
@@ -679,7 +688,7 @@ impl PackStore {
                         loc.pack_id, loc.offset
                     )));
                 }
-                if verify_checksum && crate::chunker::blake3_hash(stored) != *hash {
+                if verify_checksum && io::VERIFY.measure(|| crate::chunker::blake3_hash(stored)) != *hash {
                     return Err(Error::Corrupt(format!(
                         "chunk payload checksum mismatch in pack {} at offset {}",
                         loc.pack_id, loc.offset
@@ -693,12 +702,13 @@ impl PackStore {
                         loc.offset
                     ))
                 })?;
-                dst.copy_from_slice(slice);
+                io::COPY.measure(|| dst.copy_from_slice(slice));
                 return Ok(());
             }
             if slice_start == 0 && dst.len() == loc.raw_len as usize {
-                decompress_chunk_into(codec, stored, dst)?;
-                if verify_checksum && crate::chunker::blake3_hash(dst) != *hash {
+                io::DECODE.measure(|| decompress_chunk_into(codec, stored, dst))?;
+                io::DECODED_BYTES.add(loc.raw_len as usize);
+                if verify_checksum && io::VERIFY.measure(|| crate::chunker::blake3_hash(dst)) != *hash {
                     return Err(Error::Corrupt(format!(
                         "chunk payload checksum mismatch in pack {} at offset {}",
                         loc.pack_id, loc.offset
@@ -706,8 +716,9 @@ impl PackStore {
                 }
                 return Ok(());
             }
-            let raw = decompress_chunk_arc(codec, stored, loc.raw_len as usize)?;
-            if verify_checksum && crate::chunker::blake3_hash(&raw) != *hash {
+            let raw = io::DECODE.measure(|| decompress_chunk_arc(codec, stored, loc.raw_len as usize))?;
+            io::DECODED_BYTES.add(loc.raw_len as usize);
+            if verify_checksum && io::VERIFY.measure(|| crate::chunker::blake3_hash(&raw)) != *hash {
                 return Err(Error::Corrupt(format!(
                     "chunk payload checksum mismatch in pack {} at offset {}",
                     loc.pack_id, loc.offset
@@ -721,7 +732,7 @@ impl PackStore {
                     loc.offset
                 ))
             })?;
-            dst.copy_from_slice(slice);
+            io::COPY.measure(|| dst.copy_from_slice(slice));
             Ok(())
         })
     }

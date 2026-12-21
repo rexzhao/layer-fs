@@ -105,6 +105,7 @@ pub unsafe fn read_directory_shell(
     // Zero-allocation fast path for first page (`marker.is_null()`): stream directly from the
     // backend's warm directory cache into WinFsp's output buffer with EOF sentinel, avoiding
     // intermediate `Vec`/`Arc` allocations and `dir_snapshot` shard write locks.
+    crate::profile::DIR_REQUEST_BYTES.add(length as usize);
     if marker.is_null() {
         // SAFETY: `buffer` is valid for `length` bytes per the caller's contract.
         let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), length as usize) };
@@ -114,6 +115,8 @@ pub unsafe fn read_directory_shell(
             .backend()
             .try_fill_dir_first_page(entry.file_id, &mut out)
         {
+            crate::profile::DIR_SINGLE.add(1);
+            crate::profile::DIR_RECORDS.add(out.records());
             if snapshot.is_some() {
                 store_dir_snapshot(context_id, None);
             }
@@ -132,6 +135,7 @@ pub unsafe fn read_directory_shell(
 
     if !marker.is_null() {
         if let Some(entries) = snapshot {
+            crate::profile::DIR_RESUME.add(1);
             // SAFETY: the caller's contract covers every pointer handed through.
             return unsafe {
                 read_directory_from_inner(&entries, buffer, marker, length, bytes_transferred).0
@@ -139,6 +143,7 @@ pub unsafe fn read_directory_shell(
         }
     }
 
+    crate::profile::DIR_SNAPSHOT.add(1);
     let fresh = match adapter.backend().read_dir_utf16_cached(entry.file_id) {
         Ok(entries) => entries,
         Err(err) => return crate::error::to_status_of(&err).code() as i32,
@@ -321,6 +326,7 @@ unsafe fn read_directory_from_inner(
             )
         };
     }
+    crate::profile::DIR_RECORDS.add(out.records());
     (0, eof_written)
 }
 /// The `GetVolumeInfo` body: writes the configured `VolumeInfo` into the caller's buffer.
@@ -972,13 +978,41 @@ pub fn clear_contexts() {
 /// `rename_shell`; `mkdir`/`open_dir`/`dir_binding` are reached through `open_like`). Doing it in some doors and not others is worse than doing it
 /// nowhere: the same entry would be addressed by two different keys (measured — a single-door version left the create chain broken *and* reddened a
 /// mount test that had been green).
-pub(crate) fn fsd_path(units: &[u16]) -> String {
+pub(crate) fn fsd_path<'a>(
+    units: &[u16],
+    scratch: &'a mut [u8; 256],
+) -> std::borrow::Cow<'a, [u8]> {
+    let _timer = crate::profile::PATH_DECODE.start();
+    // Most names are short ASCII paths. Borrow callback-local storage until
+    // the backend has finished resolving the name. Never retain it on a handle.
+    if units.len() <= scratch.len() && units.iter().all(|&u| u <= 0x7f) {
+        for (out, &unit) in scratch.iter_mut().zip(units) {
+            *out = if unit == u16::from(b'\\') { b'/' } else { unit as u8 };
+        }
+        return std::borrow::Cow::Borrowed(&scratch[..units.len()]);
+    }
     let mut path = String::with_capacity(units.len());
     for ch in char::decode_utf16(units.iter().copied()) {
         let ch = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
         path.push(if ch == '\\' { '/' } else { ch });
     }
-    path
+    std::borrow::Cow::Owned(path.into_bytes())
+}
+
+#[test]
+fn windows_name_conversion_preserves_spelling_and_unicode() {
+    use std::borrow::Cow;
+    let mut scratch = [0; 256];
+    for input in ["", "\\", "\\aB\\ReadME", "x/y", &"X".repeat(256), &"X".repeat(257),
+                  "\\中文\\🧩.txt", &"ä".repeat(257)] {
+        let units: Vec<_> = input.encode_utf16().collect();
+        let display = fsd_path(&units, &mut scratch);
+        assert_eq!(matches!(display, Cow::Borrowed(_)), input.len() <= 256 && input.is_ascii());
+        let expected = input.replace('\\', "/");
+        assert_eq!(display.as_ref(), expected.as_bytes());
+        assert_eq!(crate::ops::Path::new(&display).key(), expected.to_ascii_uppercase().as_bytes());
+    }
+    assert_eq!(fsd_path(&[0xd800, 92, 0xdc00], &mut scratch).as_ref(), "�/�".as_bytes());
 }
 
 /// Whether the EOF-on-closed fallback is enabled (`LAYER_FS_EOF_ON_CLOSED=1`).
@@ -1024,13 +1058,12 @@ fn release_context(context: *const c_void) -> Release {
         return Release::Unknown;
     }
     let mut guard = write_shard(shard_index_for_id(id));
-    let (remaining, shared_entry) = match guard.contexts.get_mut(&id) {
-        Some(shared) => {
-            shared.refs -= 1;
-            (shared.refs, shared.entry)
-        }
-        None => return Release::Unknown,
+    let std::collections::hash_map::Entry::Occupied(mut slot) = guard.contexts.entry(id) else {
+        return Release::Unknown;
     };
+    let shared = slot.get_mut();
+    shared.refs -= 1;
+    let remaining = shared.refs;
     // Count each accepted release, including closes on a shared context.
     // Unknown IDs must not offset other entries that are still live.
     CONTEXTS_FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1038,13 +1071,9 @@ fn release_context(context: *const c_void) -> Release {
         if debug_handles_enabled() {
             eprintln!("release: id={id} still_shared refs={remaining}");
         }
-        return Release::StillShared(shared_entry);
+        return Release::StillShared(shared.entry);
     }
-    let entry = guard
-        .contexts
-        .remove(&id)
-        .map(|shared| shared.entry)
-        .expect("a context that reached zero references must still be in the table");
+    let entry = slot.remove().entry;
     if guard.by_file.get(&entry.file_id) == Some(&id) {
         guard.by_file.remove(&entry.file_id);
     }
@@ -1275,7 +1304,8 @@ unsafe fn open_like(
     let units = unsafe { crate::boundary::utf16_len(file_name) };
     // SAFETY: same pointer, bounded by the terminator.
     let slice = unsafe { std::slice::from_raw_parts(file_name, units) };
-    let path = fsd_path(slice);
+    let mut scratch = [0; 256];
+    let path = fsd_path(slice, &mut scratch);
     let Some(adapter) = adapter else {
         OPEN_EXITS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return NOT_IMPLEMENTED;
@@ -1298,7 +1328,7 @@ unsafe fn open_like(
     });
     let (outcome, normalized_name) = if wants_name {
         match adapter.backend().open_entry_normalized(
-            &crate::ops::Path::new(path.as_bytes()),
+            &crate::ops::Path::new(&path),
             disposition,
             target,
         ) {
@@ -1311,7 +1341,7 @@ unsafe fn open_like(
     } else {
         match adapter
             .backend()
-            .open_entry(&crate::ops::Path::new(path.as_bytes()), disposition, target)
+            .open_entry(&crate::ops::Path::new(&path), disposition, target)
         {
             Ok(outcome) => (outcome, None),
             Err(err) => {
@@ -1343,6 +1373,7 @@ unsafe fn open_like(
     };
     // Register the handle **after** the record is built: a refused open must not leave a handle behind, and the table is the thing
     // `Cleanup`/`Close` will act on. Coming last also means the earlier refusal paths need no undo.
+    let registration = crate::profile::HANDLE_REGISTER.start();
     let handle = match adapter.open_handle(file_id, binding, is_directory) {
         Ok(handle) => handle,
         Err(err) => {
@@ -1352,11 +1383,13 @@ unsafe fn open_like(
     };
     // The value the OS carries is an **id**, not an address (see `CONTEXTS`).
     let context = acquire_context(EntryContext { file_id, handle }) as usize as *mut c_void;
+    drop(registration);
     // SAFETY: both out-pointers were checked non-null and are valid for their writes per the caller's contract.
     unsafe {
         std::ptr::write(context_out, context.cast::<c_void>());
         std::ptr::write(info_out, record);
         if let (Some(open_info), Some(ref norm)) = (open_info_out, normalized_name) {
+            let _timer = crate::profile::NORMALIZED_NAME.start();
             write_normalized_name(open_info, norm);
         }
     }
@@ -2246,7 +2279,8 @@ pub unsafe fn get_security_by_name_shell(
     let units = unsafe { crate::boundary::utf16_len(file_name) };
     // SAFETY: same pointer, bounded by the terminator.
     let slice = unsafe { std::slice::from_raw_parts(file_name, units) };
-    let path = fsd_path(slice);
+    let mut scratch = [0; 256];
+    let path = fsd_path(slice, &mut scratch);
     let Some(adapter) = adapter else {
         return NOT_IMPLEMENTED;
     };
@@ -2259,7 +2293,7 @@ pub unsafe fn get_security_by_name_shell(
     // Single-pass metadata lookup for both files and directories (1 path walk instead of 3).
     let Ok(node) = adapter
         .backend()
-        .lookup_info(&crate::ops::Path::new(path.as_bytes()))
+        .lookup_info(&crate::ops::Path::new(&path))
     else {
         // An intermediate component can redirect the rest of this lookup.
         // WinFsp expects the index in WCHARs, not bytes of the UTF-8 store key.
@@ -2271,11 +2305,11 @@ pub unsafe fn get_security_by_name_shell(
                     continue;
                 }
                 if end > start {
-                    let component = fsd_path(&slice[start..end]);
+                    let component = fsd_path(&slice[start..end], &mut scratch);
                     let result = match parent_id {
-                        Some(id) => adapter.backend().lookup_child_info(id, component.as_bytes())
+                        Some(id) => adapter.backend().lookup_child_info(id, &component)
                             .map(|(_, node)| node),
-                        None => adapter.backend().lookup_info(&crate::ops::Path::new(component.as_bytes())),
+                        None => adapter.backend().lookup_info(&crate::ops::Path::new(&component)),
                     };
                     let Ok(parent) = result else { break };
                     parent_id = Some(parent.file_id);
