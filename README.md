@@ -171,6 +171,12 @@ out as a plain file containing `link <target>`. Committing a directory
 symlink or adding a junction failed. Keep shared directory links outside
 SVN version control.
 
+For CommonJS projects on a WinFsp disk drive, keep the entry script and
+its modules in a subdirectory such as `R:\app`. With Node.js 25.2.1 and
+WinFsp 2.2, relative `require()` from the drive root can report
+`MODULE_NOT_FOUND` even when direct reads succeed. A network-mode
+mount (`--net`) also passed the [root lookup test](docs/perf-results/p8-e44-e55a.md).
+
 The first writable open adds an `inode_reparse` table and triggers to v2.
 No pack rewrite or format migration is required. Once a store contains links,
 use link-aware clients for all writes. Older versions cannot preserve links

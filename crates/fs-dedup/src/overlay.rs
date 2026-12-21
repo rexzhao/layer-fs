@@ -39,12 +39,13 @@ impl OverlayHandlePool {
         Some(Arc::clone(file))
     }
 
-    fn insert(&mut self, key: (u64, u64), file: Arc<ParallelFile>) {
+    // Return the displaced reference so the caller can release it after unlocking.
+    fn insert(&mut self, key: (u64, u64), file: Arc<ParallelFile>) -> Option<Arc<ParallelFile>> {
         if let std::collections::hash_map::Entry::Occupied(mut e) = self.handles.entry(key) {
-            e.insert((file, true));
-            return;
+            return Some(e.insert((file, true)).0);
         }
         // CLOCK second-chance eviction: hot handles get a second chance before eviction.
+        let mut displaced = None;
         let mut scanned = 0usize;
         let max_scan = self.order.len().saturating_mul(2).max(1);
         while self.handles.len() >= MAX_OPEN_OVERLAY_HANDLES {
@@ -58,13 +59,14 @@ impl OverlayHandlePool {
                     self.order.push_back(cand);
                     continue;
                 }
-                // Includes dropping the pool's Arc under the lock, possibly the last handle.
                 let _eviction = io::LOOSE_CLOCK_EVICT.start();
-                self.handles.remove(&cand);
+                displaced = self.handles.remove(&cand).map(|entry| entry.0);
+                break;
             }
         }
         self.handles.insert(key, (file, true));
         self.order.push_back(key);
+        displaced
     }
 
     fn evict(&mut self, key: (u64, u64)) {
@@ -77,6 +79,29 @@ impl OverlayHandlePool {
         self.handles.retain(|&(w, _), _| w != ws_id);
         self.order.retain(|&(w, _)| w != ws_id);
     }
+}
+
+#[test]
+fn clock_returns_displaced_handles_and_preserves_second_chances() {
+    let mut pool = OverlayHandlePool::new();
+    let path = std::env::current_exe().unwrap();
+    let first = Arc::new(ParallelFile::open_read(&path).unwrap());
+    let other = Arc::new(ParallelFile::open_read(&path).unwrap());
+    let n = MAX_OPEN_OVERLAY_HANDLES as u64;
+    assert!(pool.insert((1, 0), first.clone()).is_none());
+    for id in 1..n {
+        assert!(pool.insert((1, id), other.clone()).is_none());
+    }
+    let old = pool.insert((1, n), other.clone()).unwrap();
+    assert!(Arc::ptr_eq(&old, &first));
+    assert!(pool.get((1, 0)).is_none());
+    let held = pool.get((1, 1)).unwrap();
+    assert!(pool.insert((1, n + 1), other.clone()).is_some());
+    assert!(pool.get((1, 2)).is_none());
+    let replaced = pool.insert((1, 1), first).unwrap();
+    assert!(Arc::ptr_eq(&held, &replaced));
+    assert_eq!(pool.handles.len(), MAX_OPEN_OVERLAY_HANDLES);
+    assert_eq!(pool.order.len(), MAX_OPEN_OVERLAY_HANDLES);
 }
 
 /// Manages per-workspace staging slabs (`staging-<gen>.slab`) and loose NTFS sparse overlay files
@@ -201,11 +226,20 @@ impl OverlayStore {
             io::LOOSE_MIGRATE.measure(|| file.write_all_at(0, initial))?;
         }
         let _cache = io::LOOSE_CACHE.start();
-        let arc = Arc::new(file);
-        io::LOOSE_INSERT_WAIT
-            .measure(|| self.pool.lock().unwrap())
-            .insert((ws_id, inode_id), Arc::clone(&arc));
-        Ok(arc)
+        Ok(self.cache_handle((ws_id, inode_id), file))
+    }
+
+    fn cache_handle(&self, key: (u64, u64), file: ParallelFile) -> Arc<ParallelFile> {
+        let file = Arc::new(file);
+        let displaced = {
+            let mut pool = io::LOOSE_INSERT_WAIT.measure(|| self.pool.lock().unwrap());
+            pool.insert(key, Arc::clone(&file))
+        };
+        // Dropping the last reference can synchronously close a Windows file handle.
+        if let Some(old) = displaced {
+            io::LOOSE_RELEASE.measure(|| drop(old));
+        }
+        file
     }
 
     /// Opens an existing loose overlay file for parallel read/write (creating if absent).
@@ -264,9 +298,7 @@ impl OverlayStore {
                 };
             }
         };
-        let arc = Arc::new(file);
-        self.pool.lock().unwrap().insert(key, Arc::clone(&arc));
-        Ok(Some(arc))
+        Ok(Some(self.cache_handle(key, file)))
     }
 
     /// Gets a pooled parallel RW handle for a loose overlay file, creating it if absent.
@@ -276,9 +308,7 @@ impl OverlayStore {
             return Ok(hit);
         }
         let file = self.open_rw(ws_id, inode_id)?;
-        let arc = Arc::new(file);
-        self.pool.lock().unwrap().insert(key, Arc::clone(&arc));
-        Ok(arc)
+        Ok(self.cache_handle(key, file))
     }
 
     /// Positional read from an overlay file (returns short slice at EOF).

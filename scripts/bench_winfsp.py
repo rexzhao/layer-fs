@@ -24,14 +24,14 @@ def fs_name(path):
 
 
 @contextmanager
-def sample_mount(exe, source, memory=False):
+def sample_mount(exe, source, memory=False, *, network=True):
     drive = free_drive()
     root = Path(drive + "\\")
     env = os.environ.copy()
     dll_dir = Path(os.environ["ProgramFiles(x86)"]) / "WinFsp" / "bin"
     env["PATH"] = str(dll_dir) + os.pathsep + env["PATH"]
     prefix = ("\\membench\\" if memory else "\\ptbench\\") + source.parent.name
-    args = [exe, "" if memory else source, drive, prefix]
+    args = [exe, "" if memory else source, drive, prefix if network else ""]
     with subprocess.Popen(args, env=env, stdin=subprocess.PIPE) as proc:
         try:
             for _ in range(300):
