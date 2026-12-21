@@ -38,7 +38,7 @@ def run(*args):
 
 
 @contextmanager
-def mount(work, source, exe, tag, mode, *, results_dir=None):
+def mount(work, source, exe, tag, mode, *, results_dir=None, cache_bytes=268435456):
     store = work / tag
     drive = free_drive()
     root = Path(drive + "\\")
@@ -47,7 +47,7 @@ def mount(work, source, exe, tag, mode, *, results_dir=None):
     if source:
         run(exe, "--store", store, "import", source, "--update")
     args = [exe, "--store", store, "mount", "main", drive, "--meta-mode", mode,
-            "--cache", "268435456", "--info-timeout", "5000", "--dedup-interval", "0",
+            "--cache", str(cache_bytes), "--info-timeout", "5000", "--dedup-interval", "0",
             "--unc", "\\dedupfs\\" + work.name + tag]
     with (work / (tag + ".log")).open("wb") as log:
         proc = subprocess.Popen(args, stdout=log, stderr=log)
