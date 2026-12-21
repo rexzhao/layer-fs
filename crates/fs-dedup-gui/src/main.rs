@@ -2,6 +2,7 @@
 
 mod commands;
 mod state;
+mod update;
 mod vcs;
 
 use fs_dedup::{run_mount, MountOptions, DEFAULT_CACHE_BYTES};
@@ -203,6 +204,9 @@ fn main() {
             commands::latest_release_redirect,
             commands::open_url,
             commands::restart_explorer,
+            update::download_update,
+            update::apply_update,
+            update::quit_for_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running dedupfs-gui");

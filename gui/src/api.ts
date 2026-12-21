@@ -171,6 +171,9 @@ export const api = {
   installWinfsp: (localMsiPath?: string) =>
     invoke<InstallWinfspResult>("install_winfsp", { localMsiPath: localMsiPath || null }),
   latestReleaseRedirect: () => invoke<string>("latest_release_redirect"),
+  downloadUpdate: (tag: string) => invoke<string>("download_update", { tag }),
+  applyUpdate: (stagedExe: string) => invoke<void>("apply_update", { stagedExe }),
+  quitForUpdate: () => invoke<void>("quit_for_update"),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   restartExplorer: () => invoke<void>("restart_explorer"),
 

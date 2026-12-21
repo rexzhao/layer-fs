@@ -26,6 +26,7 @@ test("select the highest newer stable Windows GUI regardless of publication orde
   ]);
   assert.deepEqual(update, {
     version: "1.10.1",
+    tag: "v1.10.1",
     url: "https://github.com/rexzhao/layer-fs/releases/tag/v1.10.1",
   });
 });
@@ -52,7 +53,9 @@ test("rate limits fall back to the official latest release redirect", async (t) 
   const url = "https://github.com/rexzhao/layer-fs/releases";
   const fallback = (target) => checkForUpdate("1.0.0", AbortSignal.timeout(1000), async () => target);
   assert.equal(await fallback(url), null);
-  assert.equal((await fallback(url + "/tag/v1.1.0")).version, "1.1.0");
+  const update = await fallback(url + "/tag/v1.1.0");
+  assert.equal(update.version, "1.1.0");
+  assert.equal(update.tag, "v1.1.0");
   assert.equal(await fallback(url + "/tag/v1.0.0"), null);
   await assert.rejects(fallback("https://example.org/tag/v1.1.0"));
 });

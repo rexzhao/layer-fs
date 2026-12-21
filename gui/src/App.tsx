@@ -409,7 +409,7 @@ export default function App() {
           </div>
 
           <div className="p-2.5 border-t border-slate-200 bg-slate-50/70 space-y-1.5">
-            <UpdateCheck />
+            <UpdateCheck onMountsChanged={refreshMounts} />
             {selectedStore && (
               <button
                 type="button"

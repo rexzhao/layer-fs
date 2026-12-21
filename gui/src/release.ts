@@ -33,7 +33,7 @@ export async function checkForUpdate(
     const tag = decodeURIComponent(url.slice(prefix.length));
     const version = tagVersion(tag);
     if (!version || semver.prerelease(version) || !semver.gt(version, current)) return null;
-    return { version, url: prefix + encodeURIComponent(tag) };
+    return { version, tag, url: prefix + encodeURIComponent(tag) };
   }
   if (!response.ok) throw new Error("GitHub HTTP " + response.status);
 
@@ -46,6 +46,7 @@ export async function checkForUpdate(
     if (!release.assets.some((a) => a.name === "dedupfs-gui.exe" && a.state === "uploaded")) continue;
     latest = {
       version,
+      tag: release.tag_name,
       url: releasesUrl + "/tag/" + encodeURIComponent(release.tag_name),
     };
   }

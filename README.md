@@ -51,9 +51,13 @@ Windows x64 `dedupfs-gui.exe`, `dedupfs.exe` and `SHA256SUMS.txt` on
 
 The GUI checks public releases at startup and every 12 hours. Use the sidebar
 to check manually. If GitHub rate-limits the REST API, the GUI checks the
-latest release redirect with Windows curl. Updates open the release page
-in your browser. Close the GUI and stop any mounts using the old executable
-before replacing it.
+latest release redirect with Windows curl. When a newer stable release is
+available, "下载并更新" downloads `dedupfs-gui.exe`, verifies its SHA-256 against
+the release's `SHA256SUMS.txt`, replaces the running executable and restarts the
+GUI. If virtual drives are mounted, the GUI asks for confirmation and safely
+unmounts them first; a drive with open files aborts the swap (the downloaded
+update is kept for retry). Mounted drives are not remounted automatically after
+the restart. The release page link remains available for manual downloads.
 
 ## Quick start
 
