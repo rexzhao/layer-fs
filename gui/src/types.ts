@@ -80,12 +80,18 @@ export interface ActiveMountInfo {
   prev_log_path: string;
 }
 
+export interface UpdateNotice {
+  version: string;
+  mounts: string[];
+}
+
 export interface BootstrapPayload {
   config: AppConfig;
   activeMounts: ActiveMountInfo[];
   winfspReady: boolean;
   dedupfsExe: string | null;
   availableDriveLetters: string[];
+  updateNotice: UpdateNotice | null;
 }
 
 export interface StoreConfig {

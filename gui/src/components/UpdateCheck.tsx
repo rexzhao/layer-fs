@@ -1,15 +1,10 @@
 import { getVersion } from "@tauri-apps/api/app";
-import { confirm } from "@tauri-apps/plugin-dialog";
 import { ArrowUpRight, Download, Loader2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, errorMessage } from "../api";
 import { checkForUpdate } from "../release";
 
-interface Props {
-  onMountsChanged?: () => Promise<void>;
-}
-
-export function UpdateCheck({ onMountsChanged }: Props) {
+export function UpdateCheck() {
   const [current, setCurrent] = useState("");
   const [update, setUpdate] = useState<Awaited<ReturnType<typeof checkForUpdate>>>(null);
   const [busy, setBusy] = useState(false);
@@ -49,34 +44,16 @@ export function UpdateCheck({ onMountsChanged }: Props) {
     setInstalling(true);
     setMessage("");
     try {
-      const [mounts] = await api.refreshMounts();
-      if (mounts.length > 0) {
-        const points = mounts.map((m) => m.mount_point).join("、");
-        const ok = await confirm(
-          `更新到 v${update.version} 需要先卸载当前挂载的 ${mounts.length} 个虚拟盘：${points}。\n\n如果盘内仍有文件被打开，更新会中止并保留已下载的更新包。是否继续？`,
-          {
-            title: "更新 dedupfs",
-            kind: "warning",
-            okLabel: "卸载并更新",
-            cancelLabel: "取消",
-          },
-        );
-        if (!ok) {
-          setInstalling(false);
-          return;
-        }
-      }
       setPhase("downloading");
       const staged = await api.downloadUpdate(update.tag);
       setPhase("applying");
-      await api.applyUpdate(staged);
+      await api.applyUpdate(staged, update.version);
       setMessage("正在重启以完成更新…");
       void api.quitForUpdate().catch(() => {});
     } catch (e) {
       setMessage(errorMessage(e));
       setPhase("");
       setInstalling(false);
-      if (onMountsChanged) void onMountsChanged();
     }
   }
 
@@ -108,7 +85,7 @@ export function UpdateCheck({ onMountsChanged }: Props) {
             {phase === "downloading"
               ? "下载并校验中…"
               : phase === "applying"
-                ? "正在应用更新…"
+                ? "正在替换程序…"
                 : `发现 v${update.version} · 下载并更新`}
           </button>
           <button

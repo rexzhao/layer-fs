@@ -1,4 +1,5 @@
-use fs_dedup::{list_active_mounts, request_umount};
+use fs_dedup::list_active_mounts;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
@@ -16,6 +17,20 @@ const SUMS_ASSET: &str = "SHA256SUMS.txt";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateNotice {
+    pub version: String,
+    pub mounts: Vec<String>,
+}
+
+pub fn take_update_notice() -> Option<UpdateNotice> {
+    let path = updates_root().ok()?.join("update-notice.json");
+    let raw = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    serde_json::from_str(&raw).ok()
+}
 
 fn updates_root() -> Result<PathBuf, String> {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -171,6 +186,7 @@ const APPLY_SCRIPT: &str = r#"param(
  [Parameter(Mandatory=$true)][string]$Replacement,
  [Parameter(Mandatory=$true)][string]$Backup,
  [Parameter(Mandatory=$true)][string]$StagedDir,
+ [Parameter(Mandatory=$true)][string]$Notice,
  [Parameter(Mandatory=$true)][string]$Log
 )
 $ErrorActionPreference = 'Stop'
@@ -187,7 +203,6 @@ try {
   $deadline = (Get-Date).AddSeconds(60)
   while (-not $swapped -and ((Get-Date) -lt $deadline)) {
     try {
-      if (Test-Path -LiteralPath $Backup) { Remove-Item -LiteralPath $Backup -Force -ErrorAction Stop }
       if (Test-Path -LiteralPath $Target) { Move-Item -LiteralPath $Target -Destination $Backup -Force -ErrorAction Stop }
       Move-Item -LiteralPath $Replacement -Destination $Target -Force -ErrorAction Stop
       $swapped = $true
@@ -203,17 +218,18 @@ try {
   Write-Log "updated successfully; restarting"
   Start-Process -FilePath $Target
   Start-Sleep -Seconds 2
-  if (Test-Path -LiteralPath $Backup) { Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue }
-  if (Test-Path -LiteralPath $StagedDir) { Remove-Item -LiteralPath $StagedDir -Recurse -Force -ErrorAction SilentlyContinue }
-  if (Test-Path -LiteralPath $Replacement) { Remove-Item -LiteralPath $Replacement -Force -ErrorAction SilentlyContinue }
+  if (Test-Path -LiteralPath $Backup) { try { Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue } catch { } }
+  if (Test-Path -LiteralPath $StagedDir) { try { Remove-Item -LiteralPath $StagedDir -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
+  if (Test-Path -LiteralPath $Replacement) { try { Remove-Item -LiteralPath $Replacement -Force -ErrorAction SilentlyContinue } catch { } }
 } catch {
   Write-Log ("update failed: {0}" -f $_.Exception.Message)
+  if (Test-Path -LiteralPath $Notice) { try { Remove-Item -LiteralPath $Notice -Force -ErrorAction SilentlyContinue } catch { } }
   if (Test-Path -LiteralPath $Replacement) { try { Remove-Item -LiteralPath $Replacement -Force -ErrorAction SilentlyContinue } catch { } }
   if (Test-Path -LiteralPath $Target) { try { Start-Process -FilePath $Target } catch { } }
 }
 "#;
 
-fn apply_update_blocking(staged_exe: &str) -> Result<(), String> {
+fn apply_update_blocking(staged_exe: &str, version: &str) -> Result<(), String> {
     let staged = PathBuf::from(staged_exe);
     let root = updates_root()?;
     let canon_root = fs::canonicalize(&root).unwrap_or(root.clone());
@@ -223,6 +239,14 @@ fn apply_update_blocking(staged_exe: &str) -> Result<(), String> {
         || canon_staged.file_name().and_then(|s| s.to_str()) != Some(GUI_ASSET)
     {
         return Err("无效的更新文件路径".into());
+    }
+    if version.is_empty()
+        || version.len() > 64
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("无效的版本号".into());
     }
 
     let current = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
@@ -242,9 +266,27 @@ fn apply_update_blocking(staged_exe: &str) -> Result<(), String> {
         ));
     }
 
-    let replacement = target.with_file_name(format!("{GUI_ASSET}.new-{}", std::process::id()));
-    let backup = target.with_file_name(format!("{GUI_ASSET}.old"));
-    let _ = fs::remove_file(&replacement);
+    // Clean stale files from previous updates when they are no longer locked by old daemons.
+    if let Some(dir) = target.parent() {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with(&format!("{GUI_ASSET}.old-"))
+                    || name.starts_with(&format!("{GUI_ASSET}.new-"))
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let replacement = target.with_file_name(format!("{GUI_ASSET}.new-{}-{nanos}", std::process::id()));
+    let backup = target.with_file_name(format!("{GUI_ASSET}.old-{}-{nanos}", std::process::id()));
     fs::copy(&canon_staged, &replacement).map_err(|e| {
         format!(
             "无法写入程序目录 {}（可能需要管理员权限）: {e}",
@@ -255,37 +297,20 @@ fn apply_update_blocking(staged_exe: &str) -> Result<(), String> {
         )
     })?;
 
-    for mount in list_active_mounts() {
-        if !mount.responsive {
-            let _ = fs::remove_file(&replacement);
-            return Err(format!(
-                "挂载点 {} 未响应，无法安全卸载，请先手动处理后重试",
-                mount.mount_point
-            ));
-        }
-        if let Err(err) = request_umount(Path::new(&mount.mount_point), false) {
-            let _ = fs::remove_file(&replacement);
-            let msg = err.to_string();
-            return Err(if msg.contains("open file handle") {
-                format!(
-                    "挂载点 {} 仍有打开的文件，请关闭正在使用的文件后重试（更新包已下载，无需重新下载）",
-                    mount.mount_point
-                )
-            } else {
-                format!("卸载 {} 失败：{msg}", mount.mount_point)
-            });
-        }
-    }
-    let remaining = list_active_mounts();
-    if !remaining.is_empty() {
-        let _ = fs::remove_file(&replacement);
-        let list = remaining
-            .iter()
-            .map(|m| m.mount_point.as_str())
-            .collect::<Vec<_>>()
-            .join("、");
-        return Err(format!("仍有挂载点未卸载：{list}，请手动卸载后重试"));
-    }
+    let mounts: Vec<String> = list_active_mounts()
+        .into_iter()
+        .map(|m| m.mount_point)
+        .collect();
+    let notice_path = root.join("update-notice.json");
+    let notice = UpdateNotice {
+        version: version.to_owned(),
+        mounts,
+    };
+    fs::write(
+        &notice_path,
+        serde_json::to_vec_pretty(&notice).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("无法写入更新提示 {}: {e}", notice_path.display()))?;
 
     let script_path = root.join("apply-update.ps1");
     if let Some(parent) = script_path.parent() {
@@ -324,6 +349,8 @@ fn apply_update_blocking(staged_exe: &str) -> Result<(), String> {
     .arg(&backup)
     .arg("-StagedDir")
     .arg(&staged_dir)
+    .arg("-Notice")
+    .arg(&notice_path)
     .arg("-Log")
     .arg(&log_path)
     .stdin(Stdio::null())
@@ -334,14 +361,15 @@ fn apply_update_blocking(staged_exe: &str) -> Result<(), String> {
 
     cmd.spawn().map_err(|e| {
         let _ = fs::remove_file(&replacement);
+        let _ = fs::remove_file(&notice_path);
         format!("无法启动更新辅助程序: {e}")
     })?;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn apply_update(staged_exe: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || apply_update_blocking(&staged_exe))
+pub async fn apply_update(staged_exe: String, version: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || apply_update_blocking(&staged_exe, &version))
         .await
         .map_err(|e| format!("应用更新任务失败: {e}"))?
 }

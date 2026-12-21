@@ -20,7 +20,7 @@ import { api, errorMessage, normPathKey } from "./api";
 import { AddStoreModal } from "./components/AddStoreModal";
 import { UpdateCheck } from "./components/UpdateCheck";
 import { LogDrawer } from "./components/LogDrawer";
-import type { MountTask, ActiveMountInfo, AppConfig, StoreEntry, StoreTab } from "./types";
+import type { MountTask, ActiveMountInfo, AppConfig, StoreEntry, StoreTab, UpdateNotice } from "./types";
 import { DriveView } from "./views/DriveView";
 import { SettingsView } from "./views/SettingsView";
 import { StorageView } from "./views/StorageView";
@@ -42,6 +42,7 @@ export default function App() {
   const [availableDriveLetters, setAvailableDriveLetters] = useState<string[]>([]);
   const [winfspReady, setWinfspReady] = useState(true);
   const [dedupfsExe, setDedupfsExe] = useState<string | null>(null);
+  const [updateNotice, setUpdateNotice] = useState<UpdateNotice | null>(null);
   const [bootstrapped, setBootstrapped] = useState(false);
 
   const [activeTab, setActiveTab] = useState<StoreTab>("drive");
@@ -71,6 +72,7 @@ export default function App() {
       setAvailableDriveLetters(data.availableDriveLetters);
       setWinfspReady(data.winfspReady);
       setDedupfsExe(data.dedupfsExe);
+      setUpdateNotice(data.updateNotice ?? null);
       const initialExpanded: Record<string, boolean> = {};
       for (const s of data.config.stores) {
         initialExpanded[s.id] =
@@ -294,6 +296,27 @@ export default function App() {
         </div>
       )}
 
+      {updateNotice && (
+        <div className="shrink-0 bg-emerald-50 border-b border-emerald-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-emerald-900">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>
+              <b>已更新到 v{updateNotice.version}</b>
+              {updateNotice.mounts.length > 0
+                ? `。以下挂载仍由旧版本运行：${updateNotice.mounts.join("、")}。请卸载后重新挂载以使用新版本。`
+                : "，程序已重启。"}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setUpdateNotice(null)}
+            className="px-2.5 py-1 rounded-md border border-emerald-300 bg-white text-emerald-900 hover:bg-emerald-100/60"
+          >
+            知道了
+          </button>
+        </div>
+      )}
+
       {/* Main Split Body */}
       <div className="flex-1 flex min-h-0">
         {/* Left Sidebar: Two-Level Store Tree */}
@@ -409,7 +432,7 @@ export default function App() {
           </div>
 
           <div className="p-2.5 border-t border-slate-200 bg-slate-50/70 space-y-1.5">
-            <UpdateCheck onMountsChanged={refreshMounts} />
+            <UpdateCheck />
             {selectedStore && (
               <button
                 type="button"

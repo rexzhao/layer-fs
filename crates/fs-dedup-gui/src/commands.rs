@@ -2,6 +2,7 @@ use crate::state::{
     available_drive_letters, is_winfsp_installed, new_store_id, norm_path_key, AppConfig, AppState,
     MountPrefs, StoreEntry,
 };
+use crate::update::{take_update_notice, UpdateNotice};
 use crate::vcs::{self, VcsInfo};
 use fs_dedup::filter::{matches_any, path_matches};
 use fs_dedup::meta::is_hot_db_name;
@@ -29,6 +30,7 @@ pub struct BootstrapPayload {
     pub winfsp_ready: bool,
     pub dedupfs_exe: Option<String>,
     pub available_drive_letters: Vec<String>,
+    pub update_notice: Option<UpdateNotice>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -162,6 +164,7 @@ pub async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayloa
         winfsp_ready: is_winfsp_installed(),
         dedupfs_exe,
         available_drive_letters,
+        update_notice: take_update_notice(),
     })
 }
 

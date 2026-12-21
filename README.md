@@ -53,11 +53,12 @@ The GUI checks public releases at startup and every 12 hours. Use the sidebar
 to check manually. If GitHub rate-limits the REST API, the GUI checks the
 latest release redirect with Windows curl. When a newer stable release is
 available, "下载并更新" downloads `dedupfs-gui.exe`, verifies its SHA-256 against
-the release's `SHA256SUMS.txt`, replaces the running executable and restarts the
-GUI. If virtual drives are mounted, the GUI asks for confirmation and safely
-unmounts them first; a drive with open files aborts the swap (the downloaded
-update is kept for retry). Mounted drives are not remounted automatically after
-the restart. The release page link remains available for manual downloads.
+the release's `SHA256SUMS.txt`, renames the running executable aside (keeping
+existing mount daemons alive on the old binary), places the new executable in
+its place and restarts the GUI. Existing mounts continue running on the old
+version and the new GUI shows a notice to unmount and remount them; new mounts
+use the updated executable. The release page link remains available for manual
+downloads.
 
 ## Quick start
 
