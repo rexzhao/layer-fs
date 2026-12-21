@@ -38,7 +38,7 @@ def run(*args):
 
 
 @contextmanager
-def mount(work, source, exe, tag, mode):
+def mount(work, source, exe, tag, mode, *, results_dir=None):
     store = work / tag
     drive = free_drive()
     root = Path(drive + "\\")
@@ -76,10 +76,10 @@ def mount(work, source, exe, tag, mode):
                 check(proc.wait(timeout=60) == 0, "mount exit failure")
             check(proc.poll() is not None and not status(), "test mount still live")
     result = run(exe, "--store", store, "fsck", "--verify-stats", "--verify-packs")
-    record(tag=tag, fsck=result)
+    record(results_dir or work, tag=tag, fsck=result)
 
 
-def record(**row):
+def record(work, **row):
     with (work / "results.jsonl").open("a", encoding="utf8") as f:
         print(json.dumps(row), file=f)
 
@@ -113,7 +113,7 @@ def batch(name, count, fn, threads=1):
     cpu = cpu_ms(proc) - cpu_start if proc else None
     after = status() if profile else None
     samples.sort()
-    record(tag=tag, op=name, count=count, threads=threads, ms=ms, cpu_ms=cpu,
+    record(work, tag=tag, op=name, count=count, threads=threads, ms=ms, cpu_ms=cpu,
            us=[samples[int(q * (count - 1))] / 1000 for q in (.5, .95, .99)],
            before=before, after=after)
 
@@ -294,5 +294,5 @@ if __name__ == "__main__":
                     check(rt["timings"][key][0], key)
                 for key in ("dir_records", "dir_single", "dir_snapshot", "pack_bytes", "decoded_bytes"):
                     check(rt["counts"][key], key)
-                record(tag=tag, final=final)
+                record(work, tag=tag, final=final)
         print("verified", tag, flush=True)
