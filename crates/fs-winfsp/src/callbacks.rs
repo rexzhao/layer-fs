@@ -805,21 +805,31 @@ fn store_dir_snapshot(context_id: u64, snapshot: Option<std::sync::Arc<Vec<ListE
 struct ContextTables {
     contexts: std::collections::HashMap<u64, Shared>,
     by_file: std::collections::HashMap<u64, u64>,
-    closed: std::collections::HashSet<u64>,
-    closed_order: std::collections::VecDeque<u64>,
+    closed: std::collections::VecDeque<u64>,
 }
 
 impl ContextTables {
     fn record_closed(&mut self, id: u64) {
-        if self.closed.insert(id) {
-            self.closed_order.push_back(id);
-            while self.closed_order.len() > MAX_CLOSED_CONTEXT_IDS_PER_SHARD {
-                if let Some(old) = self.closed_order.pop_front() {
-                    self.closed.remove(&old);
-                }
-            }
+        // Only the final release records a never-reused id. Keep the bounded
+        // search on late callbacks instead of hashing every normal close twice.
+        if self.closed.len() == MAX_CLOSED_CONTEXT_IDS_PER_SHARD {
+            self.closed.pop_front();
         }
+        self.closed.push_back(id);
     }
+}
+
+#[test]
+fn recently_closed_ids_keep_exactly_one_shard_window() {
+    let mut table = ContextTables::default();
+    let limit = MAX_CLOSED_CONTEXT_IDS_PER_SHARD as u64;
+    for id in 1..=limit + 1 {
+        table.record_closed(id);
+    }
+    assert_eq!(table.closed.len(), limit as usize);
+    assert!(!table.closed.contains(&1));
+    assert!(table.closed.contains(&2));
+    assert!(table.closed.contains(&(limit + 1)));
 }
 
 /// The next sequence number to hand out. Never reused, shifted left by `CONTEXT_SHARD_BITS` so
@@ -964,7 +974,6 @@ pub fn clear_contexts() {
         guard.contexts.clear();
         guard.by_file.clear();
         guard.closed.clear();
-        guard.closed_order.clear();
     }
 }
 

@@ -3016,7 +3016,10 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             let mut db = DbConn::lazy(&self.ro_pool);
             let mut prefix = String::with_capacity(path.display().len());
             let resolved = match self.walk_parent(&mut db, path, Some(&mut prefix)) {
-                Ok(None) => Some((ROOT_INODE, KIND_DIR, ROOT_INODE, Vec::new(), "\\".to_owned())),
+                Ok(None) => {
+                    prefix.push('\\');
+                    Some((ROOT_INODE, KIND_DIR, ROOT_INODE, Vec::new(), prefix))
+                }
                 Ok(Some((parent_id, _, leaf_fold))) => self
                     .lookup_child_cached(&mut db, parent_id, leaf_fold)?
                     .map(|(cid, kind, stored)| {

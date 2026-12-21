@@ -183,13 +183,13 @@ impl OverlayStore {
     ) -> Result<Arc<ParallelFile>> {
         self.evict_handle(ws_id, inode_id);
         let path = io::LOOSE_PATH.measure(|| self.file_path(ws_id, inode_id));
-        let file = match io::LOOSE_CREATE.measure(|| ParallelFile::create_empty_rw(&path)) {
+        let file = match io::LOOSE_CREATE.measure(|| ParallelFile::create_loose(&path)) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(parent) = path.parent() {
                     io::LOOSE_MKDIR.measure(|| fs::create_dir_all(parent))?;
                 }
-                io::LOOSE_CREATE.measure(|| ParallelFile::create_empty_rw(&path))?
+                io::LOOSE_CREATE.measure(|| ParallelFile::create_loose(&path))?
             }
             Err(e) => return Err(e.into()),
         };

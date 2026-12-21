@@ -2997,6 +2997,32 @@ fn slab_small_file_lifecycle_creates_zero_loose_files_and_dedups_cleanly() {
 }
 
 #[test]
+fn loose_promotion_truncates_stale_data_and_reopens_long_paths() {
+    let tmp = TempDir::new("loose_promotion");
+    for mut root in [tmp.0.join("short"), tmp.0.join("long")] {
+        if root.ends_with("long") {
+            for _ in 0..10 {
+                root.push("long-overlay-component-123");
+            }
+        }
+        let overlay = fs_dedup::overlay::OverlayStore::new(root);
+        let data = vec![0x5a; 256 * 1024 + 1];
+        for id in [1, 2] {
+            overlay.create_empty_new(1, id).unwrap();
+            let path = overlay.file_path(1, id);
+            if id == 2 {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, vec![0xff; data.len() + 1024]).unwrap();
+            }
+            overlay.write_at_fast(1, id, 0, &data).unwrap();
+            overlay.sync_data(1, id).unwrap();
+            overlay.evict_handle(1, id);
+            assert!(std::fs::read(&path).unwrap() == data);
+        }
+    }
+}
+
+#[test]
 fn slab_seamless_promotion_on_size_and_extents() {
     let tmp = TempDir::new("slab_promote");
     let store = DedupStore::init(&tmp.0, StoreConfig::default()).unwrap();

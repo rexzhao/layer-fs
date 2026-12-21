@@ -58,6 +58,26 @@ impl ParallelFile {
         Ok(Self::wrap(opts.open(path)?))
     }
 
+    /// Only for the generated, disposable contents of an overlay inode. Do not
+    /// apply CREATE_ALWAYS to user files or to the shared staging slab.
+    pub(crate) fn create_loose(path: &Path) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let wide: Vec<_> = path.as_os_str().encode_wide().collect();
+            // Keep std's path conversion for long paths and NUL validation.
+            if path.is_absolute() && wide.len() < 248 && !wide.contains(&0) {
+                match platform::create_loose(wide) {
+                    Ok(file) => return Ok(Self::wrap(file)),
+                    // CREATE_ALWAYS can reject an existing hidden/system file.
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Self::create_empty_rw(path)
+    }
+
     /// Opens an existing file or creates it without truncating for parallel read/write I/O.
     pub fn open_or_create_rw(path: &Path) -> io::Result<Self> {
         let mut opts = OpenOptions::new();
@@ -166,6 +186,15 @@ mod platform {
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *const c_void,
+            disposition: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
         fn CreateEventW(
             event_attributes: *const c_void,
             manual_reset: i32,
@@ -194,6 +223,32 @@ mod platform {
             wait: i32,
         ) -> i32;
         fn GetLastError() -> u32;
+    }
+
+    pub(super) fn create_loose(mut name: Vec<u16>) -> io::Result<File> {
+        use std::os::windows::io::FromRawHandle;
+        const GENERIC_READ_WRITE: u32 = 0xc000_0000;
+        const CREATE_ALWAYS: u32 = 2;
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        name.push(0);
+        // SAFETY: NUL-terminated UTF-16 name lives through the call. Same access,
+        // sharing and async I/O as configure_overlapped, with a single truncate/create.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ_WRITE,
+                7,
+                std::ptr::null(),
+                CREATE_ALWAYS,
+                FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle as isize == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: transfer ownership of the successful CreateFileW result once.
+        Ok(unsafe { File::from_raw_handle(handle) })
     }
 
     struct ThreadEvent(*mut c_void);

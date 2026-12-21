@@ -888,10 +888,9 @@ impl DedupStore {
         let shard = ((ws_id ^ inode_id) as usize) & (META_CACHE_SHARDS - 1);
         let mut guard = self.inode_cache[shard].write().unwrap();
         if let Some(prev) = guard.get_mut_val(&(ws_id, inode_id)) {
-            let mut updated = (**prev).clone();
+            let updated = Arc::make_mut(prev);
             updated.written_ns = ts;
             updated.changed_ns = ts;
-            *prev = Arc::new(updated);
         }
     }
 

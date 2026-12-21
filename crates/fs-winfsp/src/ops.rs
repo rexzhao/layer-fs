@@ -29,8 +29,18 @@ use fs_semantics::disposition::{Action, Disposition};
 /// The separator is not folded specially: `/` has no case, so folding the whole path is the same as folding each component.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Path<'a> {
-    key: Vec<u8>,
+    key: std::borrow::Cow<'a, [u8]>,
     display: &'a [u8],
+}
+
+#[test]
+fn borrowed_keys_match_ascii_folding_without_changing_display() {
+    for raw in [b"/".as_slice(), b"", b"/DIR/NAME", b"/Dir/Name", b"/\xc3\xa9/A"] {
+        let path = Path::new(raw);
+        assert_eq!(path.key(), fs_semantics::name::fold_bytes(raw));
+        assert_eq!(path.display(), raw);
+    }
+    assert!(matches!(Path::new(b"/").key, std::borrow::Cow::Borrowed(_)));
 }
 
 impl<'a> Path<'a> {
@@ -39,7 +49,12 @@ impl<'a> Path<'a> {
     pub fn new(raw: &'a [u8]) -> Self {
         let _timer = crate::profile::PATH_FOLD.start();
         Self {
-            key: fs_semantics::name::fold_bytes(raw),
+            // Root and already folded paths need no second copy.
+            key: if raw.iter().any(u8::is_ascii_lowercase) {
+                std::borrow::Cow::Owned(fs_semantics::name::fold_bytes(raw))
+            } else {
+                std::borrow::Cow::Borrowed(raw)
+            },
             display: raw,
         }
     }
