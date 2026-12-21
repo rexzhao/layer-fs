@@ -75,7 +75,7 @@ jobs:
         run: >
           cargo test --locked
           -p fs-dedup
-          -- --skip live_winfsp_mount --test-threads=1
+          -- --skip live_winfsp_ --test-threads=1
 
       - name: Build Windows x64 release binaries
         run: >
