@@ -306,11 +306,13 @@ fn register(args: &[String]) -> io::Result<()> {
         mount_point: mp.as_mut_ptr(),
         mount_handle: null_mut(),
     };
+    let library = crate::loader::installed_library()
+        .ok_or_else(|| Error::from_raw_os_error(ERROR_MOD_NOT_FOUND as i32))?;
     // SAFETY: use only the installed WinFsp DLL and the SDK signatures.
     // The single-use helper exits immediately after FspMountRemove.
     unsafe {
         let dll = LoadLibraryExW(
-            wide(crate::loader::PROGRAM_FILES_X86).as_ptr(),
+            wide(library).as_ptr(),
             null_mut(),
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
         );

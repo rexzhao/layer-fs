@@ -40,7 +40,7 @@ pub struct MountReport {
     pub create: i32,
     /// `FspFileSystemSetMountPoint` with the directory.
     pub mount: i32,
-    /// `FspFileSystemStartDispatcher`.
+    /// `FspFileSystemStartDispatcher`. Zero if creation or registration failed before dispatch.
     pub start: i32,
     /// `FspFileSystemSetMountPoint(NULL)` — the unmount.
     pub unmount: i32,
@@ -1241,16 +1241,21 @@ mod platform {
             let dispatcher_threads = std::thread::available_parallelism()
                 .map(|n| n.get().clamp(4, 16) as u32)
                 .unwrap_or(8);
-            let start_status = start(file_system, dispatcher_threads);
+            let start_status = if mount_status == 0 {
+                start(file_system, dispatcher_threads)
+            } else {
+                0
+            };
+            let started = mount_status == 0 && start_status == 0;
 
             // Observe **while mounted**: this is the only window in which the OS can see the file system.
-            let looked_like_a_mount = mount_status == 0 && start_status == 0
+            let looked_like_a_mount = started
                 && serve(&super::Mounted {
                     path: mount_point.to_path_buf(),
                     adapter: mounted_adapter,
                 })
                 .is_ok();
-            let dispatcher_result = if let Some(address) = dispatcher_result_address {
+            let dispatcher_result = if let Some(address) = dispatcher_result_address.filter(|_| started) {
                 // SAFETY: the address came from this module's export table; the signature is the SDK's.
                 let read: DispatcherResultFn = unsafe { std::mem::transmute(address) };
                 let mut value: i32 = 0;
@@ -1262,7 +1267,7 @@ mod platform {
 
             let unmount_status = if let Some(guard) = registration {
                 guard.detach()
-            } else if options.no_mount_point || options.mount_manager {
+            } else if mount_status != 0 || options.no_mount_point {
                 0
             } else if let Some(address) = remove_mount_address {
                 // SAFETY: `FspFileSystemRemoveMountPoint` cleanly detaches drive letters and directory mounts.
@@ -1272,7 +1277,9 @@ mod platform {
             } else {
                 set_mount_point(file_system, std::ptr::null())
             };
-            stop(file_system);
+            if started {
+                stop(file_system);
+            }
             if let Some(adapter) = crate::registry::mounts().get(key) {
                 if let Some(trace) = &adapter.trace {
                     trace.dump();

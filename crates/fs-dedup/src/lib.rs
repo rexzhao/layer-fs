@@ -12,6 +12,7 @@ pub mod links;
 pub mod meta;
 pub mod migrate;
 pub mod mount;
+pub use fs_winfsp::loader::default_library as winfsp_library;
 #[cfg(windows)]
 pub use fs_winfsp::manager::run_helper_if_requested;
 pub mod overlay;

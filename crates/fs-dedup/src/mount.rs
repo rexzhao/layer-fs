@@ -1341,6 +1341,8 @@ fn run_mount_inner(
     if report.mount != 0 && opts.mount_manager {
         let reason = if report.mount == 1223 {
             "已取消 UAC 授权".to_owned()
+        } else if report.mount == 5 {
+            "访问被拒绝。增强模式需要当前登录账号具备管理员权限，并使用同一账号确认 UAC。请同时检查挂载目录权限。".to_owned()
         } else {
             std::io::Error::from_raw_os_error(report.mount).to_string()
         };

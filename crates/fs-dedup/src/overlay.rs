@@ -106,16 +106,43 @@ impl OverlayHandlePool {
         displaced
     }
 
-    fn evict(&mut self, key: (u64, u64)) {
-        if self.handles.remove(&key).is_some() {
-            self.order.retain(|&k| k != key);
-        }
+    fn evict(&mut self, key: (u64, u64)) -> Option<Arc<ParallelFile>> {
+        let (file, _) = self.handles.remove(&key)?;
+        self.order.retain(|&k| k != key);
+        Some(file)
     }
 
-    fn evict_workspace(&mut self, ws_id: u64) {
-        self.handles.retain(|&(w, _), _| w != ws_id);
-        self.order.retain(|&(w, _)| w != ws_id);
+    fn evict_workspace(&mut self, ws_id: u64) -> Vec<Arc<ParallelFile>> {
+        let mut removed = Vec::new();
+        self.order.retain(|key| {
+            if key.0 != ws_id {
+                return true;
+            }
+            if let Some((file, _)) = self.handles.remove(key) {
+                removed.push(file);
+            }
+            false
+        });
+        removed
     }
+}
+
+#[test]
+fn explicit_evictions_return_handles_without_disturbing_other_workspaces() {
+    let mut pool = OverlayHandlePool::new();
+    let file = Arc::new(ParallelFile::open_read(&std::env::current_exe().unwrap()).unwrap());
+    for key in [(1, 1), (2, 1), (1, 2), (1, 3)] {
+        assert!(pool.insert(key, file.clone()).is_none());
+    }
+    let single = pool.evict((1, 1)).unwrap();
+    assert!(pool.evict((1, 1)).is_none());
+    let rest = pool.evict_workspace(1);
+    assert_eq!(rest.len(), 2);
+    assert_eq!(Arc::strong_count(&file), 5);
+    assert_eq!(pool.order, [(2, 1)]);
+    assert_eq!(pool.handles.len(), 1);
+    drop((single, rest));
+    assert_eq!(Arc::strong_count(&file), 2);
 }
 
 #[test]
@@ -210,9 +237,10 @@ impl OverlayStore {
 
     /// Evicts any cached open loose file handle for `(ws_id, inode_id)`.
     pub fn evict_handle(&self, ws_id: u64, inode_id: u64) {
-        io::LOOSE_EVICT_WAIT
+        let removed = io::LOOSE_EVICT_WAIT
             .measure(|| self.pool.lock().unwrap())
             .evict((ws_id, inode_id));
+        drop(removed);
     }
 
     /// Registers a brand-new empty inode in the workspace staging slab with ZERO host NTFS
@@ -673,7 +701,8 @@ impl OverlayStore {
 
     /// Deletes all overlay files (including the staging slab) for a removed workspace.
     pub fn remove_workspace(&self, ws_id: u64) -> Result<()> {
-        self.pool.lock().unwrap().evict_workspace(ws_id);
+        let removed = self.pool.lock().unwrap().evict_workspace(ws_id);
+        drop(removed);
         // Drop the workspace's open staging slab handle BEFORE removing its directory on Windows!
         self.slabs.write().unwrap().remove(&ws_id);
         let dir = self.workspace_dir(ws_id);

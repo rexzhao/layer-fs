@@ -377,7 +377,7 @@ export function DriveView({
 
         {!activeMount && mode === "manager" && (
           <p className="text-xs text-slate-600">
-            支持 Git LFS 和 pnpm。挂载时需要 UAC 授权，盘符全局可见。Node 项目请放在盘符子目录，或挂载到尚不存在的本地目录。
+            支持 Git LFS 和 pnpm。当前账号须具备管理员权限并以同一账号确认 UAC。盘符全局可见。Node 项目请放在盘符子目录，或挂载到尚不存在的本地目录。
           </p>
         )}
         {activeMount?.responsive && forceUnmountOffer?.pid === activeMount.pid && (

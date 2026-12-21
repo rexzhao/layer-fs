@@ -169,11 +169,7 @@ pub fn norm_path_key(p: &Path) -> String {
 }
 
 pub fn is_winfsp_installed() -> bool {
-    let candidates = [
-        r"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll",
-        r"C:\Program Files\WinFsp\bin\winfsp-x64.dll",
-    ];
-    candidates.iter().any(|p| Path::new(p).is_file())
+    fs_dedup::winfsp_library().is_file()
 }
 
 pub fn available_drive_letters() -> Vec<String> {
