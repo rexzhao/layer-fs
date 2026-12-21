@@ -19,7 +19,7 @@ import {
   Trash2,
   Zap,
 } from "lucide-react";
-import { api, buildMountPointOptions, errorMessage, fmtBytes, fmtNum } from "../api";
+import { api, errorMessage, fmtBytes, fmtNum } from "../api";
 import { modeNames, modeOf, withMode, type MountMode } from "../mountMode";
 import { CopyModal } from "../components/CopyModal";
 import { DeleteModal } from "../components/DeleteModal";
@@ -56,7 +56,8 @@ export function DriveView({
   onConfigUpdated,
   onToast,
 }: Props) {
-  const [mountPoint, setMountPoint] = useState(store.mountPrefs.mountPoint || "Z:");
+  // Mount point is configured on the settings page; mounting uses the saved value.
+  const mountPoint = (store.mountPrefs.mountPoint || availableDriveLetters[0] || "Z:").trim();
   const [mode, setMode] = useState<MountMode>(() => modeOf(store.mountPrefs));
   const [mounting, setMounting] = useState(false);
   const [unmounting, setUnmounting] = useState(false);
@@ -84,10 +85,6 @@ export function DriveView({
   const [copySrc, setCopySrc] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<StoreDirEntry | null>(null);
   const [importTarget, setImportTarget] = useState<{ path: string; update: boolean } | null>(null);
-
-  useEffect(() => {
-    setMountPoint(store.mountPrefs.mountPoint || availableDriveLetters[0] || "Z:");
-  }, [store.id, store.mountPrefs.mountPoint]);
 
   useEffect(() => {
     setRelPath("");
@@ -132,11 +129,6 @@ export function DriveView({
     setScrollTop(0);
   }, [entries, search]);
 
-  const driveOptions = useMemo(
-    () => buildMountPointOptions([mountPoint], availableDriveLetters),
-    [availableDriveLetters, mountPoint],
-  );
-
   const breadcrumbs = useMemo(() => {
     if (!relPath) return [];
     const parts = relPath.split("/").filter(Boolean);
@@ -180,14 +172,14 @@ export function DriveView({
     setMounting(true);
     setForceUnmountOffer(null);
     try {
-      const point = mountPoint.trim();
-      if (mode !== store.mountPrefs.mountMode || point !== store.mountPrefs.mountPoint) {
-        const mountPrefs = { ...withMode(store.mountPrefs, mode), mountPoint: point };
+      const point = mountPoint;
+      if (mode !== store.mountPrefs.mountMode) {
+        const mountPrefs = withMode(store.mountPrefs, mode);
         onConfigUpdated(await api.updateStoreEntry({ storeId: store.id, mountPrefs }));
       }
       const [summary] = await api.mountStore(store.id, point);
       await onMountsChanged();
-      onToast(`已挂载 ${mountPoint}（${summary}）`);
+      onToast(`已挂载 ${point}（${summary}）`);
     } catch (e) {
       onToast(errorMessage(e), "err");
     } finally {
@@ -319,36 +311,11 @@ export function DriveView({
               </>
             ) : (
               <>
-                {mode === "manager" ? (
-                  <>
-                    <input
-                      aria-label="增强磁盘挂载点"
-                      list="manager-points"
-                      value={mountPoint}
-                      disabled={mounting}
-                      placeholder="空闲盘符或新目录"
-                      onChange={(e) => setMountPoint(e.target.value)}
-                      className="w-44 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
-                    />
-                    <datalist id="manager-points">
-                      {driveOptions.map((d) => <option key={d} value={d} />)}
-                    </datalist>
-                  </>
-                ) : (
-                  <select
-                    value={mountPoint}
-                    disabled={mounting}
-                    onChange={(e) => setMountPoint(e.target.value)}
-                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono font-medium text-slate-800 max-w-[240px]"
-                    title="选择挂载点 / 盘符"
-                  >
-                    {driveOptions.map((d) => <option key={d} value={d}>{d}</option>)}
-                  </select>
-                )}
                 <div className="inline-flex items-stretch rounded-lg bg-blue-600 text-white text-xs font-medium">
                   <button
                     onClick={handleMount}
-                    disabled={mounting || !mountPoint.trim() || !winfspReady || !dedupfsExe}
+                    title={`挂载到 ${mountPoint}（可在「设置与规则」中修改挂载位置）`}
+                    disabled={mounting || !mountPoint || !winfspReady || !dedupfsExe}
                     className="flex items-center gap-1.5 rounded-l-lg pl-3 pr-2.5 py-1.5 hover:bg-blue-700 disabled:opacity-50"
                   >
                     {mounting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Power className="w-3.5 h-3.5" />}

@@ -186,10 +186,6 @@ export function SettingsView({
     [liveMountPoint, mountPrefs.mountPoint],
     availableDriveLetters,
   );
-  const selectedMountValue =
-    driveOptions.find((d) => mountPointKey(d) === mountPointKey(mountPrefs.mountPoint)) ??
-    formatMountPoint(mountPrefs.mountPoint);
-
   const hasMultipleWorkspaces = (meta?.workspaceNames.length ?? 0) > 1;
 
   return (
@@ -225,20 +221,35 @@ export function SettingsView({
             />
           </div>
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-slate-700">默认挂载点 / 盘符</label>
-            <select
-              value={selectedMountValue}
+            <label htmlFor="mount-point" className="block text-xs font-medium text-slate-700">
+              挂载位置 / 盘符
+            </label>
+            <input
+              id="mount-point"
+              list="settings-mount-points"
+              value={mountPrefs.mountPoint}
               onChange={(e) => setMountPrefs({ ...mountPrefs, mountPoint: e.target.value })}
+              onBlur={(e) =>
+                setMountPrefs({
+                  ...mountPrefs,
+                  mountPoint: formatMountPoint(e.target.value),
+                })
+              }
+              placeholder="例如 Z: 或尚不存在的本地目录"
               className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono bg-white"
-            >
+            />
+            <datalist id="settings-mount-points">
               {driveOptions.map((d) => (
                 <option key={d} value={d}>
                   {liveMountPoint && mountPointKey(liveMountPoint) === mountPointKey(d)
-                    ? `${d}（当前 Store 已挂载）`
+                    ? `${d}（当前已挂载）`
                     : d}
                 </option>
               ))}
-            </select>
+            </datalist>
+            <p className="text-[11px] text-slate-500">
+              「增强本地磁盘」模式可填写尚不存在的本地目录；选择盘符时需为空闲盘符。
+            </p>
           </div>
         </div>
       </div>
