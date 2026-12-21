@@ -393,6 +393,8 @@ mod platform {
     ) -> i32 {
         let _timer = crate::profile::OPEN.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
+        // SAFETY: inside a live dispatcher callback.
+        let span = unsafe { crate::trace::begin(adapter.as_deref(), "open") };
         // A cached write can complete in Windows before the Write callback runs.
         // Refuse writable opens, including DELETE_ON_CLOSE, at handle creation.
         const WRITE_DATA_APPEND_EA: u32 = 0x02 | 0x04 | 0x10;
@@ -403,17 +405,26 @@ mod platform {
         if (granted_access & mutating != 0 || create_options & DELETE_ON_CLOSE != 0)
             && adapter.as_ref().is_some_and(|a| a.backend().read_only_volume())
         {
-            return crate::error::to_status_of(&crate::ops::OpsError::ReadOnly).code() as i32;
+            let status = crate::error::to_status_of(&crate::ops::OpsError::ReadOnly).code() as i32;
+            if let Some(span) = span {
+                span.finish(status, std::ptr::null_mut(), 0);
+            }
+            return status;
         }
         // SAFETY: WinFsp passes an `FSP_FSCTL_OPEN_FILE_INFO*` typed as `FSP_FSCTL_FILE_INFO*` (`winfsp.h:1500`).
-        unsafe {
+        let status = unsafe {
             crate::callbacks::open_shell_open_info(
                 adapter.as_deref(),
                 file_name,
                 context_out,
                 info_out.cast::<crate::abi::OpenFileInfo>(),
             )
+        };
+        if let Some(span) = span {
+            // SAFETY: on success the shell has written both outputs.
+            unsafe { span.finish_open(status, context_out, info_out) };
         }
+        status
     }
 
     /// `Create`: `(FSP_FILE_SYSTEM*, PWSTR FileName, UINT32 CreateOptions, UINT32 GrantedAccess, UINT32 FileAttributes,
@@ -432,8 +443,10 @@ mod platform {
     ) -> i32 {
         let _timer = crate::profile::CREATE.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
+        // SAFETY: inside a live dispatcher callback.
+        let span = unsafe { crate::trace::begin(adapter.as_deref(), "create") };
         // SAFETY: WinFsp passes an `FSP_FSCTL_OPEN_FILE_INFO*` typed as `FSP_FSCTL_FILE_INFO*` (`winfsp.h:1500`).
-        unsafe {
+        let status = unsafe {
             crate::callbacks::create_shell_open_info(
                 adapter.as_deref(),
                 file_name,
@@ -441,7 +454,12 @@ mod platform {
                 context_out,
                 info_out.cast::<crate::abi::OpenFileInfo>(),
             )
+        };
+        if let Some(span) = span {
+            // SAFETY: on success the shell has written both outputs.
+            unsafe { span.finish_open(status, context_out, info_out) };
         }
+        status
     }
 
     /// `Overwrite` — `winfsp.h:326-346`, slot **5**.
@@ -508,8 +526,10 @@ mod platform {
     ) -> i32 {
         let _timer = crate::profile::WRITE.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
+        // SAFETY: inside a live dispatcher callback.
+        let span = unsafe { crate::trace::begin(adapter.as_deref(), "write") };
         // SAFETY: WinFsp's contract for this callback.
-        unsafe {
+        let status = unsafe {
             crate::callbacks::write_shell(
                 adapter.as_deref(),
                 file_context,
@@ -521,7 +541,11 @@ mod platform {
                 bytes_written,
                 file_info,
             )
+        };
+        if let Some(span) = span {
+            span.finish(status, file_context, 0);
         }
+        status
     }
     /// `Read` — `winfsp.h:441-444`, slot **8**.
     ///
@@ -536,8 +560,10 @@ mod platform {
     ) -> i32 {
         let _timer = crate::profile::READ.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
+        // SAFETY: inside a live dispatcher callback.
+        let span = unsafe { crate::trace::begin(adapter.as_deref(), "read") };
         // SAFETY: WinFsp's contract for this callback.
-        unsafe {
+        let status = unsafe {
             crate::callbacks::read_shell(
                 adapter.as_deref(),
                 file_context,
@@ -546,7 +572,11 @@ mod platform {
                 length,
                 bytes_transferred,
             )
+        };
+        if let Some(span) = span {
+            span.finish(status, file_context, 0);
         }
+        status
     }
 
     /// `Flush`: `(FSP_FILE_SYSTEM*, PVOID FileContext, FSP_FSCTL_FILE_INFO*)` — `winfsp.h:490-492`, slot **10**.
@@ -641,8 +671,13 @@ mod platform {
     ) {
         let _timer = crate::profile::CLOSE.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
+        // SAFETY: inside a live dispatcher callback.
+        let span = unsafe { crate::trace::begin(adapter.as_deref(), "close") };
         // SAFETY: the context came from `open_like`, and WinFsp calls `Close` once per open.
-        unsafe { crate::callbacks::close_shell(adapter.as_deref(), file_context) }
+        unsafe { crate::callbacks::close_shell(adapter.as_deref(), file_context) };
+        if let Some(span) = span {
+            span.finish(0, file_context, 0);
+        }
     }
 
     /// `Cleanup`: `(FSP_FILE_SYSTEM*, PVOID FileContext, PWSTR FileName, ULONG Flags)` — `winfsp.h:410`, slot **6**.
@@ -654,14 +689,20 @@ mod platform {
     ) -> i32 {
         let _timer = crate::profile::CLEANUP.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
+        // SAFETY: inside a live dispatcher callback.
+        let span = unsafe { crate::trace::begin(adapter.as_deref(), "cleanup") };
         // SAFETY: WinFsp's contract for this callback.
-        unsafe {
+        let status = unsafe {
             crate::callbacks::cleanup_shell_immediate_delete(
                 adapter.as_deref(),
                 file_context,
                 flags,
             )
+        };
+        if let Some(span) = span {
+            span.finish(status, file_context, 0);
         }
+        status
     }
 
     /// `GetSecurityByName`: `(FSP_FILE_SYSTEM*, PWSTR FileName, PUINT32 Attributes, PSECURITY_DESCRIPTOR,
@@ -675,8 +716,10 @@ mod platform {
     ) -> i32 {
         let _timer = crate::profile::SECURITY_BY_NAME.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
+        // SAFETY: inside a live dispatcher callback.
+        let span = unsafe { crate::trace::begin(adapter.as_deref(), "security_by_name") };
         // SAFETY: WinFsp's contract for this callback.
-        unsafe {
+        let status = unsafe {
             crate::callbacks::get_security_by_name_shell(
                 adapter.as_deref(),
                 file_name,
@@ -684,7 +727,11 @@ mod platform {
                 descriptor_out,
                 descriptor_size_out,
             )
+        };
+        if let Some(span) = span {
+            span.finish(status, std::ptr::null_mut(), 0);
         }
+        status
     }
 
     /// The marker used by the slot probe: records that it was called, changes nothing else.
@@ -1151,6 +1198,11 @@ mod platform {
                 },
             );
             mounted_adapter.resolver = resolver;
+            if std::env::var("DEDUPFS_TRACE_IO").as_deref() == Ok("1") {
+                let address = resolve("FspFileSystemGetOperationContext").ok();
+                // SAFETY: from this dispatcher DLL, only used in its live callbacks.
+                mounted_adapter.trace = Some(Box::new(unsafe { crate::trace::Trace::new(address) }));
+            }
             let mounted_adapter = std::sync::Arc::new(mounted_adapter);
             let key = file_system as usize;
             crate::registry::mounts().insert(key, std::sync::Arc::clone(&mounted_adapter));
@@ -1196,6 +1248,11 @@ mod platform {
                 set_mount_point(file_system, std::ptr::null())
             };
             stop(file_system);
+            if let Some(adapter) = crate::registry::mounts().get(key) {
+                if let Some(trace) = &adapter.trace {
+                    trace.dump();
+                }
+            }
             // Unregister **after `stop` and before `delete`**: a callback arriving after the stop must find no mount, and the
             // assertion below is what makes "cannot dangle" checkable rather than a comment (351).
             crate::registry::mounts().remove(key);

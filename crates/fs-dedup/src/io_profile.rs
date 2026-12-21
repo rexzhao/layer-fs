@@ -13,6 +13,18 @@ pub(crate) static CREATE_COMMIT: Counter = Counter::new();
 pub(crate) static SLAB_REGISTER: Counter = Counter::new();
 pub(crate) static CREATE_CACHE: Counter = Counter::new();
 pub(crate) static OVERLAY_WRITE: Counter = Counter::new();
+pub(crate) static SLAB_LOOKUP: Counter = Counter::new();
+pub(crate) static SLAB_RECORD: Counter = Counter::new();
+pub(crate) static SLAB_APPEND: Counter = Counter::new();
+pub(crate) static SLAB_SNAPSHOT: Counter = Counter::new();
+pub(crate) static SLAB_REMOVE: Counter = Counter::new();
+pub(crate) static LOOSE_PATH: Counter = Counter::new();
+pub(crate) static LOOSE_CREATE: Counter = Counter::new();
+pub(crate) static LOOSE_MKDIR: Counter = Counter::new();
+pub(crate) static LOOSE_MIGRATE: Counter = Counter::new();
+pub(crate) static LOOSE_WRITE: Counter = Counter::new();
+pub(crate) static LOOSE_CACHE: Counter = Counter::new();
+pub(crate) static LOOSE_HANDLE: Counter = Counter::new();
 pub(crate) static DIRTY_FLUSH: Counter = Counter::new();
 pub(crate) static READ_PLAN: Counter = Counter::new();
 pub(crate) static CHUNK_LOOKUP: Counter = Counter::new();
@@ -36,6 +48,18 @@ pub(crate) fn stages() -> std::collections::BTreeMap<String, [u64; 6]> {
         ("slab_register".to_owned(), SLAB_REGISTER.summary()),
         ("create_cache".to_owned(), CREATE_CACHE.summary()),
         ("overlay_write".to_owned(), OVERLAY_WRITE.summary()),
+        ("slab_lookup".to_owned(), SLAB_LOOKUP.summary()),
+        ("slab_record".to_owned(), SLAB_RECORD.summary()),
+        ("slab_append".to_owned(), SLAB_APPEND.summary()),
+        ("slab_snapshot".to_owned(), SLAB_SNAPSHOT.summary()),
+        ("slab_remove".to_owned(), SLAB_REMOVE.summary()),
+        ("loose_path".to_owned(), LOOSE_PATH.summary()),
+        ("loose_create".to_owned(), LOOSE_CREATE.summary()),
+        ("loose_mkdir".to_owned(), LOOSE_MKDIR.summary()),
+        ("loose_migrate".to_owned(), LOOSE_MIGRATE.summary()),
+        ("loose_write".to_owned(), LOOSE_WRITE.summary()),
+        ("loose_cache".to_owned(), LOOSE_CACHE.summary()),
+        ("loose_handle".to_owned(), LOOSE_HANDLE.summary()),
         ("dirty_flush".to_owned(), DIRTY_FLUSH.summary()),
         ("read_plan".to_owned(), READ_PLAN.summary()),
         ("chunk_lookup".to_owned(), CHUNK_LOOKUP.summary()),

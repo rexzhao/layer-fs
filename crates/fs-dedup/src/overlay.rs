@@ -8,6 +8,7 @@
 //!    256 KiB (or heavily fragmented random-write databases like LMDB / SQLite).
 
 use crate::error::Result;
+use crate::io_profile as io;
 use crate::parallel_io::ParallelFile;
 use crate::slab::{SlabSetLenOutcome, SlabWriteOutcome, WorkspaceSlab, SLAB_MAX_FILE_BYTES};
 use std::collections::{HashMap, VecDeque};
@@ -181,20 +182,21 @@ impl OverlayStore {
         initial: &[u8],
     ) -> Result<Arc<ParallelFile>> {
         self.evict_handle(ws_id, inode_id);
-        let path = self.file_path(ws_id, inode_id);
-        let file = match ParallelFile::create_empty_rw(&path) {
+        let path = io::LOOSE_PATH.measure(|| self.file_path(ws_id, inode_id));
+        let file = match io::LOOSE_CREATE.measure(|| ParallelFile::create_empty_rw(&path)) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
+                    io::LOOSE_MKDIR.measure(|| fs::create_dir_all(parent))?;
                 }
-                ParallelFile::create_empty_rw(&path)?
+                io::LOOSE_CREATE.measure(|| ParallelFile::create_empty_rw(&path))?
             }
             Err(e) => return Err(e.into()),
         };
         if !initial.is_empty() {
-            file.write_all_at(0, initial)?;
+            io::LOOSE_MIGRATE.measure(|| file.write_all_at(0, initial))?;
         }
+        let _cache = io::LOOSE_CACHE.start();
         let arc = Arc::new(file);
         self.pool
             .lock()
@@ -467,9 +469,9 @@ impl OverlayStore {
                 // complete data in the loose file.
                 let file = self.create_loose_with_bytes(ws_id, inode_id, &existing)?;
                 if !data.is_empty() {
-                    file.write_all_at(offset, data)?;
+                    io::LOOSE_WRITE.measure(|| file.write_all_at(offset, data))?;
                 }
-                let _ = slab.remove(inode_id);
+                let _ = io::SLAB_REMOVE.measure(|| slab.remove(inode_id));
                 return Ok(offset.saturating_add(data.len() as u64));
             }
             SlabWriteOutcome::NotInSlab => {}
@@ -489,8 +491,8 @@ impl OverlayStore {
             }
         }
 
-        let file = self.get_cached_rw(ws_id, inode_id)?;
-        file.write_all_at(offset, data)?;
+        let file = io::LOOSE_HANDLE.measure(|| self.get_cached_rw(ws_id, inode_id))?;
+        io::LOOSE_WRITE.measure(|| file.write_all_at(offset, data))?;
         Ok(end_pos)
     }
 

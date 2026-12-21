@@ -15,6 +15,7 @@
 //!   fragmented random-write extents) promotes transparently to a loose NTFS sparse file.
 
 use crate::error::{Error, Result};
+use crate::io_profile as io;
 use crate::parallel_io::ParallelFile;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -447,16 +448,18 @@ impl WorkspaceSlab {
         // Quick pre-check & build checksummed record OUTSIDE the slab mutex so BLAKE3 runs in parallel.
         let fits_size = end_pos <= SLAB_MAX_FILE_BYTES as u64;
         let prebuilt = if fits_size && !data.is_empty() {
-            Some(build_record(REC_WRITE, inode_id, offset, data))
+            Some(io::SLAB_RECORD.measure(|| build_record(REC_WRITE, inode_id, offset, data)))
         } else {
             None
         };
 
         let promote_snapshot = {
+            let lookup = io::SLAB_LOOKUP.start();
             let mut st = self.state.lock().unwrap();
             let Some(sf) = st.files.get(&inode_id) else {
                 return Ok(SlabWriteOutcome::NotInSlab);
             };
+            drop(lookup);
             if data.is_empty() {
                 return Ok(SlabWriteOutcome::Written(offset));
             }
@@ -470,7 +473,7 @@ impl WorkspaceSlab {
                 let rec_off = st.write_pos;
                 let data_off = rec_off + SLAB_REC_HEADER_BYTES as u64;
                 let active = self.ensure_active(&mut st)?;
-                active.write_all_at(rec_off, rec)?;
+                io::SLAB_APPEND.measure(|| active.write_all_at(rec_off, rec))?;
                 st.write_pos = rec_off + rec.len() as u64;
 
                 let entry = st.files.get_mut(&inode_id).unwrap();
@@ -483,6 +486,7 @@ impl WorkspaceSlab {
         };
 
         // Read existing bytes outside the mutex so caller can promote to a loose NTFS file.
+        let _snapshot = io::SLAB_SNAPSHOT.start();
         let (len, extents, active) = promote_snapshot.unwrap();
         let mut buf = vec![0u8; len];
         if let Some(active) = active {

@@ -38,7 +38,8 @@ def run(*args):
 
 
 @contextmanager
-def mount(work, source, exe, tag, mode, *, results_dir=None, cache_bytes=268435456):
+def mount(work, source, exe, tag, mode, *, results_dir=None, cache_bytes=268435456,
+          network=True, timeout=5000, modified_only=False, test_cached_close=False):
     store = work / tag
     drive = free_drive()
     root = Path(drive + "\\")
@@ -47,8 +48,11 @@ def mount(work, source, exe, tag, mode, *, results_dir=None, cache_bytes=2684354
     if source:
         run(exe, "--store", store, "import", source, "--update")
     args = [exe, "--store", store, "mount", "main", drive, "--meta-mode", mode,
-            "--cache", str(cache_bytes), "--info-timeout", "5000", "--dedup-interval", "0",
-            "--unc", "\\dedupfs\\" + work.name + tag]
+            "--cache", str(cache_bytes), "--info-timeout", str(timeout), "--dedup-interval", "0"]
+    if network:
+        args.extend(["--unc", "\\dedupfs\\" + work.name + tag])
+    if modified_only:
+        args.append("--post-cleanup-modified-only")
     with (work / (tag + ".log")).open("wb") as log:
         proc = subprocess.Popen(args, stdout=log, stderr=log)
 
@@ -61,6 +65,7 @@ def mount(work, source, exe, tag, mode, *, results_dir=None, cache_bytes=2684354
                   and Path(m["store"]) == store, rows)
             return m
 
+        completed = False
         try:
             for _ in range(400):
                 check(proc.poll() is None, "mount exited, check " + log.name)
@@ -70,9 +75,21 @@ def mount(work, source, exe, tag, mode, *, results_dir=None, cache_bytes=2684354
             else:
                 raise TimeoutError(drive)
             yield root, status, proc
+            completed = True
         finally:
             if proc.poll() is None and status():
-                run(exe, "umount", drive)
+                try:
+                    run(exe, "umount", drive)
+                except RuntimeError as err:
+                    # Only the explicit cached-close experiment on its own disposable
+                    # store can leave delayed Close references after application close.
+                    if not (completed and test_cached_close
+                            and (not source or source.resolve().parent == work.resolve())
+                            and timeout == "infinite" and modified_only
+                            and "open file handle(s)" in str(err) and status()):
+                        raise
+                    run(exe, "umount", drive, "--force")
+                    record(results_dir or work, tag=tag, refused_normal_unmount=True)
                 check(proc.wait(timeout=60) == 0, "mount exit failure")
             check(proc.poll() is not None and not status(), "test mount still live")
     result = run(exe, "--store", store, "fsck", "--verify-stats", "--verify-packs")

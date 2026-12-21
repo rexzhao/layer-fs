@@ -13,6 +13,8 @@ pub mod admission;
 pub mod boundary;
 pub mod callbacks;
 pub mod profile;
+#[cfg(windows)]
+mod trace;
 pub mod debuglog;
 pub mod dir_buffer;
 pub mod dirent;
