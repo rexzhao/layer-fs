@@ -2,7 +2,7 @@
 //! sharded in-memory LRU decoded chunk cache.
 
 use crate::io_profile as io;
-use crate::chunker::{decompress_chunk_arc, decompress_chunk_into, Codec, Hash32, Hash32BuildHasher};
+use crate::chunker::{decompress_chunk_arc, decompress_chunk_into, Codec, Hash32};
 use crate::error::{Error, Result};
 use crate::parallel_io::ParallelFile;
 use std::cell::RefCell;
@@ -266,13 +266,31 @@ pub struct CacheStats {
     pub evictions: u64,
 }
 
+// A raw page never satisfies a whole-chunk lookup or a different page's flight.
+const PAGE_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReadMode {
+    Normal,
+    Small,
+    Scan,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CacheKey {
+    Whole(Hash32),
+    Page(Hash32, u32),
+}
+
 struct CacheShard {
     hits: u64,
     misses: u64,
     evictions: u64,
-    map: HashMap<Hash32, (Arc<[u8]>, bool), Hash32BuildHasher>,
-    in_flight: HashMap<Hash32, SingleFlightSlot, Hash32BuildHasher>,
-    order: VecDeque<Hash32>,
+    map: HashMap<CacheKey, (Arc<[u8]>, bool)>,
+    in_flight: HashMap<CacheKey, SingleFlightSlot>,
+    order: VecDeque<CacheKey>,
+    // One replaceable scan block per shard under pressure, within the byte budget.
+    scan: Option<(Hash32, Arc<[u8]>)>,
     bytes: usize,
     limit: usize,
 }
@@ -280,9 +298,10 @@ struct CacheShard {
 impl CacheShard {
     fn new(limit: usize) -> Self {
         Self {
-            map: HashMap::with_hasher(Hash32BuildHasher::default()),
-            in_flight: HashMap::with_hasher(Hash32BuildHasher::default()),
+            map: HashMap::new(),
+            in_flight: HashMap::new(),
             order: VecDeque::new(),
+            scan: None,
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -292,23 +311,47 @@ impl CacheShard {
     }
 
     /// CLOCK-LRU lookup: marks the hit entry referenced so hot chunks get second chances.
-    fn get(&mut self, hash: &Hash32) -> Option<Arc<[u8]>> {
-        if let Some((data, referenced)) = self.map.get_mut(hash) {
+    fn get(&mut self, key: CacheKey) -> Option<Arc<[u8]>> {
+        let hit = self.lookup(key);
+        if hit.is_none() {
+            self.misses += 1;
+        }
+        hit
+    }
+
+    fn lookup(&mut self, key: CacheKey) -> Option<Arc<[u8]>> {
+        if let Some((data, referenced)) = self.map.get_mut(&key) {
             *referenced = true;
             self.hits += 1;
             return Some(Arc::clone(data));
         }
-        self.misses += 1;
+        if let Some((hash, data)) = &self.scan {
+            if key == CacheKey::Whole(*hash) {
+                self.hits += 1;
+                return Some(Arc::clone(data));
+            }
+        }
         None
     }
 
-    fn insert(&mut self, hash: Hash32, data: Arc<[u8]>) {
+    fn insert(&mut self, key: CacheKey, data: Arc<[u8]>, scan: bool) {
         if self.limit == 0 || data.len() > self.limit {
             return;
         }
-        if let Some((_, referenced)) = self.map.get_mut(&hash) {
+        if let Some((_, referenced)) = self.map.get_mut(&key) {
             *referenced = true;
             return;
+        }
+        // Split/decoded blocks already cost an allocation. Reuse spare room for
+        // them on a second pass, reserving space for one maximum-size boundary.
+        let transient = scan
+            && self.bytes.saturating_add(data.len())
+                > self.limit.saturating_sub(crate::chunker::MAX_CHUNK_BYTES);
+        if transient || self.bytes.saturating_add(data.len()) > self.limit {
+            if let Some((_, old)) = self.scan.take() {
+                self.bytes -= old.len();
+                self.evictions += 1;
+            }
         }
         while self.bytes.saturating_add(data.len()) > self.limit {
             let Some(cand) = self.order.pop_front() else {
@@ -328,8 +371,16 @@ impl CacheShard {
             }
         }
         self.bytes += data.len();
-        self.order.push_back(hash);
-        self.map.insert(hash, (data, true));
+        if let (true, CacheKey::Whole(hash)) = (transient, key) {
+            self.scan = Some((hash, data));
+            return;
+        }
+        if scan {
+            self.order.push_front(key);
+        } else {
+            self.order.push_back(key);
+        }
+        self.map.insert(key, (data, !scan));
     }
 }
 
@@ -421,7 +472,9 @@ pub struct PackStore {
     writer: Mutex<PackWriter>,
     readers: RwLock<ReaderPool>,
     cache: Vec<Mutex<CacheShard>>,
-    cache_enabled: bool,
+    cache_limit: usize,
+    // A collision only loses a sequential hint. Data is always keyed by content.
+    read_ends: Mutex<[(u64, u64, bool); CACHE_SHARDS]>,
     verify_reads: bool,
 }
 
@@ -442,8 +495,37 @@ impl PackStore {
             writer: Mutex::new(PackWriter::new(packs_dir, pack_target_bytes, next_pack_id)),
             readers: RwLock::new(ReaderPool::new()),
             cache,
-            cache_enabled: per_shard > 0,
+            cache_limit: per_shard * CACHE_SHARDS,
+            read_ends: Mutex::new([(0, 0, false); CACHE_SHARDS]),
             verify_reads: true,
+        }
+    }
+
+    pub(crate) fn read_mode(&self, id: u64, size: u64, offset: u64, len: usize) -> ReadMode {
+        let small = len <= PAGE_BYTES && !self.verify_reads;
+        let oversized = size > self.cache_limit as u64;
+        if self.cache_limit == 0 {
+            return if small { ReadMode::Small } else { ReadMode::Normal };
+        }
+        if size < crate::chunker::MIN_CHUNK_BYTES as u64 || (!small && !oversized) {
+            return ReadMode::Normal;
+        }
+        let mut ends = self
+            .read_ends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = &mut ends[id as usize % CACHE_SHARDS];
+        let adjacent = slot.0 == id && slot.1 == offset && offset != 0;
+        // Two adjacent small reads may be a coincidence. On the third, reuse
+        // whole blocks to avoid a separate header and range I/O per page.
+        let streaming = adjacent && (!small || slot.2);
+        *slot = (id, offset.saturating_add(len as u64), adjacent);
+        if streaming && oversized {
+            ReadMode::Scan
+        } else if small && !streaming {
+            ReadMode::Small
+        } else {
+            ReadMode::Normal
         }
     }
 
@@ -502,6 +584,22 @@ impl PackStore {
         slice_start: usize,
         dst: &mut [u8],
     ) -> Result<()> {
+        let mode = if dst.len() <= PAGE_BYTES {
+            ReadMode::Small
+        } else {
+            ReadMode::Normal
+        };
+        self.read_slice(hash, loc, slice_start, dst, mode)
+    }
+
+    pub(crate) fn read_slice(
+        &self,
+        hash: &Hash32,
+        loc: ChunkLoc,
+        slice_start: usize,
+        dst: &mut [u8],
+        mode: ReadMode,
+    ) -> Result<()> {
         if dst.is_empty() {
             return Ok(());
         }
@@ -509,10 +607,61 @@ impl PackStore {
         let slice_end = slice_start
             .checked_add(dst.len())
             .ok_or_else(|| Error::Corrupt("chunk slice range overflow".into()))?;
-        if !self.cache_enabled {
+        if slice_end > loc.raw_len as usize {
+            return Err(Error::Corrupt("chunk slice exceeds raw length".into()));
+        }
+        let scan = mode == ReadMode::Scan;
+        let partial = mode == ReadMode::Small
+            && !self.verify_reads
+            && loc.codec == Codec::None
+            && loc.raw_len as usize >= crate::chunker::MIN_CHUNK_BYTES;
+        if self.cache_limit == 0 {
+            if partial {
+                return self.read_raw_range(hash, loc, slice_start, dst);
+            }
             return self.read_chunk_into_uncached(hash, loc, slice_start, dst, self.verify_reads);
         }
-        let raw = self.read_chunk(hash, loc)?;
+        // Consult the full cache before bypassing admission or reading a page.
+        let bypass = scan && loc.codec == Codec::None && dst.len() == loc.raw_len as usize;
+        let raw = if bypass || partial {
+            let hit = {
+                let mut shard = self.cache[hash[0] as usize % CACHE_SHARDS]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if partial {
+                    shard.lookup(CacheKey::Whole(*hash))
+                } else {
+                    shard.get(CacheKey::Whole(*hash))
+                }
+            };
+            match hit {
+                Some(data) => data,
+                None if partial => {
+                    let mut at = slice_start;
+                    while at < slice_end {
+                        let base = at / PAGE_BYTES * PAGE_BYTES;
+                        let page = self.read_cached(CacheKey::Page(*hash, base as u32), loc, false)?;
+                        let end = slice_end.min(base + page.len());
+                        if end <= at {
+                            return Err(Error::Corrupt("short cached page".into()));
+                        }
+                        io::COPY.measure(|| {
+                            dst[at - slice_start..end - slice_start]
+                                .copy_from_slice(&page[at - base..end - base])
+                        });
+                        at = end;
+                    }
+                    return Ok(());
+                }
+                None => {
+                    return self.read_chunk_into_uncached(
+                        hash, loc, slice_start, dst, self.verify_reads,
+                    )
+                }
+            }
+        } else {
+            self.read_cached(CacheKey::Whole(*hash), loc, scan)?
+        };
         let slice = raw.get(slice_start..slice_end).ok_or_else(|| {
             Error::Corrupt(format!(
                 "chunk slice [{slice_start}..{slice_end}] out of bounds for raw_len={} (pack {}, offset {})",
@@ -529,9 +678,14 @@ impl PackStore {
     /// `FILE_FLAG_OVERLAPPED` parallel kernel I/O, single-flight decompression coalescing, and
     /// single-allocation decompression directly into `Arc<[u8]>`.
     pub fn read_chunk(&self, hash: &Hash32, loc: ChunkLoc) -> Result<Arc<[u8]>> {
-        if !self.cache_enabled {
+        if self.cache_limit == 0 {
             return self.read_chunk_uncached(hash, loc, self.verify_reads);
         }
+        self.read_cached(CacheKey::Whole(*hash), loc, false)
+    }
+
+    fn read_cached(&self, key: CacheKey, loc: ChunkLoc, scan: bool) -> Result<Arc<[u8]>> {
+        let (CacheKey::Whole(hash) | CacheKey::Page(hash, _)) = &key;
         let shard_idx = (hash[0] as usize) & (CACHE_SHARDS - 1);
         let leader_slot = {
             let wait = io::CACHE_WAIT.start();
@@ -539,10 +693,10 @@ impl PackStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             drop(wait);
-            if let Some(hit) = shard.get(hash) {
+            if let Some(hit) = shard.get(key) {
                 return Ok(hit);
             }
-            if let Some(existing) = shard.in_flight.get(hash) {
+            if let Some(existing) = shard.in_flight.get(&key) {
                 let wait_slot = Arc::clone(existing);
                 drop(shard);
                 let _wait = io::CACHE_WAIT.start();
@@ -561,7 +715,7 @@ impl PackStore {
                 };
             }
             let slot: SingleFlightSlot = Arc::new((Mutex::new(None), Condvar::new()));
-            shard.in_flight.insert(*hash, Arc::clone(&slot));
+            shard.in_flight.insert(key, Arc::clone(&slot));
             slot
         };
 
@@ -569,12 +723,12 @@ impl PackStore {
         // panics mid-read/decompress so waiting threads can never hang indefinitely.
         struct InFlightGuard<'a> {
             shard: &'a Mutex<CacheShard>,
-            hash: Hash32,
+            key: CacheKey,
             slot: SingleFlightSlot,
             completed: bool,
         }
         impl InFlightGuard<'_> {
-            fn complete(mut self, outcome: &Result<Arc<[u8]>>) {
+            fn complete(mut self, outcome: &Result<Arc<[u8]>>, scan: bool) {
                 self.completed = true;
                 let pub_outcome: SingleFlightOutcome = match outcome {
                     Ok(arc) => Ok(Arc::clone(arc)),
@@ -586,9 +740,9 @@ impl PackStore {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Ok(arc) = outcome {
-                        shard.insert(self.hash, Arc::clone(arc));
+                        shard.insert(self.key, Arc::clone(arc), scan);
                     }
-                    shard.in_flight.remove(&self.hash);
+                    shard.in_flight.remove(&self.key);
                 }
                 let (lock, cvar) = &*self.slot;
                 *lock
@@ -605,7 +759,7 @@ impl PackStore {
                             .shard
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        shard.in_flight.remove(&self.hash);
+                        shard.in_flight.remove(&self.key);
                     }
                     let (lock, cvar) = &*self.slot;
                     *lock
@@ -619,14 +773,55 @@ impl PackStore {
 
         let guard = InFlightGuard {
             shard: &self.cache[shard_idx],
-            hash: *hash,
+            key,
             slot: leader_slot,
             completed: false,
         };
 
-        let outcome = self.read_chunk_uncached(hash, loc, self.verify_reads);
-        guard.complete(&outcome);
+        let outcome = match key {
+            CacheKey::Whole(_) => self.read_chunk_uncached(hash, loc, self.verify_reads),
+            CacheKey::Page(_, base) => {
+                let base = base as usize;
+                let len = PAGE_BYTES.min(loc.raw_len as usize - base);
+                let mut page: Arc<[u8]> = std::iter::repeat_n(0, len).collect();
+                self.read_raw_range(hash, loc, base, Arc::get_mut(&mut page).unwrap())
+                    .map(|()| page)
+            }
+        };
+        guard.complete(&outcome, scan);
         outcome
+    }
+
+    // Only for raw data with full verification disabled. Check the original
+    // record header and extent even when the requested slice ends before EOF.
+    fn read_raw_range(
+        &self,
+        hash: &Hash32,
+        loc: ChunkLoc,
+        start: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        debug_assert!(!self.verify_reads && loc.codec == Codec::None);
+        let file = self.open_reader(loc.pack_id)?;
+        let mut header = [0; RECORD_HEADER_BYTES];
+        let _timer = io::PACK_READ.start();
+        file.read_exact_at(loc.offset, &mut header)?;
+        io::PACK_BYTES.add(header.len());
+        if validate_record_header(&header, hash, loc)? != Codec::None
+            || loc.raw_len != loc.stored_len
+        {
+            return Err(Error::Corrupt("invalid raw chunk header".into()));
+        }
+        let payload = loc
+            .offset
+            .checked_add(RECORD_HEADER_BYTES as u64)
+            .ok_or_else(|| Error::Corrupt("pack offset overflow".into()))?;
+        if file.len()?.saturating_sub(payload) < u64::from(loc.stored_len) {
+            return Err(Error::Corrupt("truncated raw chunk".into()));
+        }
+        file.read_exact_at(payload + start as u64, dst)?;
+        io::PACK_BYTES.add(dst.len());
+        Ok(())
     }
 
     /// Reads and verifies one chunk directly from its `.pack` file (header + decompress + BLAKE3-256),
@@ -862,12 +1057,118 @@ mod tests {
     }
 
     #[test]
+    fn scan_requires_contiguous_reads_beyond_capacity() {
+        use ReadMode::*;
+        let n = 64 * 1024;
+        let store = PackStore::open(PathBuf::new(), 0, 1, n).with_verify_reads(false);
+        let large = 16 * n as u64;
+        assert_eq!(store.read_mode(1, large, 0, n), Normal);
+        assert_eq!(store.read_mode(2, large, n as u64, n), Normal);
+        assert_eq!(store.read_mode(1, large, n as u64, n), Scan);
+        assert_eq!(store.read_mode(1, large, 4 * n as u64, n), Normal);
+        for size in [n as u64, large] {
+            assert_eq!(store.read_mode(1, size, 0, 4096), Small);
+            assert_eq!(store.read_mode(1, size, 4096, 4096), Small);
+            let mode = if size == large { Scan } else { Normal };
+            assert_eq!(store.read_mode(1, size, 8192, 4096), mode);
+            assert_eq!(store.read_mode(1, size, 49152, 4096), Small);
+        }
+    }
+
+    #[test]
+    fn scan_slot_respects_budget_and_yields_to_demand() {
+        let mut shard = CacheShard::new(8);
+        shard.insert(CacheKey::Whole([0; 32]), Arc::from([0; 4]), false);
+        for i in 1..100 {
+            shard.insert(CacheKey::Whole([i; 32]), Arc::from([i; 4]), true);
+            assert_eq!(shard.bytes, 8);
+            assert_eq!(shard.get(CacheKey::Whole([i; 32])).unwrap().as_ref(), &[i; 4]);
+        }
+        assert!(shard.get(CacheKey::Whole([0; 32])).is_some());
+        shard.insert(CacheKey::Whole([100; 32]), Arc::from([0; 4]), false);
+        assert!(shard.scan.is_none());
+        assert_eq!(shard.bytes, 8);
+        assert_eq!(shard.map.len(), 2);
+    }
+
+    #[test]
+    fn scan_reuses_spare_capacity_without_displacing_demand() {
+        let mut shard = CacheShard::new(crate::chunker::MAX_CHUNK_BYTES + 8);
+        shard.insert(CacheKey::Whole([0; 32]), Arc::from([0; 4]), false);
+        for i in 1..10 {
+            shard.insert(CacheKey::Whole([i; 32]), Arc::from([i; 4]), true);
+        }
+        assert!(shard.get(CacheKey::Whole([0; 32])).is_some());
+        assert!(shard.get(CacheKey::Whole([1; 32])).is_some());
+        assert!(shard.get(CacheKey::Whole([9; 32])).is_some());
+        assert_eq!(shard.bytes, 12);
+    }
+
+    #[test]
+    fn raw_page_crossings_and_full_reads_share_the_cache_safely() {
+        let dir = std::env::temp_dir().join(format!("p8-pages-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let data: Vec<_> = (0..5 * PAGE_BYTES + 19).map(|i| (i % 251) as u8).collect();
+        let hash = crate::chunker::blake3_hash(&data);
+        let open = |cache, verify| {
+            PackStore::open(dir.clone(), DEFAULT_PACK_TARGET_BYTES, 1, cache)
+                .with_verify_reads(verify)
+        };
+        let store = open(DEFAULT_CACHE_BYTES, false);
+        let loc = {
+            let mut writer = store.writer();
+            let loc = writer.append(&hash, Codec::None, data.len() as u32, &data).unwrap();
+            writer.flush().unwrap();
+            loc
+        };
+        std::thread::scope(|scope| {
+            for start in [0, PAGE_BYTES - 1, 2 * PAGE_BYTES, data.len() - 4096, 0] {
+                let (store, data) = (&store, &data);
+                scope.spawn(move || {
+                    let mut buf = [0; 4096];
+                    store.read_chunk_into(&hash, loc, start, &mut buf).unwrap();
+                    assert_eq!(buf, data[start..start + buf.len()]);
+                });
+            }
+        });
+        assert_eq!(store.cache_stats().bytes, 4 * PAGE_BYTES + 19);
+        assert_eq!(&*store.read_chunk(&hash, loc).unwrap(), data.as_slice());
+        let mut buf = [0; 32];
+        let before = store.cache_stats();
+        store.read_chunk_into(&hash, loc, 3 * PAGE_BYTES, &mut buf).unwrap();
+        assert_eq!(store.cache_stats().bytes, before.bytes);
+        assert!(store.read_chunk_into(&hash, loc, data.len(), &mut buf).is_err());
+        drop(store);
+
+        // With verification enabled a bad byte outside the requested page must fail.
+        let path = pack_path(&dir, loc.pack_id);
+        let mut record = fs::read(&path).unwrap();
+        let last = loc.offset as usize + RECORD_HEADER_BYTES + data.len() - 1;
+        record[last] ^= 1;
+        fs::write(&path, &record).unwrap();
+        for limit in [0, DEFAULT_CACHE_BYTES] {
+            let checked = open(limit, true);
+            assert!(checked.read_chunk_into(&hash, loc, 0, &mut buf).is_err());
+            assert_eq!(checked.cache_stats().bytes, 0);
+        }
+        // Even without verification, reject a short record or a bad header.
+        fs::write(&path, &record[..last]).unwrap();
+        for limit in [0, DEFAULT_CACHE_BYTES] {
+            assert!(open(limit, false).read_chunk_into(&hash, loc, 0, &mut buf).is_err());
+        }
+        record[loc.offset as usize] ^= 1;
+        fs::write(&path, record).unwrap();
+        assert!(open(0, false).read_chunk_into(&hash, loc, 0, &mut buf).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn cache_shard_counts_probes_and_evictions() {
         let mut shard = CacheShard::new(2);
-        assert!(shard.get(&[0; 32]).is_none());
-        shard.insert([0; 32], Arc::from([1u8, 2]));
-        assert!(shard.get(&[0; 32]).is_some());
-        shard.insert([1; 32], Arc::from([3u8, 4]));
+        assert!(shard.get(CacheKey::Whole([0; 32])).is_none());
+        shard.insert(CacheKey::Whole([0; 32]), Arc::from([1u8, 2]), false);
+        assert!(shard.get(CacheKey::Whole([0; 32])).is_some());
+        shard.insert(CacheKey::Whole([1; 32]), Arc::from([3u8, 4]), false);
         assert_eq!((shard.hits, shard.misses, shard.evictions, shard.bytes), (1, 1, 1, 2));
     }
 

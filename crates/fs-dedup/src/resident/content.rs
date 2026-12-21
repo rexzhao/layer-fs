@@ -57,6 +57,7 @@ impl Content {
             }
             return Ok(len);
         }
+        let mode = self.packs.read_mode(id, node.size, offset, len);
         let mut done = 0;
         for (entry, within) in index.slices(id, node, offset) {
             let chunk = index.chunk(entry.id).unwrap(); // validated by load_inodes
@@ -64,11 +65,12 @@ impl Content {
                 return Err(Error::Corrupt("chunk marked corrupt".into()));
             }
             let take = (len - done).min(entry.raw_len as usize - within as usize);
-            self.packs.read_chunk_into(
+            self.packs.read_slice(
                 &chunk.hash,
                 chunk.location,
                 within as usize,
                 &mut dst[done..done + take],
+                mode,
             )?;
             done += take;
             if done == len {

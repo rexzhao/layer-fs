@@ -2130,7 +2130,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                             .map_err(map_err);
                     }
                     if let Some(spans) = io::CHUNK_LOOKUP.measure(|| r.spans(file_id, node, offset, n)) {
-                        break 'plan (n, spans);
+                        break 'plan (n, spans, node.size);
                     }
                 }
             }
@@ -2235,11 +2235,13 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                 spans.push((hash, loc, slice_start, slice_end));
                 cursor = chunk_end;
             }
-            (to_read, spans)
+            (to_read, spans, cached.size)
         };
 
         // Phase 2: Lock-free parallel pack reads + decompression directly into `dst`!
-        let (to_read, spans) = plan;
+        let (to_read, spans, file_size) = plan;
+        let packs = self.store.packs();
+        let mode = packs.read_mode(file_id, file_size, offset, to_read);
         let mut written = 0usize;
         for &(hash, loc, slice_start, slice_end) in &spans {
             let Some(chunk_len) = slice_end.checked_sub(slice_start) else {
@@ -2258,9 +2260,8 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                     dst.len()
                 )));
             };
-            self.store
-                .packs()
-                .read_chunk_into(&hash, loc, slice_start, out_slice)
+            packs
+                .read_slice(&hash, loc, slice_start, out_slice, mode)
                 .map_err(map_err)?;
             written = end_pos;
         }

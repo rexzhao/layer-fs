@@ -18,11 +18,12 @@ MIB = 1024 * 1024
 def snapshot(status):
     # Cleanup and Close may complete after the application closes its handle.
     for _ in range(60):
-        r = status()["runtime"]
-        if not (r["open_files"] or r["open_dirs"] or r.get("handles", {}).get("live_refs")):
+        # A live mount can briefly report no metrics while its pipe is busy.
+        r = (status() or {}).get("runtime")
+        if r and not (r["open_files"] or r["open_dirs"] or r.get("handles", {}).get("live_refs")):
             return r
         sleep(.05)
-    raise RuntimeError("handles still active")
+    raise RuntimeError("no idle runtime snapshot from test mount")
 
 
 def changes(before, after):
