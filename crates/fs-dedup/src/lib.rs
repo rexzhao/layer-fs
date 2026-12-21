@@ -12,6 +12,8 @@ pub mod links;
 pub mod meta;
 pub mod migrate;
 pub mod mount;
+#[cfg(windows)]
+pub use fs_winfsp::manager::run_helper_if_requested;
 pub mod overlay;
 pub mod pack;
 pub mod parallel_io;

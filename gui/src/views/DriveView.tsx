@@ -2,6 +2,7 @@ import { RuntimePanel } from "../components/RuntimePanel";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { filterEntries, probeBranches, probePaths, rowHeight, visibleRange } from "../directory";
 import {
+  ChevronDown,
   ChevronRight,
   Copy,
   Download,
@@ -19,11 +20,13 @@ import {
   Zap,
 } from "lucide-react";
 import { api, buildMountPointOptions, errorMessage, fmtBytes, fmtNum } from "../api";
+import { modeNames, modeOf, withMode, type MountMode } from "../mountMode";
 import { CopyModal } from "../components/CopyModal";
 import { DeleteModal } from "../components/DeleteModal";
 import { ImportModal } from "../components/ImportModal";
 import type {
   ActiveMountInfo,
+  AppConfig,
   VcsInfo,
   StoreDirEntry,
   StoreEntry,
@@ -38,6 +41,7 @@ interface Props {
   dedupfsExe: string | null;
   onMountTask: (label: import("../types").MountTask | null) => void;
   onMountsChanged: () => Promise<void>;
+  onConfigUpdated: (config: AppConfig) => void;
   onToast: (msg: string, kind?: "ok" | "err") => void;
 }
 
@@ -49,9 +53,11 @@ export function DriveView({
   dedupfsExe,
   onMountTask,
   onMountsChanged,
+  onConfigUpdated,
   onToast,
 }: Props) {
   const [mountPoint, setMountPoint] = useState(store.mountPrefs.mountPoint || "Z:");
+  const [mode, setMode] = useState<MountMode>(() => modeOf(store.mountPrefs));
   const [mounting, setMounting] = useState(false);
   const [unmounting, setUnmounting] = useState(false);
   const [forceUnmountOffer, setForceUnmountOffer] = useState<{ pid: number; message: string } | null>(null);
@@ -81,6 +87,9 @@ export function DriveView({
 
   useEffect(() => {
     setMountPoint(store.mountPrefs.mountPoint || availableDriveLetters[0] || "Z:");
+  }, [store.id, store.mountPrefs.mountPoint]);
+
+  useEffect(() => {
     setRelPath("");
     setSearch("");
     setSummaries({});
@@ -171,7 +180,12 @@ export function DriveView({
     setMounting(true);
     setForceUnmountOffer(null);
     try {
-      const [summary] = await api.mountStore(store.id, mountPoint);
+      const point = mountPoint.trim();
+      if (mode !== store.mountPrefs.mountMode || point !== store.mountPrefs.mountPoint) {
+        const mountPrefs = { ...withMode(store.mountPrefs, mode), mountPoint: point };
+        onConfigUpdated(await api.updateStoreEntry({ storeId: store.id, mountPrefs }));
+      }
+      const [summary] = await api.mountStore(store.id, point);
       await onMountsChanged();
       onToast(`已挂载 ${mountPoint}（${summary}）`);
     } catch (e) {
@@ -247,12 +261,13 @@ export function DriveView({
                 ) : activeMount ? (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                    已挂载 · {activeMount.mount_point} · {activeMount.meta_mode === "resident" ? "常驻" : "SQLite"}
+                    已挂载 · {activeMount.mount_point}
+                    {activeMount.mount_mode && " · " + modeNames[activeMount.mount_mode]} · {activeMount.meta_mode === "resident" ? "常驻" : "SQLite"}
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600">
                     <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
-                    未挂载
+                    未挂载 · {store.mountPrefs.metaMode === "resident" ? "常驻" : "SQLite"}
                   </span>
                 )}
               </div>
@@ -304,38 +319,67 @@ export function DriveView({
               </>
             ) : (
               <>
-                <select
-                  value={mountPoint}
-                  onChange={(e) => setMountPoint(e.target.value)}
-                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono font-medium text-slate-800 max-w-[240px]"
-                  title="选择挂载点 / 盘符"
-                >
-                  {driveOptions.map((d) => (
-                    <option key={d} value={d}>
-                      {d}
-                    </option>
-                  ))}
-                </select>
-
-                <button
-                  onClick={handleMount}
-                  disabled={mounting || !winfspReady || !dedupfsExe}
-                  className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 disabled:opacity-50"
-                >
-                  {mounting ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Power className="w-3.5 h-3.5" />
-                  )}
-                  {mounting
-                    ? store.mountPrefs.metaMode === "resident" ? "正在加载索引…" : "挂载中..."
-                    : store.mountPrefs.metaMode === "resident" ? "常驻挂载" : "挂载虚拟盘"}
-                </button>
+                {mode === "manager" ? (
+                  <>
+                    <input
+                      aria-label="增强磁盘挂载点"
+                      list="manager-points"
+                      value={mountPoint}
+                      disabled={mounting}
+                      placeholder="空闲盘符或新目录"
+                      onChange={(e) => setMountPoint(e.target.value)}
+                      className="w-44 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                    />
+                    <datalist id="manager-points">
+                      {driveOptions.map((d) => <option key={d} value={d} />)}
+                    </datalist>
+                  </>
+                ) : (
+                  <select
+                    value={mountPoint}
+                    disabled={mounting}
+                    onChange={(e) => setMountPoint(e.target.value)}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono font-medium text-slate-800 max-w-[240px]"
+                    title="选择挂载点 / 盘符"
+                  >
+                    {driveOptions.map((d) => <option key={d} value={d}>{d}</option>)}
+                  </select>
+                )}
+                <div className="inline-flex items-stretch rounded-lg bg-blue-600 text-white text-xs font-medium">
+                  <button
+                    onClick={handleMount}
+                    disabled={mounting || !mountPoint.trim() || !winfspReady || !dedupfsExe}
+                    className="flex items-center gap-1.5 rounded-l-lg pl-3 pr-2.5 py-1.5 hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    {mounting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Power className="w-3.5 h-3.5" />}
+                    {mounting ? "挂载中…" : "挂载" + modeNames[mode]}
+                  </button>
+                  <div className="relative flex items-center px-2 rounded-r-lg border-l border-blue-400 hover:bg-blue-700 focus-within:ring-2 focus-within:ring-blue-300">
+                    <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                    <select
+                      aria-label="选择挂载方式"
+                      title="选择挂载方式"
+                      value={mode}
+                      onChange={(e) => setMode(e.target.value as MountMode)}
+                      disabled={mounting}
+                      className="absolute inset-0 h-full w-full cursor-pointer opacity-0 text-slate-900"
+                    >
+                      <option value="disk">本地磁盘</option>
+                      <option value="manager">增强本地磁盘（需 UAC）</option>
+                      <option value="net">网络磁盘</option>
+                    </select>
+                  </div>
+                </div>
               </>
             )}
           </div>
         </div>
 
+        {!activeMount && mode === "manager" && (
+          <p className="text-xs text-slate-600">
+            支持 Git LFS 和 pnpm。挂载时需要 UAC 授权，盘符全局可见。Node 项目请放在盘符子目录，或挂载到尚不存在的本地目录。
+          </p>
+        )}
         {activeMount?.responsive && forceUnmountOffer?.pid === activeMount.pid && (
           <div className="flex items-center justify-between gap-3 rounded-lg bg-amber-50 border border-amber-200 px-3.5 py-2 text-xs text-amber-800">
             <span className="truncate">仍有打开的文件，强制卸载可能丢失未保存的写入。{forceUnmountOffer.message}</span>

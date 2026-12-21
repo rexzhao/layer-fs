@@ -47,19 +47,21 @@ def serve(out, drive, exe):
         require(not r.returncode, (args, r.stderr[-400:]))
         return r.stdout
 
+    # Pre-F3 builds used the WinFsp device prefix as their only opt-in.
+    flags = ["--mount-manager"] if b"--mount-manager" in cli("--help") else []
     for tag in ("letter", "again", "folder", "crash", "recover", "perf0", "perf1", "perf2", "perf3"):
         if not wait_for(out / (tag + ".go"), 300):
             break
         folder = tag == "folder"
         root = out / "point" if folder else Path(drive + "\\")
-        mp = "\\\\.\\" + (str(root) if folder else drive)
+        mp = ("" if flags else "\\\\.\\") + (str(root) if folder else drive)
         store = out / ("drive-store" if tag in ("letter", "again", "crash", "recover") else tag + "-store")
         require(store.resolve(strict=True) == store and not json.loads(cli("mounts")), store)
         require(not os.path.lexists(root) if folder else free(drive), root)
 
         with (out / (tag + ".log")).open("wb") as log:
             child = subprocess.Popen([exe, "--store", store, "mount", "main", mp, "--dedup-interval",
-                                      "0", "--meta-mode", "resident"], stdout=log, stderr=log)
+                                      "0", "--meta-mode", "resident", *flags], stdout=log, stderr=log)
             def owned():
                 rows = json.loads(cli("mounts"))
                 if not rows:

@@ -3,11 +3,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MountMode {
+    Disk,
+    Manager,
+    Net,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MountPrefs {
     pub mount_point: String,
     pub net: bool,
+    #[serde(default)]
+    pub mount_mode: Option<MountMode>,
     pub unc_prefix: Option<String>,
     pub cache_mb: u64,
     pub dedup_interval_secs: u64,
@@ -17,11 +27,37 @@ pub struct MountPrefs {
     pub meta_mode: fs_dedup::resident::MetaMode,
 }
 
+impl MountPrefs {
+    pub fn options(&self) -> Result<fs_dedup::MountOptions, String> {
+        let prefix = self.unc_prefix.clone().filter(|s| !s.trim().is_empty());
+        let unc_point = self.mount_point.starts_with(r"\\") || self.mount_point.starts_with("//");
+        let net = match self.mount_mode {
+            Some(MountMode::Disk) if unc_point => return Err("本地磁盘不能使用 UNC 挂载点".into()),
+            Some(mode) => mode == MountMode::Net,
+            None => self.net || prefix.is_some() || unc_point,
+        };
+        let opts = fs_dedup::MountOptions {
+            meta_mode: self.meta_mode,
+            cache_bytes: (self.cache_mb as usize).saturating_mul(1024 * 1024),
+            dedup_interval_secs: self.dedup_interval_secs,
+            dedup_idle_secs: self.dedup_idle_secs,
+            info_timeout_ms: if self.fast_read { u32::MAX } else { 5000 },
+            post_cleanup_when_modified_only: false,
+            net,
+            mount_manager: self.mount_mode == Some(MountMode::Manager),
+            unc_prefix: if net { prefix } else { None },
+        };
+        opts.checked_point(Path::new(&self.mount_point)).map_err(|e| e.to_string())?;
+        Ok(opts)
+    }
+}
+
 impl Default for MountPrefs {
     fn default() -> Self {
         Self {
             mount_point: "Z:".to_owned(),
             net: true,
+            mount_mode: None,
             unc_prefix: None,
             cache_mb: 256,
             dedup_interval_secs: 60,
@@ -160,12 +196,47 @@ pub fn new_store_id() -> String {
 }
 
 #[test]
+fn enhanced_mount_preferences() {
+    let mut prefs = MountPrefs {
+        mount_point: r"F:\测试 数据\目录".into(),
+        net: false,
+        mount_mode: Some(MountMode::Manager),
+        ..Default::default()
+    };
+    let json = serde_json::to_value(&prefs).unwrap();
+    assert_eq!(json["mountMode"], "manager");
+    let opts = serde_json::from_value::<MountPrefs>(json).unwrap().options().unwrap();
+    assert!(opts.mount_manager && !opts.net && opts.unc_prefix.is_none());
+    prefs.unc_prefix = Some(r"\test\share".into());
+    assert!(prefs.options().unwrap().unc_prefix.is_none());
+    prefs.mount_mode = Some(MountMode::Disk);
+    assert!(!prefs.options().unwrap().net && prefs.options().unwrap().unc_prefix.is_none());
+    prefs.mount_mode = Some(MountMode::Net);
+    assert_eq!(prefs.options().unwrap().unc_prefix, prefs.unc_prefix);
+    prefs.mount_mode = None;
+    assert!(prefs.options().unwrap().net);
+    prefs.mount_mode = Some(MountMode::Manager);
+    prefs.mount_point = "relative".into();
+    assert!(prefs.options().is_err());
+    prefs.mount_point = r"\\test\share".into();
+    prefs.unc_prefix = None;
+    prefs.mount_mode = None;
+    assert!(prefs.options().unwrap().net);
+    prefs.mount_mode = Some(MountMode::Disk);
+    assert!(prefs.options().is_err());
+}
+
+#[test]
 fn mount_prefs_legacy_and_resident_roundtrip() {
     use fs_dedup::resident::MetaMode;
     let mut old = serde_json::to_value(MountPrefs::default()).unwrap();
     old.as_object_mut().unwrap().remove("metaMode");
+    old.as_object_mut().unwrap().remove("mountMode");
     let mut prefs: MountPrefs = serde_json::from_value(old).unwrap();
     assert_eq!(prefs.meta_mode, MetaMode::Sqlite);
+    assert!(prefs.net && prefs.mount_mode.is_none());
+    prefs.net = false;
+    assert!(!prefs.options().unwrap().mount_manager);
     prefs.meta_mode = MetaMode::Resident;
     let json = serde_json::to_value(&prefs).unwrap();
     assert_eq!(json["metaMode"], "resident");

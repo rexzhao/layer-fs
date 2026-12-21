@@ -26,6 +26,8 @@ pub struct MountOptions {
     /// When `true`, skips `FspFileSystemSetMountPoint` (for pure UNC `\\server\share` mounts or
     /// mounts exposed through a separate directory symbolic link).
     pub no_mount_point: bool,
+    /// Register a local mount through an elevated Mount Manager helper.
+    pub mount_manager: bool,
     /// When `true`, sets WinFsp `PostCleanupWhenModifiedOnly` so read-only `stat`/`open`/`close`
     /// operations skip the synchronous `IRP_MJ_CLEANUP` kernel↔user-mode IPC round trip.
     pub post_cleanup_when_modified_only: bool,
@@ -497,13 +499,16 @@ mod platform {
     /// pointer we treated as "size" was whatever came next on the stack. That is a write to an address nobody chose — the shape of the
     /// `0xc0000374` this hunt started from.
     unsafe extern "system" fn get_security_trampoline(
-        _file_system: *mut c_void,
+        file_system: *mut c_void,
         file_context: *mut c_void,
         descriptor_out: *mut c_void,
         descriptor_size_out: *mut usize,
     ) -> i32 {
         // SAFETY: WinFsp's contract for this callback.
-        unsafe { crate::callbacks::get_security(file_context, descriptor_out, descriptor_size_out) }
+        let Some(adapter) = crate::registry::mounts().get(file_system as usize) else {
+            return 0xc000_0022_u32 as i32;
+        };
+        unsafe { crate::callbacks::get_security_for_mount(adapter.private_descriptor(), file_context, descriptor_out, descriptor_size_out) }
     }
 
     /// `Write` — `winfsp.h:471-475`, slot **9**.
@@ -1038,6 +1043,13 @@ mod platform {
         options: &super::MountOptions,
         serve: impl FnOnce(&super::Mounted) -> Result<(), String>,
     ) -> Result<super::MountReport, LoadError> {
+        let private = if options.mount_manager {
+            Some(crate::manager::private_descriptor().map_err(|e| LoadError::LoadFailed {
+                path: mount_point.to_owned(), last_error: e.raw_os_error().unwrap_or(5) as u32,
+            })?)
+        } else {
+            None
+        };
         let file_info_timeout_ms = options.file_info_timeout_ms;
         let module_path = wide(library.as_os_str());
         // SAFETY: `module_path` is NUL-terminated and outlives the call.
@@ -1198,6 +1210,7 @@ mod platform {
                 },
             );
             mounted_adapter.resolver = resolver;
+            mounted_adapter.private_descriptor = private;
             if std::env::var("DEDUPFS_TRACE_IO").as_deref() == Ok("1") {
                 let address = resolve("FspFileSystemGetOperationContext").ok();
                 // SAFETY: from this dispatcher DLL, only used in its live callbacks.
@@ -1207,7 +1220,17 @@ mod platform {
             let key = file_system as usize;
             crate::registry::mounts().insert(key, std::sync::Arc::clone(&mounted_adapter));
 
-            let mount_status = if options.no_mount_point {
+            let mut registration = None;
+            let mount_status = if options.mount_manager {
+                // SAFETY: file_system is live from create through delete below.
+                match unsafe { crate::manager::Registration::start(file_system, mount_point) } {
+                    Ok(guard) => {
+                        registration = Some(guard);
+                        0
+                    }
+                    Err(e) => e.raw_os_error().unwrap_or(1),
+                }
+            } else if options.no_mount_point {
                 0
             } else {
                 let mount_path = wide(mount_point.as_os_str());
@@ -1221,7 +1244,7 @@ mod platform {
             let start_status = start(file_system, dispatcher_threads);
 
             // Observe **while mounted**: this is the only window in which the OS can see the file system.
-            let looked_like_a_mount = mount_status == 0
+            let looked_like_a_mount = mount_status == 0 && start_status == 0
                 && serve(&super::Mounted {
                     path: mount_point.to_path_buf(),
                     adapter: mounted_adapter,
@@ -1237,7 +1260,9 @@ mod platform {
                 0
             };
 
-            let unmount_status = if options.no_mount_point {
+            let unmount_status = if let Some(guard) = registration {
+                guard.detach()
+            } else if options.no_mount_point || options.mount_manager {
                 0
             } else if let Some(address) = remove_mount_address {
                 // SAFETY: `FspFileSystemRemoveMountPoint` cleanly detaches drive letters and directory mounts.

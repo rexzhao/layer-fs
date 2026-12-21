@@ -1149,11 +1149,20 @@ pub unsafe fn get_security(
     descriptor_out: *mut c_void,
     descriptor_size_out: *mut usize,
 ) -> i32 {
+    unsafe { get_security_for_mount(None, context, descriptor_out, descriptor_size_out) }
+}
+
+pub(crate) unsafe fn get_security_for_mount(
+    descriptor: Option<&[u8]>,
+    context: *const c_void,
+    descriptor_out: *mut c_void,
+    descriptor_size_out: *mut usize,
+) -> i32 {
     if context.is_null() {
         return OURS_INVALID_PARAMETER;
     }
     // SAFETY: the caller's contract covers both pointers; the same descriptor and the same in/out rule as the name door.
-    unsafe { write_descriptor(descriptor_out, descriptor_size_out) }
+    unsafe { write_descriptor(descriptor, descriptor_out, descriptor_size_out) }
 }
 
 /// How many times `ReadDirectory` was entered — the counter that separates "our callback ran and answered empty" from "the
@@ -2335,7 +2344,7 @@ pub unsafe fn get_security_by_name_shell(
         return OURS_OBJECT_NAME_NOT_FOUND;
     };
     // SAFETY: the caller's contract covers all three out-pointers.
-    unsafe { write_security_answer(attributes_out, descriptor_out, descriptor_size_out, &node) }
+    unsafe { write_security_answer(adapter.private_descriptor.as_deref(), attributes_out, descriptor_out, descriptor_size_out, &node) }
 }
 
 /// `STATUS_BUFFER_OVERFLOW` — "the buffer you gave me is too small; here is the size you need" (`ntstatus.h:1501`).
@@ -2381,44 +2390,36 @@ static VOLUME_DESCRIPTOR: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::ne
 
 #[cfg(windows)]
 fn volume_descriptor() -> &'static [u8] {
-    // **Disabled, deliberately, with the reading recorded.** Two-phase protocol and a real DACL were implemented (memfs/passthrough semantics: the size parameter
-    // is in/out, too small a buffer is `STATUS_BUFFER_OVERFLOW`) and the answer STILL refused the very first open with `Access denied (5)` — so the descriptor
-    // WinFsp wants is not the one SDDL produces here, and guessing again would cost another round. The empty answer is what this callback gave before the card,
-    // it does not deny access, and it is visibly not the fix: the volume-security card stays open until a mount-side reading shows what WinFsp passes in and what
-    // it does with what we hand back.
-    build_volume_descriptor()
+    VOLUME_DESCRIPTOR.get_or_init(|| descriptor_from_sddl(VOLUME_SDDL))
 }
 
 #[cfg(windows)]
-#[allow(dead_code)] // kept whole for the next attempt, see `volume_descriptor`
-fn build_volume_descriptor() -> &'static [u8] {
-    VOLUME_DESCRIPTOR.get_or_init(|| {
-        const SDDL_REVISION_1: u32 = 1;
-        let wide: Vec<u16> = VOLUME_SDDL
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut descriptor: *mut std::ffi::c_void = std::ptr::null_mut();
-        let mut size: u32 = 0;
-        // SAFETY: `wide` is NUL-terminated; both out-parameters point at locals.
-        let converted = unsafe {
-            security_api::ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                &mut size,
-            )
-        };
-        if converted == 0 || descriptor.is_null() || size == 0 {
-            return Vec::new();
-        }
-        // SAFETY: the API returned this pointer and this length; the bytes are copied before the buffer is released.
-        let bytes =
-            unsafe { std::slice::from_raw_parts(descriptor.cast::<u8>(), size as usize).to_vec() };
-        // SAFETY: the buffer came from the API above, which documents `LocalFree` as its release.
-        unsafe { security_api::LocalFree(descriptor) };
-        bytes
-    })
+pub(crate) fn descriptor_from_sddl(sddl: &str) -> Vec<u8> {
+    const SDDL_REVISION_1: u32 = 1;
+    let wide: Vec<u16> = sddl
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut descriptor: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut size: u32 = 0;
+    // SAFETY: `wide` is NUL-terminated; both out-parameters point at locals.
+    let converted = unsafe {
+        security_api::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            &mut size,
+        )
+    };
+    if converted == 0 || descriptor.is_null() || size == 0 {
+        return Vec::new();
+    }
+    // SAFETY: the API returned this pointer and this length; the bytes are copied before the buffer is released.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(descriptor.cast::<u8>(), size as usize).to_vec() };
+    // SAFETY: the buffer came from the API above, which documents `LocalFree` as its release.
+    unsafe { security_api::LocalFree(descriptor) };
+    bytes
 }
 
 #[cfg(not(windows))]
@@ -2439,12 +2440,12 @@ pub fn volume_descriptor_for_test() -> &'static [u8] {
 /// # Safety
 ///
 /// `descriptor_size_out` is either null or valid for read and write; `descriptor_out` is either null or valid for the size the caller passed in.
-unsafe fn write_descriptor(descriptor_out: *mut c_void, descriptor_size_out: *mut usize) -> i32 {
+unsafe fn write_descriptor(descriptor: Option<&[u8]>, descriptor_out: *mut c_void, descriptor_size_out: *mut usize) -> i32 {
     if descriptor_size_out.is_null() {
         // Only the attributes were asked for; nothing to answer here.
         return 0;
     }
-    let descriptor = volume_descriptor();
+    let descriptor = descriptor.unwrap_or_else(|| volume_descriptor());
     // SAFETY: non-null per the check above; it is an **in/out** parameter.
     let capacity = unsafe { std::ptr::read(descriptor_size_out) };
     if descriptor.len() > capacity {
@@ -2478,6 +2479,7 @@ unsafe fn write_descriptor(descriptor_out: *mut c_void, descriptor_size_out: *mu
 ///
 /// The three out-parameters may be null; `descriptor_out` is written only when the caller's size allows it.
 unsafe fn write_security_answer(
+    descriptor: Option<&[u8]>,
     attributes_out: *mut u32,
     descriptor_out: *mut c_void,
     descriptor_size_out: *mut usize,
@@ -2488,5 +2490,5 @@ unsafe fn write_security_answer(
         unsafe { std::ptr::write(attributes_out, node.attributes.0 & !crate::file_info::JUNCTION) };
     }
     // SAFETY: the caller's contract covers both pointers; `write_descriptor` implements the in/out rule the SDK samples use.
-    unsafe { write_descriptor(descriptor_out, descriptor_size_out) }
+    unsafe { write_descriptor(descriptor, descriptor_out, descriptor_size_out) }
 }

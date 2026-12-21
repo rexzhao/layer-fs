@@ -99,7 +99,7 @@ fn print_help() {
            dedupfs gc [--threshold 30]\n  \
            dedupfs fsck [--fix] [--verify-packs] [--verify-stats]\n  \
            dedupfs mounts  (active mounts and resident metadata statistics)\n  \
-           dedupfs mount [ws] <mount_point> [-d|--daemon] [--net] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--meta-mode sqlite|resident] [--fast-read]  (default ws: `main`)\n  \
+           dedupfs mount [ws] <mount_point> [-d|--daemon] [--net | --mount-manager] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--meta-mode sqlite|resident] [--fast-read]  (default ws: `main`)\n  \
            dedupfs umount <mount_point> [--force]"
     );
 }
@@ -968,6 +968,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 info_timeout_ms: 5000,
                 post_cleanup_when_modified_only: false,
                 net: false,
+                mount_manager: false,
                 unc_prefix: None,
             };
             let mut daemon = false;
@@ -977,6 +978,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 match args[i].as_str() {
                     "-d" | "--daemon" | "--detach" => {
                         daemon = true;
+                        i += 1;
+                    }
+                    "--mount-manager" => {
+                        opts.mount_manager = true;
                         i += 1;
                     }
                     "--net" => {
@@ -1041,10 +1046,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if pos.len() != 1 && pos.len() != 2 {
                 return Err(
-                    "usage: dedupfs [--store <dir>] mount [ws] <mount_point> [-d|--daemon] [--net] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--meta-mode sqlite|resident] [--fast-read] [--post-cleanup-modified-only]"
+                    "usage: dedupfs [--store <dir>] mount [ws] <mount_point> [-d|--daemon] [--net | --mount-manager] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--meta-mode sqlite|resident] [--fast-read] [--post-cleanup-modified-only]"
                         .into(),
                 );
             }
+            opts.checked_point(std::path::Path::new(pos.last().unwrap()))?;
             let store_dir = discover_store(explicit_store.as_deref())?;
             let (ws, mount_point) = if pos.len() == 1 {
                 let resolved = opts.ensure_workspace(&store_dir)?;
@@ -1103,6 +1109,8 @@ fn handle_import_interrupt(control: fs_dedup::ImportControl) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    fs_dedup::run_helper_if_requested();
     if let Err(err) = run() {
         eprintln!("dedupfs: {err}");
         std::process::exit(1);

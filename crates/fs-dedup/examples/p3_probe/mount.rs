@@ -58,6 +58,7 @@ pub fn run(root: &Path, point: &Path, mode: MetaMode) -> Result<()> {
     let opts = MountOptions {
         file_info_timeout_ms: if drive { 5000 } else { u32::MAX },
         unc_prefix: drive.then(|| format!(r"\dedupfs\p3_{}", std::process::id())),
+        mount_manager: false,
         no_mount_point: false,
         post_cleanup_when_modified_only: !drive,
     };

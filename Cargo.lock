@@ -919,6 +919,7 @@ dependencies = [
  "fs-semantics",
  "fs-windows",
  "fs-winfsp",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

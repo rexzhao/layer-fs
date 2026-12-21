@@ -99,7 +99,7 @@ dedupfs stats [--rebuild]
 dedupfs dedup [ws] [--idle 0]
 dedupfs gc [--threshold 30]
 dedupfs fsck [--fix] [--verify-packs] [--verify-stats]
-dedupfs mount [ws] <mount_point> [-d|--daemon] [--net] [--unc \\server\share]
+dedupfs mount [ws] <mount_point> [-d|--daemon] [--net | --mount-manager] [--unc \\server\share]
                [--cache 256M] [--dedup-interval 60] [--dedup-idle 30]
                [--meta-mode sqlite|resident]
                [--info-timeout 5000|infinite] [--fast-read] [--post-cleanup-modified-only]
@@ -163,24 +163,49 @@ outside the workspace. Review links before opening untrusted projects. Deleting
 a link leaves its target intact. `fsck` checks the stored link data without
 following targets, so dangling links are allowed.
 
-Prefer `--net` drive mounts for pnpm, SVN and imports from another mounted
-workspace. Windows can return error 1005 when these tools try to obtain the
-final DOS path on a local WinFsp volume. SVN client behavior also matters.
+Windows can return error 1005 when tools request the final DOS path on
+an ordinary WinFsp disk. For SVN and imports from another mounted workspace,
+try `--net`. SVN client behavior also matters.
 In local tests with SVN 1.14.0 on Windows, a committed file symlink checked
 out as a plain file containing `link <target>`. Committing a directory
 symlink or adding a junction failed. Keep shared directory links outside
 SVN version control.
 
-For CommonJS projects on a WinFsp disk drive, keep the entry script and
-its modules in a subdirectory such as `R:\app`. With Node.js 25.2.1 and
-WinFsp 2.2, relative `require()` from the drive root can report
-`MODULE_NOT_FOUND` even when direct reads succeed. A network-mode
-mount (`--net`) also passed the [root lookup test](docs/perf-results/p8-e44-e55a.md).
-
 The first writable open adds an `inode_reparse` table and triggers to v2.
 No pack rewrite or format migration is required. Once a store contains links,
 use link-aware clients for all writes. Older versions cannot preserve links
 during operations such as copying a workspace.
+
+### Choosing a Windows mount mode
+
+Use the arrow **to the right of the mount button** in the GUI to select
+本地磁盘 (Disk), 增强本地磁盘 (Mount Manager) or 网络磁盘 (Net). The button
+shows the selected action. Click it to save the choice for this store and
+start mounting. Existing settings keep their previous mode. A custom UNC
+prefix is used only in Net mode.
+
+For Git LFS and pnpm on a local volume, try Mount Manager with WinFsp 2.2.
+Use a free drive letter or a new directory under an existing, writable
+local parent. For example, to mount and later unmount a workspace:
+
+```powershell
+dedupfs --store F:\my-store mount main R: --mount-manager --daemon
+dedupfs umount R:
+```
+
+Use a normal path such as `R:` or `F:\work\new-directory`. Device paths,
+UNC paths, `--net` and `--unc` are incompatible with this mode. Start the
+GUI or CLI normally. Approve UAC for the same account and a trusted executable.
+Only the helper registering and removing the mount needs elevation. Drive
+letters are globally visible. The mounted files and control pipe grant
+access to the mounting account and SYSTEM. No v2 migration is needed.
+
+For CommonJS on either disk mode, keep the entry script and modules in a
+subdirectory such as `R:\app`. On Node.js 25.2.1 and WinFsp 2.2, relative
+`require()` at the drive root can report `MODULE_NOT_FOUND` even when
+direct reads succeed. A Mount Manager directory mount passed the
+[root lookup and pnpm tests](docs/perf-results/p8-f3.md). Net also passed
+the [root lookup test](docs/perf-results/p8-e44-e55a.md).
 
 ### Resident metadata on Windows (experimental)
 

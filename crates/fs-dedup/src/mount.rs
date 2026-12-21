@@ -7,6 +7,7 @@ use crate::error::{Error, Result};
 use crate::store::DedupStore;
 use fs_winfsp::abi::VolumeInfo;
 use fs_winfsp::loader::default_library;
+use fs_winfsp::manager::manager_point;
 use fs_winfsp::mounted::{mount_serving_with_options, MountOptions as WinFspMountOptions};
 use fs_winfsp::ops::DynOps;
 use std::fs;
@@ -36,15 +37,55 @@ pub struct MountOptions {
     /// — used by `git-lfs`, C++ `std::filesystem::relative`, Go `filepath.EvalSymlinks`, Rust
     /// `std::fs::canonicalize`, etc. — succeeds without `ERROR_UNRECOGNIZED_VOLUME` (1005).
     pub net: bool,
+    /// Register a local drive or directory with Windows Mount Manager.
+    pub mount_manager: bool,
     /// Explicit UNC prefix (e.g. `\dedupfs\BossLove_Client` or `\\dedupfs\BossLove_Client`). Implies `net = true`.
     pub unc_prefix: Option<String>,
 }
 
 impl MountOptions {
+    /// Keep the user-facing path as the registry, log and unmount key.
+    pub fn checked_point(&self, point: &Path) -> Result<PathBuf> {
+        let text = point.to_string_lossy().replace('/', "\\");
+        if text.starts_with(r"\\.\") || text.starts_with(r"\\?\") {
+            return Err(Error::Other("use a normal drive or directory with --mount-manager, not a device path".into()));
+        }
+        if !self.mount_manager {
+            return Ok(point.to_owned());
+        }
+        if self.net || self.unc_prefix.is_some() || is_unc_mount(point) {
+            return Err(Error::Other("--mount-manager cannot be combined with --net, --unc or a UNC path".into()));
+        }
+        manager_point(&text).map_err(Error::Other)
+    }
+
     /// An implicit workspace can require a write even before the daemon starts.
     pub fn ensure_workspace(&self, root: &Path) -> Result<String> {
         DedupStore::open_for_mount(root, self.cache_bytes, self.meta_mode == MetaMode::Resident)?
             .ensure_default_workspace()
+    }
+}
+
+#[cfg(test)]
+mod manager_tests {
+    use super::*;
+
+    #[test]
+    fn manager_accepts_only_local_paths() {
+        for name in ["", "R", "1:", "R:relative", r"R:\..\x", r"R:\a:b", r"R:\a.", r"\\host\share", r"\\.\R:"] {
+            assert!(manager_point(name).is_err(), "{name}");
+        }
+        for (raw, expected) in [(r"r:\", "R:"), (r"f:\测试 数据\盘\", r"F:\测试 数据\盘")] {
+            let point = manager_point(raw).unwrap();
+            assert_eq!(point, Path::new(expected));
+            assert_eq!(mount_key(&point), mount_key(Path::new(raw)));
+        }
+    }
+
+    #[test]
+    fn old_mount_records_do_not_guess_mode() {
+        let json = r#"{"pid":1,"store":"test","workspace":"main","mount_point":"R:","pipe_name":"test"}"#;
+        assert!(serde_json::from_str::<MountRecord>(json).unwrap().mount_mode.is_none());
     }
 }
 
@@ -112,6 +153,8 @@ fn default_unc_prefix(ws_name: &str, mount_point: &Path) -> String {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct MountRecord {
+    #[serde(default)]
+    mount_mode: Option<String>,
     #[serde(default)]
     metrics: bool,
     #[serde(default)]
@@ -217,6 +260,7 @@ pub struct RuntimeStats {
 /// Snapshot of a currently live `dedupfs mount` daemon discovered via its control pipe.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ActiveMountInfo {
+    pub mount_mode: Option<String>,
     pub meta_mode: MetaMode,
     pub resident: Option<ResidentStats>,
     pub responsive: bool,
@@ -297,6 +341,7 @@ pub fn list_active_mounts() -> Vec<ActiveMountInfo> {
         let (log_path, prev_log_path) =
             mount_log_paths(Path::new(&rec.store), Path::new(&rec.mount_point));
         out.push(ActiveMountInfo {
+            mount_mode: rec.mount_mode,
             responsive,
             runtime,
             meta_mode: rec.meta_mode,
@@ -627,6 +672,8 @@ pub fn spawn_daemon_mount_with_exe(
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const FILE_SHARE_ALL: u32 = 0x0000_0007;
 
+    let point = opts.checked_point(mount_point)?;
+    let mount_point = point.as_path();
     // Do not overwrite the record while the previous process is starting or stopping.
     let rec_path = record_path(mount_point);
     if let Ok(raw) = fs::read_to_string(&rec_path) {
@@ -704,6 +751,9 @@ pub fn spawn_daemon_mount_with_exe(
     if opts.net {
         cmd.arg("--net");
     }
+    if opts.mount_manager {
+        cmd.arg("--mount-manager");
+    }
     if opts.post_cleanup_when_modified_only {
         cmd.arg("--post-cleanup-modified-only");
     }
@@ -746,7 +796,7 @@ pub fn spawn_daemon_mount_with_exe(
         .map_err(|e| Error::Other(format!("spawn background mount process: {e}")))?;
     let child_pid = child.id();
 
-    let timeout = if opts.meta_mode == MetaMode::Resident { 300 } else { 30 };
+    let timeout = if opts.meta_mode == MetaMode::Resident || opts.mount_manager { 300 } else { 30 };
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
     loop {
         if let Ok(content) = fs::read_to_string(&ready_path) {
@@ -851,7 +901,8 @@ pub fn run_mount(
     opts: MountOptions,
 ) -> Result<()> {
     install_mount_panic_hook();
-    let res = run_mount_inner(store_dir, ws_name, mount_point, opts);
+    let res = opts.checked_point(mount_point)
+        .and_then(|point| run_mount_inner(store_dir, ws_name, &point, opts));
     if let Err(ref e) = res {
         write_ready_signal(&format!("ERR\n{e}\n"));
     }
@@ -886,7 +937,10 @@ fn run_mount_inner(
     // AND write the global mount record atomically while holding `pack.lock` (bounded 10s retry)
     // BEFORE opening the workspace backend or starting WinFsp. `_liveness_guard` stays held until
     // `run_mount` returns so there is zero startup or shutdown race window against `import`/`gc`.
+    let use_net = opts.net || opts.unc_prefix.is_some() || is_unc_mount(mount_point);
+    let mode = if opts.mount_manager { "manager" } else if use_net { "net" } else { "disk" };
     let record = MountRecord {
+        mount_mode: Some(mode.to_owned()),
         metrics: true,
         meta_mode: opts.meta_mode,
         pid: std::process::id(),
@@ -932,7 +986,6 @@ fn run_mount_inner(
     if std::env::var("DEDUPFS_PROFILE_IO").as_deref() == Ok("1") {
         fs_winfsp::profile::enable();
     }
-    let use_net = opts.net || opts.unc_prefix.is_some() || is_unc_mount(mount_point);
     let (winfsp_mount_point, winfsp_opts, symlink_target): (PathBuf, WinFspMountOptions, Option<PathBuf>) =
         if use_net {
             let prefix = if let Some(explicit) = opts.unc_prefix.as_deref() {
@@ -949,6 +1002,7 @@ fn run_mount_inner(
                     WinFspMountOptions {
                         file_info_timeout_ms: opts.info_timeout_ms,
                         unc_prefix: Some(prefix),
+                        mount_manager: false,
                         no_mount_point: false,
                         post_cleanup_when_modified_only: opts.post_cleanup_when_modified_only,
                     },
@@ -960,6 +1014,7 @@ fn run_mount_inner(
                     WinFspMountOptions {
                         file_info_timeout_ms: opts.info_timeout_ms,
                         unc_prefix: Some(prefix),
+                        mount_manager: false,
                         no_mount_point: true,
                         post_cleanup_when_modified_only: opts.post_cleanup_when_modified_only,
                     },
@@ -978,6 +1033,7 @@ fn run_mount_inner(
                     WinFspMountOptions {
                         file_info_timeout_ms: opts.info_timeout_ms,
                         unc_prefix: Some(prefix),
+                        mount_manager: false,
                         no_mount_point: true,
                         post_cleanup_when_modified_only: opts.post_cleanup_when_modified_only,
                     },
@@ -990,6 +1046,7 @@ fn run_mount_inner(
                 WinFspMountOptions {
                     file_info_timeout_ms: opts.info_timeout_ms,
                     unc_prefix: None,
+                    mount_manager: opts.mount_manager,
                     no_mount_point: false,
                     post_cleanup_when_modified_only: opts.post_cleanup_when_modified_only,
                 },
@@ -1083,7 +1140,7 @@ fn run_mount_inner(
                     opts.dedup_idle_secs,
                 )
             };
-            let mounted_banner = format!("{mounted_banner} meta={:?}", opts.meta_mode);
+            let mounted_banner = format!("{mounted_banner} meta={:?} mode={mode}", opts.meta_mode);
             eprintln!("{mounted_banner}");
 
             // M7: Shared atomic guard preventing pipe-triggered `dedup` and periodic background
@@ -1281,6 +1338,14 @@ fn run_mount_inner(
             report.create as u32
         )));
     }
+    if report.mount != 0 && opts.mount_manager {
+        let reason = if report.mount == 1223 {
+            "已取消 UAC 授权".to_owned()
+        } else {
+            std::io::Error::from_raw_os_error(report.mount).to_string()
+        };
+        return Err(Error::Other(format!("Mount Manager 注册失败 ({:#x}): {reason}", report.mount)));
+    }
     if report.mount != 0 {
         return Err(Error::Other(format!(
             "WinFsp FspFileSystemSetMountPoint failed with NTSTATUS 0x{:08x}",
@@ -1352,6 +1417,8 @@ pub(crate) mod win_pipe {
     use std::time::Instant;
 
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const PIPE_REJECT_REMOTE_CLIENTS: u32 = 8;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
     const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
     const PIPE_WAIT: u32 = 0x0000_0000;
     const PIPE_UNLIMITED_INSTANCES: u32 = 255;
@@ -1412,17 +1479,28 @@ pub(crate) mod win_pipe {
         Ok(())
     }
 
-    fn create_pipe_instance(wide: &[u16]) -> Option<fs::File> {
+    fn create_pipe_instance(wide: &[u16], descriptor: Option<&[u8]>, first: bool) -> Option<fs::File> {
+        #[repr(C)]
+        struct SecurityAttributes {
+            size: u32,
+            descriptor: *const c_void,
+            inherit: i32,
+        }
+        let security = descriptor.map(|bytes| SecurityAttributes {
+            size: std::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor: bytes.as_ptr().cast(),
+            inherit: 0,
+        });
         let raw = unsafe {
             CreateNamedPipeW(
                 wide.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_WAIT,
+                PIPE_ACCESS_DUPLEX | if first && security.is_some() { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 },
+                PIPE_TYPE_BYTE | PIPE_WAIT | if security.is_some() { PIPE_REJECT_REMOTE_CLIENTS } else { 0 },
                 PIPE_UNLIMITED_INSTANCES,
                 4096,
                 4096,
                 0,
-                std::ptr::null(),
+                security.as_ref().map_or(std::ptr::null(), |s| std::ptr::from_ref(s).cast()),
             )
         };
         if raw as isize == INVALID_HANDLE_VALUE || raw.is_null() {
@@ -1525,7 +1603,9 @@ pub(crate) mod win_pipe {
         while !stop_flag.load(Ordering::Relaxed) {
             reap_finished(&mut cp_handles);
 
-            let mut pipe_file = match next_pipe.take().or_else(|| create_pipe_instance(&wide)) {
+            let mut pipe_file = match next_pipe.take().or_else(|| {
+                create_pipe_instance(&wide, adapter.private_descriptor(), pipe_ready.is_some())
+            }) {
                 Some(f) => f,
                 None => {
                     std::thread::sleep(Duration::from_millis(100));
@@ -1543,7 +1623,7 @@ pub(crate) mod win_pipe {
             // back-to-back callers (such as `ping` immediately followed by `cp`) never see zero
             // pipe instances (`ERROR_FILE_NOT_FOUND`) or a single busy instance (`ERROR_PIPE_BUSY`).
             if !stop_flag.load(Ordering::Relaxed) {
-                next_pipe = create_pipe_instance(&wide);
+                next_pipe = create_pipe_instance(&wide, adapter.private_descriptor(), false);
             }
 
             if !connected {
@@ -1939,7 +2019,7 @@ pub(crate) mod win_pipe {
         fn control_never_accepts_partial_or_stalled_responses() {
             let name = format!(r"\\.\pipe\dedupfs-stalled-{}", std::process::id());
             let wide = std::ffi::OsStr::new(&name).encode_wide().chain([0]).collect::<Vec<_>>();
-            let mut server = create_pipe_instance(&wide).unwrap();
+            let mut server = create_pipe_instance(&wide, None, false).unwrap();
             let mut client = open_pipe(&name, Duration::ZERO).unwrap();
             server.write_all(b"OK unmounting").unwrap();
             let err = read_control_reply(&mut client, Duration::from_millis(30)).unwrap_err();
@@ -2225,7 +2305,7 @@ pub(crate) mod win_pipe {
             let server = std::thread::spawn(move || {
                 // First request (`ping`), then deliberately close the sole handle and sleep 25ms
                 // before recreating — guaranteeing the next client initially sees os error 2.
-                let mut first = create_pipe_instance(&wide).unwrap();
+                let mut first = create_pipe_instance(&wide, None, false).unwrap();
                 let _ = ready_tx.send(());
                 let raw = first.as_raw_handle();
                 assert!(
@@ -2239,7 +2319,7 @@ pub(crate) mod win_pipe {
 
                 std::thread::sleep(Duration::from_millis(25));
 
-                let mut second = create_pipe_instance(&wide).unwrap();
+                let mut second = create_pipe_instance(&wide, None, false).unwrap();
                 let raw = second.as_raw_handle();
                 assert!(
                     unsafe { ConnectNamedPipe(raw, std::ptr::null_mut()) } != 0

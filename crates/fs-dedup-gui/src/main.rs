@@ -61,6 +61,7 @@ fn run_daemon_mount_args(store_dir: Option<PathBuf>, args: &[String]) -> Result<
         info_timeout_ms: 5000,
         post_cleanup_when_modified_only: false,
         net: false,
+        mount_manager: false,
         unc_prefix: None,
     };
 
@@ -68,6 +69,10 @@ fn run_daemon_mount_args(store_dir: Option<PathBuf>, args: &[String]) -> Result<
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--mount-manager" => {
+                opts.mount_manager = true;
+                i += 1;
+            }
             "--net" => {
                 opts.net = true;
                 i += 1;
@@ -146,6 +151,8 @@ fn run_daemon_mount_args(store_dir: Option<PathBuf>, args: &[String]) -> Result<
 }
 
 fn main() {
+    #[cfg(windows)]
+    fs_dedup::run_helper_if_requested();
     if let Some(code) = try_run_daemon_mount() {
         std::process::exit(code);
     }

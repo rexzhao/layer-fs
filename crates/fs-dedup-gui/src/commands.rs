@@ -8,7 +8,7 @@ use fs_dedup::meta::is_hot_db_name;
 use fs_dedup::{
     list_active_mounts, request_umount, spawn_daemon_mount_with_exe, store_mount_logs,
     ActiveMountInfo, Codec, CopyOptions, DedupStore, DedupSummary, DedupWorkspaceBackend,
-    FsckSummary, GcSummary, ImportProgress, ImportSummary, MountOptions, StoreConfig, StoreDirEntry,
+    FsckSummary, GcSummary, ImportProgress, ImportSummary, StoreConfig, StoreDirEntry,
     StoreStats, SubtreeSummary, WorkspaceInfo, DEFAULT_PACK_TARGET_BYTES, DEFAULT_WORKSPACE,
     UNITY_IMPORT_EXCLUDE_PRESET, UNITY_NO_DEDUP_PRESET,
 };
@@ -354,6 +354,9 @@ pub fn update_store_entry(
     active_workspace: Option<String>,
     mount_prefs: Option<MountPrefs>,
 ) -> Result<AppConfig, String> {
+    if let Some(prefs) = &mount_prefs {
+        prefs.options()?;
+    }
     let mut cfg = state.config.lock().unwrap();
     let entry = cfg
         .stores
@@ -455,6 +458,7 @@ pub async fn mount_store(
     if let Some(fr) = fast_read {
         entry.mount_prefs.fast_read = fr;
     }
+    let opts = entry.mount_prefs.options()?;
     // Persist updated mount point / fast_read preference
     {
         let mut cfg = state.config.lock().unwrap();
@@ -467,16 +471,6 @@ pub async fn mount_store(
 
     tauri::async_runtime::spawn_blocking(move || {
         let p = &entry.mount_prefs;
-        let opts = MountOptions {
-            meta_mode: p.meta_mode,
-            cache_bytes: (p.cache_mb as usize).saturating_mul(1024 * 1024),
-            dedup_interval_secs: p.dedup_interval_secs,
-            dedup_idle_secs: p.dedup_idle_secs,
-            info_timeout_ms: if p.fast_read { u32::MAX } else { 5000 },
-            post_cleanup_when_modified_only: false,
-            net: p.net,
-            unc_prefix: p.unc_prefix.clone().filter(|s| !s.trim().is_empty()),
-        };
         let summary = spawn_daemon_mount_with_exe(
             &exe,
             Path::new(&entry.path),

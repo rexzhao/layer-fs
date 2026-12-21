@@ -3,6 +3,7 @@ export type StoreTab = "drive" | "storage" | "settings";
 export interface MountPrefs {
   mountPoint: string;
   net: boolean;
+  mountMode?: import("./mountMode").MountMode | null;
   uncPrefix: string | null;
   cacheMb: number;
   dedupIntervalSecs: number;
@@ -55,6 +56,7 @@ export interface RuntimeStats {
 }
 
 export interface ActiveMountInfo {
+  mount_mode?: import("./mountMode").MountMode | null;
   runtime: RuntimeStats | null;
   responsive: boolean;
   meta_mode: MountPrefs["metaMode"];

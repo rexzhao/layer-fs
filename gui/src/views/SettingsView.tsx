@@ -555,19 +555,11 @@ export function SettingsView({
                     使用 Windows 持久文件缓存。卸载前请保存并关闭正在使用的文件。
                   </p>
                 )}
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={mountPrefs.net}
-                    onChange={(e) => setMountPrefs({ ...mountPrefs, net: e.target.checked })}
-                  />
-                  启用 WinFsp.Net（<code className="font-mono">--net</code>，推荐兼容 git-lfs / canonicalize）
-                </label>
               </div>
 
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-slate-700">
-                  自定义 UNC 前缀（<code className="font-mono">--unc</code>，可选，例如 <code className="font-mono">\dedupfs\myshare</code>）
+                  网络磁盘的 UNC 前缀（<code className="font-mono">--unc</code>，可选，例如 <code className="font-mono">\dedupfs\myshare</code>）
                 </label>
                 <input
                   value={mountPrefs.uncPrefix ?? ""}

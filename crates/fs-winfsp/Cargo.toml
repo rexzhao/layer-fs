@@ -12,6 +12,13 @@ license.workspace = true
 fs-semantics.workspace = true
 fs-windows.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem",
+    "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Registry",
+    "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+
 [dev-dependencies]
 # The mock backend is part of the public test surface for P3-3b (which runs the same contract tests against the real
 # `fs-api` backend), so it is a dev-dependency of itself rather than `#[cfg(test)]` only.
