@@ -48,6 +48,8 @@ struct Event {
     context: usize,
     inode: u64,
     status: i32,
+    path_id: u64,
+    directory: bool,
 }
 
 #[derive(Default)]
@@ -94,11 +96,11 @@ impl Trace {
         };
         let mut out = std::io::stderr().lock();
         let _ = writeln!(out, "p8trace skipped={}", sample.skipped);
-        let _ = writeln!(out, "p8trace start_ns,ns,op,dispatcher,hint,kind,pid,access,share,disposition,options,context,inode,status");
+        let _ = writeln!(out, "p8trace start_ns,ns,op,dispatcher,hint,kind,pid,access,share,disposition,options,context,inode,status,path_id,directory");
         for e in &sample.events {
             let _ = writeln!(
                 out,
-                "p8trace {},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "p8trace {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 e.start_ns,
                 e.ns,
                 e.op,
@@ -112,7 +114,9 @@ impl Trace {
                 e.options & 0xffffff,
                 e.context,
                 e.inode,
-                e.status
+                e.status,
+                e.path_id,
+                u8::from(e.directory)
             );
         }
     }
@@ -159,15 +163,34 @@ pub(crate) unsafe fn begin<'a>(
     Some(Span { trace, event })
 }
 
+// SAFETY: same dispatcher contract as begin, plus a nullable, NUL-terminated
+// WinFsp file name. Do not scan or retain names when tracing is off.
+#[inline]
+pub(crate) unsafe fn begin_named<'a>(
+    adapter: Option<&'a crate::DynAdapter>,
+    op: &'static str,
+    name: *const u16,
+) -> Option<Span<'a>> {
+    let mut span = unsafe { begin(adapter, op) }?;
+    if !name.is_null() {
+        let len = unsafe { crate::boundary::utf16_len(name) };
+        let units = unsafe { std::slice::from_raw_parts(name, len) };
+        // Exact spelling, scoped to this mount's random key. No raw paths in the sample.
+        span.event.path_id = span.trace.hash.hash_one(units);
+    }
+    Some(span)
+}
+
 impl Span<'_> {
     // SAFETY: successful Open/Create must have initialized both outputs.
     pub(crate) unsafe fn finish_open(
-        self,
+        mut self,
         status: i32,
         context: *mut *mut c_void,
         info: *mut crate::abi::FileInfo,
     ) {
         if status == 0 {
+            self.event.directory = unsafe { (*info).file_attributes } & 0x10 != 0;
             unsafe { self.finish(status, *context, (*info).index_number) };
         } else {
             self.finish(status, std::ptr::null_mut(), 0);
@@ -198,6 +221,20 @@ mod tests {
         assert_eq!(offset_of!(Create, token), 40);
         assert_eq!(offset_of!(Create, desired), 48);
         assert_eq!(offset_of!(Create, share), 56);
+    }
+
+    #[test]
+    fn open_trace_distinguishes_directories_from_files() {
+        let trace = unsafe { Trace::new(None) };
+        for file_attributes in [0x11, 0x80] {
+            let mut info = crate::abi::FileInfo { file_attributes, ..Default::default() };
+            let mut context = std::ptr::null_mut();
+            let span = Span { trace: &trace, event: Event::default() };
+            unsafe { span.finish_open(0, &mut context, &mut info) };
+        }
+        let sample = trace.sample.lock().unwrap();
+        assert!(sample.events[0].directory);
+        assert!(!sample.events[1].directory);
     }
 
     #[test]

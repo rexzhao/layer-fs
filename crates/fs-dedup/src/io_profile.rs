@@ -24,6 +24,9 @@ pub(crate) static LOOSE_MKDIR: Counter = Counter::new();
 pub(crate) static LOOSE_MIGRATE: Counter = Counter::new();
 pub(crate) static LOOSE_WRITE: Counter = Counter::new();
 pub(crate) static LOOSE_CACHE: Counter = Counter::new();
+pub(crate) static LOOSE_INSERT_WAIT: Counter = Counter::new();
+pub(crate) static LOOSE_EVICT_WAIT: Counter = Counter::new();
+pub(crate) static LOOSE_CLOCK_EVICT: Counter = Counter::new();
 pub(crate) static LOOSE_HANDLE: Counter = Counter::new();
 pub(crate) static DIRTY_FLUSH: Counter = Counter::new();
 pub(crate) static READ_PLAN: Counter = Counter::new();
@@ -59,6 +62,9 @@ pub(crate) fn stages() -> std::collections::BTreeMap<String, [u64; 6]> {
         ("loose_migrate".to_owned(), LOOSE_MIGRATE.summary()),
         ("loose_write".to_owned(), LOOSE_WRITE.summary()),
         ("loose_cache".to_owned(), LOOSE_CACHE.summary()),
+        ("loose_insert_wait".to_owned(), LOOSE_INSERT_WAIT.summary()),
+        ("loose_evict_wait".to_owned(), LOOSE_EVICT_WAIT.summary()),
+        ("loose_clock_evict".to_owned(), LOOSE_CLOCK_EVICT.summary()),
         ("loose_handle".to_owned(), LOOSE_HANDLE.summary()),
         ("dirty_flush".to_owned(), DIRTY_FLUSH.summary()),
         ("read_plan".to_owned(), READ_PLAN.summary()),

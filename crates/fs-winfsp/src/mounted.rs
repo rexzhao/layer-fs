@@ -394,7 +394,7 @@ mod platform {
         let _timer = crate::profile::OPEN.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: inside a live dispatcher callback.
-        let span = unsafe { crate::trace::begin(adapter.as_deref(), "open") };
+        let span = unsafe { crate::trace::begin_named(adapter.as_deref(), "open", file_name) };
         // A cached write can complete in Windows before the Write callback runs.
         // Refuse writable opens, including DELETE_ON_CLOSE, at handle creation.
         const WRITE_DATA_APPEND_EA: u32 = 0x02 | 0x04 | 0x10;
@@ -444,7 +444,7 @@ mod platform {
         let _timer = crate::profile::CREATE.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: inside a live dispatcher callback.
-        let span = unsafe { crate::trace::begin(adapter.as_deref(), "create") };
+        let span = unsafe { crate::trace::begin_named(adapter.as_deref(), "create", file_name) };
         // SAFETY: WinFsp passes an `FSP_FSCTL_OPEN_FILE_INFO*` typed as `FSP_FSCTL_FILE_INFO*` (`winfsp.h:1500`).
         let status = unsafe {
             crate::callbacks::create_shell_open_info(
@@ -717,7 +717,7 @@ mod platform {
         let _timer = crate::profile::SECURITY_BY_NAME.start();
         let adapter = crate::registry::mounts().get(file_system as usize);
         // SAFETY: inside a live dispatcher callback.
-        let span = unsafe { crate::trace::begin(adapter.as_deref(), "security_by_name") };
+        let span = unsafe { crate::trace::begin_named(adapter.as_deref(), "security_by_name", file_name) };
         // SAFETY: WinFsp's contract for this callback.
         let status = unsafe {
             crate::callbacks::get_security_by_name_shell(

@@ -58,6 +58,8 @@ impl OverlayHandlePool {
                     self.order.push_back(cand);
                     continue;
                 }
+                // Includes dropping the pool's Arc under the lock, possibly the last handle.
+                let _eviction = io::LOOSE_CLOCK_EVICT.start();
                 self.handles.remove(&cand);
             }
         }
@@ -146,7 +148,9 @@ impl OverlayStore {
 
     /// Evicts any cached open loose file handle for `(ws_id, inode_id)`.
     pub fn evict_handle(&self, ws_id: u64, inode_id: u64) {
-        self.pool.lock().unwrap().evict((ws_id, inode_id));
+        io::LOOSE_EVICT_WAIT
+            .measure(|| self.pool.lock().unwrap())
+            .evict((ws_id, inode_id));
     }
 
     /// Registers a brand-new empty inode in the workspace staging slab with ZERO host NTFS
@@ -198,9 +202,8 @@ impl OverlayStore {
         }
         let _cache = io::LOOSE_CACHE.start();
         let arc = Arc::new(file);
-        self.pool
-            .lock()
-            .unwrap()
+        io::LOOSE_INSERT_WAIT
+            .measure(|| self.pool.lock().unwrap())
             .insert((ws_id, inode_id), Arc::clone(&arc));
         Ok(arc)
     }
