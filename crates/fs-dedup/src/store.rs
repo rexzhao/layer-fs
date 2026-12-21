@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+pub(crate) mod auto_gc;
+
 const INODE_LOCK_STRIPES: usize = 1024;
 const KNOWN_SHARDS: usize = 64;
 const META_CACHE_SHARDS: usize = 16;
@@ -535,6 +537,7 @@ pub struct DedupStore {
     inode_cache: Vec<InodeCacheShard>,
     pub(crate) resident: bool,
     pub(crate) link_format: bool,
+    pub(crate) gc_readers: Option<auto_gc::Readers>,
     _writer_guard: std::fs::File,
 }
 
@@ -571,15 +574,16 @@ impl DedupStore {
 
     /// Opens an existing dedup store with a custom decoded chunk cache size.
     pub fn open_with_cache(dir: impl AsRef<Path>, cache_bytes: usize) -> Result<Arc<Self>> {
-        Self::open_inner(dir, cache_bytes, false, false)
+        Self::open_inner(dir, cache_bytes, false, false, false)
     }
 
     pub(crate) fn open_for_mount(
         dir: impl AsRef<Path>,
         cache_bytes: usize,
         resident: bool,
+        auto_gc: bool,
     ) -> Result<Arc<Self>> {
-        Self::open_inner(dir, cache_bytes, resident, true)
+        Self::open_inner(dir, cache_bytes, resident, true, auto_gc)
     }
 
     fn open_inner(
@@ -587,18 +591,20 @@ impl DedupStore {
         cache_bytes: usize,
         resident: bool,
         mounting: bool,
+        auto_gc: bool,
     ) -> Result<Arc<Self>> {
         let root = crate::meta::normalize_local_path(
             &fs::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf()),
         );
         let config = Self::read_config(&root)?;
         let meta_path = root.join(crate::meta::META_FILE);
-        let mut guard = crate::meta::writer_guard(&root, resident)?;
+        let exclusive = resident || auto_gc;
+        let mut guard = crate::meta::writer_guard(&root, exclusive)?;
         let mut conn = crate::meta::open_guarded_connection(&meta_path)?;
         let link_format = crate::links::enabled(&conn)?;
         // A second mount would have an independent kernel lock & name cache.
         // Upgrade under an exclusive lease, rechecking the DB across the gap.
-        if mounting && link_format && !resident {
+        if mounting && link_format && !exclusive {
             drop(conn);
             drop(guard);
             guard = crate::meta::writer_guard(&root, true)?;
@@ -637,6 +643,7 @@ impl DedupStore {
             inode_cache,
             resident,
             link_format,
+            gc_readers: auto_gc.then(auto_gc::Readers::default),
             _writer_guard: guard,
         });
         if link_format {
@@ -1030,7 +1037,7 @@ impl DedupStore {
         record_json: &str,
     ) -> Result<MountLivenessGuard> {
         let _pack_guard = self.acquire_pack_lock_only_with_timeout(Duration::from_secs(10))?;
-        if self.resident && crate::mount::has_active_mount_lock(&self.root).is_some() {
+        if (self.resident || self.gc_readers.is_some()) && crate::mount::has_active_mount_lock(&self.root).is_some() {
             return Err(Error::Other("another mount is active".into()));
         }
         let mounts_dir = self.root.join("mounts");
@@ -1629,7 +1636,10 @@ impl DedupStore {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let meta_db_bytes = fs::metadata(meta_path).map_or(0, |m| m.len());
+        let (empty_packs, empty_pack_bytes) = auto_gc::estimate(conn)?;
         Ok(StoreStats {
+            empty_packs,
+            empty_pack_bytes,
             workspaces,
             total_files,
             total_logical_bytes: total_logical,
@@ -1882,6 +1892,7 @@ impl DedupStore {
         if len == 0 || offset >= inode.size || inode.manifest.is_empty() {
             return Ok(Vec::new());
         }
+        let _pin = self.gc_readers.as_ref().map(|r| r.pin());
         let entries = decode_manifest(&inode.manifest)?;
         let to_read = (inode.size - offset).min(len as u64) as usize;
         let mut out = Vec::with_capacity(to_read);

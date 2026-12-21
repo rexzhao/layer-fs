@@ -417,9 +417,9 @@ impl ReaderPool {
         file
     }
 
-    fn evict(&mut self, pack_id: u64) {
-        self.handles.remove(&pack_id);
+    fn evict(&mut self, pack_id: u64) -> Option<Arc<ParallelFile>> {
         self.order.retain(|&id| id != pack_id);
+        self.handles.remove(&pack_id)
     }
 }
 
@@ -966,12 +966,16 @@ impl PackStore {
 
     /// Evicts any cached open reader handle and deletes pack `pack_id` from disk.
     pub fn delete_pack_file(&self, pack_id: u64) -> Result<()> {
-        self.readers.write().unwrap().evict(pack_id);
-        let path = pack_path(&self.packs_dir, pack_id);
-        if path.exists() {
-            fs::remove_file(path)?;
+        match self.unlink_pack(pack_id) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result.map_err(Error::Io),
         }
-        Ok(())
+    }
+
+    pub(crate) fn unlink_pack(&self, pack_id: u64) -> std::io::Result<()> {
+        let removed = self.readers.write().unwrap().evict(pack_id);
+        drop(removed);
+        fs::remove_file(pack_path(&self.packs_dir, pack_id))
     }
 }
 

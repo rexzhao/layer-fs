@@ -152,6 +152,10 @@ export function StorageView({ store, activeMount, onMountTask, onMountsChanged, 
   const deadW = ((s?.pack_dead_bytes ?? 0) / segTotal) * 100;
   const ovW = ((s?.overlay_bytes ?? 0) / segTotal) * 100;
   const dbW = ((s?.meta_db_bytes ?? 0) / segTotal) * 100;
+  const autoGc = activeMount?.runtime?.maintenance.auto_gc;
+  const enabledNext = store.mountPrefs.autoGc ?? (store.mountPrefs.metaMode === "resident");
+  const autoStatus = !activeMount ? "未挂载" : !activeMount.runtime ? "状态未知"
+    : !autoGc ? "未启用" : autoGc.deferred ? "本轮延后" : "已启用";
 
   return (
     <div className="h-full overflow-auto p-6 space-y-6">
@@ -313,6 +317,31 @@ export function StorageView({ store, activeMount, onMountTask, onMountsChanged, 
         </>
       )}
 
+      <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 text-xs">
+        <div className="flex items-center gap-2">
+          <Trash2 className="w-4 h-4 text-emerald-600" />
+          <h2 className="text-sm font-semibold">自动空间回收</h2>
+          <span className="text-slate-600">{autoStatus}</span>
+          <span className="ml-auto text-slate-500">下次挂载{enabledNext ? "开启" : "关闭"} · 可在设置与规则中修改</span>
+        </div>
+        <div className="grid grid-cols-3 gap-3 text-slate-600">
+          <div>待回收（估算）
+            <p className="mt-1 font-mono text-slate-900">
+              {autoGc?.last_check
+                ? `${fmtBytes(autoGc.pending_bytes)} · ${autoGc.pending_packs} 个包`
+                : s ? `${fmtBytes(s.empty_pack_bytes)} · ${s.empty_packs} 个包（上次统计）` : "等待检查或刷新统计"}
+            </p>
+          </div>
+          <div>本次挂载已回收
+            <p className="mt-1 font-mono text-slate-900">{autoGc ? `${fmtBytes(autoGc.reclaimed_bytes)} · ${autoGc.deleted_packs} 个包` : "—"}</p>
+          </div>
+          <div>最近检查
+            <p className="mt-1 font-mono text-slate-900">{autoGc?.last_check ? new Date(autoGc.last_check * 1000).toLocaleString("zh-CN", { hour12: false }) : "—"}</p>
+          </div>
+        </div>
+        <p className="text-slate-500">每分钟检查一次。连续两次确认包已完全废弃且旧读取结束后，每轮最多回收 4 个包、合计 512 MiB。</p>
+      </section>
+
       {/* 3 Maintenance Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {/* Card 1: Dedup */}
@@ -364,7 +393,7 @@ export function StorageView({ store, activeMount, onMountTask, onMountsChanged, 
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 font-semibold text-slate-900">
                 <Trash2 className="w-4 h-4 text-rose-600" />
-                空间回收 (GC)
+                深度空间整理 (GC)
               </div>
               {activeMount && (
                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-700">
@@ -373,7 +402,7 @@ export function StorageView({ store, activeMount, onMountTask, onMountsChanged, 
               )}
             </div>
             <p className="text-xs text-slate-500">
-              删除空 Pack 并压缩重写死字节比例超过阈值的 Pack，真实释放磁盘空间。
+              离线删除空包，重写死字节占比达到阈值的包，并清理遗留的孤立包。
             </p>
             <div className="pt-1 space-y-1">
               <div className="flex justify-between text-xs text-slate-600">
@@ -394,6 +423,9 @@ export function StorageView({ store, activeMount, onMountTask, onMountsChanged, 
               <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-2.5 text-xs font-mono text-emerald-800">
                 删除空包 {gcRes.deleted_empty_packs} · 压缩 {gcRes.compacted_packs} · 回收{" "}
                 {fmtBytes(gcRes.reclaimed_disk_bytes)}
+                {gcRes.skipped_corrupt_packs > 0 && (
+                  <p className="text-amber-700">跳过 {gcRes.skipped_corrupt_packs} 个损坏的包，请校验完整性。</p>
+                )}
               </div>
             )}
           </div>
@@ -404,7 +436,7 @@ export function StorageView({ store, activeMount, onMountTask, onMountsChanged, 
               className="w-full flex items-center justify-center gap-1.5 py-2 rounded-lg bg-amber-600 text-white text-xs font-medium hover:bg-amber-700 disabled:opacity-50"
             >
               {gcBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              {gcBusy ? "处理中..." : `卸载 ${activeMount.mount_point} 并执行 GC`}
+              {gcBusy ? "处理中..." : `卸载 ${activeMount.mount_point} 并深度整理`}
             </button>
           ) : (
             <button
@@ -413,7 +445,7 @@ export function StorageView({ store, activeMount, onMountTask, onMountsChanged, 
               className="w-full flex items-center justify-center gap-1.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 disabled:opacity-50"
             >
               {gcBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              {gcBusy ? "GC 压缩中..." : "执行空间回收"}
+              {gcBusy ? "深度整理中..." : "执行深度整理"}
             </button>
           )}
         </div>

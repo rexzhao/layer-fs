@@ -155,6 +155,8 @@ pub struct StoreStats {
     pub pack_count: u64,
     pub pack_disk_bytes: u64,
     pub pack_dead_bytes: u64,
+    pub empty_packs: u64,
+    pub empty_pack_bytes: u64,
     pub meta_db_bytes: u64,
 }
 
@@ -522,7 +524,7 @@ pub(crate) fn writer_guard(root: &Path, resident: bool) -> Result<std::fs::File>
         return Err(Error::InvalidInput("resident mounts require Windows".into()));
     }
     let guard = options.open(root.join("writers.guard")).map_err(|e| {
-        Error::Other(format!("cannot acquire store writer guard ({e}), resident mode and hard links require exclusive access"))
+        Error::Other(format!("cannot acquire store writer guard ({e}), resident mode, auto GC and hard links require exclusive access"))
     })?;
     if resident {
         if let Some(mp) = crate::mount::has_active_mount_lock(root) {

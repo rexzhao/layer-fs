@@ -81,7 +81,7 @@ pub fn edit(
     dest: Option<&str>,
     upgrade: bool,
 ) -> Result<()> {
-    let store = DedupStore::open_for_mount(root, 0, true)?;
+    let store = DedupStore::open_for_mount(root, 0, true, false)?;
     let mut db = store.lock_meta();
     let tx = meta::begin_write_tx(&mut db)?;
     let ws = meta::find_workspace_id(&tx, workspace)?;
@@ -139,7 +139,7 @@ pub fn edit(
 
 /// Restore v2 compatibility only when no workspace requires revision 3.
 pub fn downgrade(root: &Path) -> Result<()> {
-    let store = DedupStore::open_for_mount(root, 0, true)?;
+    let store = DedupStore::open_for_mount(root, 0, true, false)?;
     let mut db = store.lock_meta();
     let tx = meta::begin_write_tx(&mut db)?;
     if enabled(&tx)? {

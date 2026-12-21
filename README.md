@@ -106,7 +106,7 @@ dedupfs gc [--threshold 30]
 dedupfs fsck [--fix] [--verify-packs] [--verify-stats]
 dedupfs mount [ws] <mount_point> [-d|--daemon] [--net | --mount-manager] [--unc \\server\share]
                [--cache 256M] [--dedup-interval 60] [--dedup-idle 30]
-               [--meta-mode sqlite|resident]
+               [--meta-mode sqlite|resident] [--auto-gc | --no-auto-gc]
                [--info-timeout 5000|infinite] [--fast-read] [--post-cleanup-modified-only]
 dedupfs mounts
 dedupfs umount <mount_point> [--force]
@@ -211,6 +211,25 @@ subdirectory such as `R:\app`. On Node.js 25.2.1 and WinFsp 2.2, relative
 direct reads succeed. A Mount Manager directory mount passed the
 [root lookup and pnpm tests](docs/perf-results/p8-f3.md). Net also passed
 the [root lookup test](docs/perf-results/p8-e44-e55a.md).
+
+### Online empty-pack collection (Windows)
+
+Resident mounts enable automatic collection by default. SQLite mounts keep it
+off by default so multiple workspaces can still be mounted. Use `--auto-gc` or
+`--no-auto-gc` to override the default. Enabling collection requires exclusive
+writer access to the entire store. In the GUI, change **自动回收空 Pack** in
+advanced mount settings for the next mount. This uses the existing v2 format.
+
+Every 60 seconds the mount checks pack metadata, even with `--dedup-interval 0`.
+Only sealed, fully accounted packs with no chunk rows qualify. The highest pack
+ID is retained to prevent ID reuse. After two matching checks and completion of
+earlier reads, a batch can remove up to four packs totaling at most 512 MiB.
+Busy mounts may defer a check. `dedupfs stats` estimates eligible space.
+`dedupfs mounts` reports pending and reclaimed bytes for the current session
+under `runtime.maintenance.auto_gc`.
+
+For partially live packs, oversized packs or orphan files left by interrupted
+deletion, unmount and use `dedupfs gc`. See the [P9 validation report](docs/perf-results/p9.md).
 
 ### Resident metadata on Windows (experimental)
 

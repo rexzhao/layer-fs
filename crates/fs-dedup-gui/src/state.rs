@@ -24,6 +24,8 @@ pub struct MountPrefs {
     pub dedup_idle_secs: u64,
     pub fast_read: bool,
     #[serde(default)]
+    pub auto_gc: Option<bool>,
+    #[serde(default)]
     pub meta_mode: fs_dedup::resident::MetaMode,
 }
 
@@ -38,6 +40,7 @@ impl MountPrefs {
         };
         let opts = fs_dedup::MountOptions {
             meta_mode: self.meta_mode,
+            auto_gc: self.auto_gc,
             cache_bytes: (self.cache_mb as usize).saturating_mul(1024 * 1024),
             dedup_interval_secs: self.dedup_interval_secs,
             dedup_idle_secs: self.dedup_idle_secs,
@@ -63,6 +66,7 @@ impl Default for MountPrefs {
             dedup_interval_secs: 60,
             dedup_idle_secs: 30,
             fast_read: false,
+            auto_gc: None,
             meta_mode: Default::default(),
         }
     }
@@ -228,13 +232,17 @@ fn mount_prefs_legacy_and_resident_roundtrip() {
     let mut old = serde_json::to_value(MountPrefs::default()).unwrap();
     old.as_object_mut().unwrap().remove("metaMode");
     old.as_object_mut().unwrap().remove("mountMode");
+    old.as_object_mut().unwrap().remove("autoGc");
     let mut prefs: MountPrefs = serde_json::from_value(old).unwrap();
     assert_eq!(prefs.meta_mode, MetaMode::Sqlite);
     assert!(prefs.net && prefs.mount_mode.is_none());
+    assert_eq!(prefs.options().unwrap().auto_gc, None);
+    prefs.auto_gc = Some(false);
     prefs.net = false;
     assert!(!prefs.options().unwrap().mount_manager);
     prefs.meta_mode = MetaMode::Resident;
     let json = serde_json::to_value(&prefs).unwrap();
     assert_eq!(json["metaMode"], "resident");
+    assert_eq!(json["autoGc"], false);
     assert_eq!(serde_json::from_value::<MountPrefs>(json).unwrap().meta_mode, MetaMode::Resident);
 }

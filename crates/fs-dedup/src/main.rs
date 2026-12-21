@@ -99,7 +99,7 @@ fn print_help() {
            dedupfs gc [--threshold 30]\n  \
            dedupfs fsck [--fix] [--verify-packs] [--verify-stats]\n  \
            dedupfs mounts  (active mounts and resident metadata statistics)\n  \
-           dedupfs mount [ws] <mount_point> [-d|--daemon] [--net | --mount-manager] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--meta-mode sqlite|resident] [--fast-read]  (default ws: `main`)\n  \
+           dedupfs mount [ws] <mount_point> [-d|--daemon] [--auto-gc | --no-auto-gc] [--net | --mount-manager] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--meta-mode sqlite|resident] [--fast-read]  (default ws: `main`)\n  \
            dedupfs umount <mount_point> [--force]"
     );
 }
@@ -813,6 +813,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 fmt_bytes(s.pack_dead_bytes)
             );
             println!(
+                "online GC      : {} empty packs ({} eligible)",
+                s.empty_packs, fmt_bytes(s.empty_pack_bytes)
+            );
+            println!(
                 "overlay files  : {} files ({})",
                 s.overlay_files,
                 fmt_bytes(s.overlay_bytes)
@@ -968,6 +972,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 info_timeout_ms: 5000,
                 post_cleanup_when_modified_only: false,
                 net: false,
+                auto_gc: None,
                 mount_manager: false,
                 unc_prefix: None,
             };
@@ -978,6 +983,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 match args[i].as_str() {
                     "-d" | "--daemon" | "--detach" => {
                         daemon = true;
+                        i += 1;
+                    }
+                    "--auto-gc" | "--no-auto-gc" => {
+                        opts.auto_gc = Some(args[i] == "--auto-gc");
                         i += 1;
                     }
                     "--mount-manager" => {
@@ -1046,7 +1055,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if pos.len() != 1 && pos.len() != 2 {
                 return Err(
-                    "usage: dedupfs [--store <dir>] mount [ws] <mount_point> [-d|--daemon] [--net | --mount-manager] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--meta-mode sqlite|resident] [--fast-read] [--post-cleanup-modified-only]"
+                    "usage: dedupfs [--store <dir>] mount [ws] <mount_point> [-d|--daemon] [--auto-gc | --no-auto-gc] [--net | --mount-manager] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--meta-mode sqlite|resident] [--fast-read] [--post-cleanup-modified-only]"
                         .into(),
                 );
             }

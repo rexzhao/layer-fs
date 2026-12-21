@@ -9,6 +9,7 @@ export interface MountPrefs {
   dedupIntervalSecs: number;
   dedupIdleSecs: number;
   fastRead: boolean;
+  autoGc?: boolean | null;
   metaMode: "sqlite" | "resident";
 }
 
@@ -47,6 +48,14 @@ export interface RuntimeStats {
   checkpoint_pending: boolean;
   dedup_running: boolean;
   maintenance: {
+    auto_gc?: {
+      last_check: number | null;
+      pending_packs: number;
+      pending_bytes: number;
+      deleted_packs: number;
+      reclaimed_bytes: number;
+      deferred: boolean;
+    } | null;
     flush: [number, boolean] | null;
     checkpoint: [number, boolean] | null;
     dedup: [number, number, DedupSummary | null] | null;
@@ -116,6 +125,8 @@ export interface StoreStats {
   pack_count: number;
   pack_disk_bytes: number;
   pack_dead_bytes: number;
+  empty_packs: number;
+  empty_pack_bytes: number;
   meta_db_bytes: number;
 }
 

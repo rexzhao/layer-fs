@@ -62,6 +62,7 @@ fn run_daemon_mount_args(store_dir: Option<PathBuf>, args: &[String]) -> Result<
         info_timeout_ms: 5000,
         post_cleanup_when_modified_only: false,
         net: false,
+        auto_gc: None,
         mount_manager: false,
         unc_prefix: None,
     };
@@ -70,6 +71,10 @@ fn run_daemon_mount_args(store_dir: Option<PathBuf>, args: &[String]) -> Result<
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--auto-gc" | "--no-auto-gc" => {
+                opts.auto_gc = Some(args[i] == "--auto-gc");
+                i += 1;
+            }
             "--mount-manager" => {
                 opts.mount_manager = true;
                 i += 1;

@@ -622,7 +622,7 @@ impl DedupWorkspaceBackend {
 
     /// Open an exclusively owned store and load this workspace after crash recovery.
     pub fn open_resident(root: &std::path::Path, ws: &str, cache: usize) -> crate::Result<Self> {
-        Self::open_mounted(DedupStore::open_for_mount(root, cache, true)?, ws)
+        Self::open_mounted(DedupStore::open_for_mount(root, cache, true, false)?, ws)
     }
 
     // Only sizes buffered in metadata, not outstanding physical device writes.
@@ -1217,6 +1217,7 @@ impl DedupWorkspaceBackend {
             .map_err(map_err)?;
         let limit = max_bytes.unwrap_or(inode.size).min(inode.size);
         if limit > 0 && !inode.manifest.is_empty() {
+            let _pin = self.store.gc_readers.as_ref().map(|r| r.pin());
             let ro_conn = self.ro_pool.get()?;
             let entries = crate::meta::decode_manifest(&inode.manifest).map_err(map_err)?;
             let mut copied = 0u64;
@@ -2108,6 +2109,7 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             return Ok(0);
         }
 
+        let _pin = self.store.gc_readers.as_ref().map(|r| r.pin());
         // Phase 1: Resolve inode metadata and (if chunk-backed) overlapping chunk locations
         // using the concurrent RO SQLite pool + RAM caches + O(log N) binary search.
         // Release ALL DB & inode locks BEFORE any `.pack` disk read or Zstd/LZ4 decompression!

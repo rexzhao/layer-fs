@@ -21,6 +21,7 @@ use std::time::Duration;
 #[derive(Clone, Debug)]
 pub struct MountOptions {
     pub meta_mode: MetaMode,
+    pub auto_gc: Option<bool>,
     pub cache_bytes: usize,
     /// Seconds between background cold-file dedup sweeps (`0` disables background dedup).
     pub dedup_interval_secs: u64,
@@ -44,6 +45,10 @@ pub struct MountOptions {
 }
 
 impl MountOptions {
+    fn auto_gc_enabled(&self) -> bool {
+        self.auto_gc.unwrap_or(self.meta_mode == MetaMode::Resident)
+    }
+
     /// Keep the user-facing path as the registry, log and unmount key.
     pub fn checked_point(&self, point: &Path) -> Result<PathBuf> {
         let text = point.to_string_lossy().replace('/', "\\");
@@ -61,7 +66,7 @@ impl MountOptions {
 
     /// An implicit workspace can require a write even before the daemon starts.
     pub fn ensure_workspace(&self, root: &Path) -> Result<String> {
-        DedupStore::open_for_mount(root, self.cache_bytes, self.meta_mode == MetaMode::Resident)?
+        DedupStore::open_for_mount(root, self.cache_bytes, self.meta_mode == MetaMode::Resident, self.auto_gc_enabled())?
             .ensure_default_workspace()
     }
 }
@@ -178,6 +183,8 @@ impl MountRecord {
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Maintenance {
+    #[serde(default)]
+    pub auto_gc: Option<crate::store::auto_gc::AutoGcStats>,
     pub flush: Option<(i64, bool)>,
     pub checkpoint: Option<(i64, bool)>,
     pub dedup: Option<(i64, u64, Option<crate::store::DedupSummary>)>,
@@ -748,6 +755,9 @@ pub fn spawn_daemon_mount_with_exe(
     if opts.meta_mode == MetaMode::Resident {
         cmd.arg("--meta-mode").arg("resident");
     }
+    if let Some(enabled) = opts.auto_gc {
+        cmd.arg(if enabled { "--auto-gc" } else { "--no-auto-gc" });
+    }
     if opts.net {
         cmd.arg("--net");
     }
@@ -916,7 +926,7 @@ fn run_mount_inner(
     opts: MountOptions,
 ) -> Result<()> {
     let store = DedupStore::open_for_mount(
-        store_dir, opts.cache_bytes, opts.meta_mode == MetaMode::Resident,
+        store_dir, opts.cache_bytes, opts.meta_mode == MetaMode::Resident, opts.auto_gc_enabled(),
     )?;
     let mut opts = opts;
     if store.link_format {
@@ -1198,7 +1208,11 @@ fn run_mount_inner(
             };
 
             // Spawn separate background cold-file deduplication thread when enabled.
-            let dedup_handle = if opts.dedup_interval_secs > 0 {
+            let mut collector = store.gc_readers.as_ref().map(|_| crate::store::auto_gc::Collector::default());
+            if collector.is_some() {
+                pipe_backend.maintenance.lock().unwrap().auto_gc = Some(Default::default());
+            }
+            let dedup_handle = if opts.dedup_interval_secs > 0 || collector.is_some() {
                 let d_store = Arc::clone(&store);
                 let d_adapter = Arc::clone(&adapter);
                 let monitor = Arc::clone(&pipe_backend);
@@ -1210,20 +1224,40 @@ fn run_mount_inner(
                 let idle = opts.dedup_idle_secs;
                 Some(std::thread::spawn(move || {
                     let (lock, cvar) = &*d_stop;
+                    let gc_interval = Duration::from_secs(60);
+                    let mut last_gc = std::time::Instant::now();
+                    let mut last_dedup = last_gc;
                     loop {
                         let guard = lock.lock().unwrap();
                         if *guard {
                             break;
                         }
-                        let (guard, _) = cvar.wait_timeout(guard, dedup_interval).unwrap();
+                        let since_dedup = if dedup_interval.is_zero() { Duration::MAX }
+                            else { dedup_interval.saturating_sub(last_dedup.elapsed()) };
+                        let since_gc = if collector.is_some() { gc_interval.saturating_sub(last_gc.elapsed()) }
+                            else { Duration::MAX };
+                        let (guard, _) = cvar.wait_timeout(guard, since_gc.min(since_dedup)).unwrap();
                         if *guard {
                             break;
                         }
                         drop(guard);
 
+                        let gc_due = collector.is_some() && last_gc.elapsed() >= gc_interval;
+                        let dedup_due = !dedup_interval.is_zero() && last_dedup.elapsed() >= dedup_interval;
+                        if gc_due { last_gc = std::time::Instant::now(); }
+                        if dedup_due { last_dedup = std::time::Instant::now(); }
                         let Some(_dedup_guard) = DedupBusyGuard::try_acquire(&d_busy) else {
                             continue;
                         };
+                        if let Some(gc) = collector.as_mut().filter(|_| gc_due) {
+                            let result = gc.tick(&d_store, &d_stop_flag);
+                            let mut stats = monitor.maintenance.lock().unwrap();
+                            stats.record("auto_gc", result.as_ref().err().map(|e| e as _));
+                            stats.auto_gc = Some(gc.stats.clone());
+                        }
+                        if !dedup_due || d_stop_flag.load(Ordering::Relaxed) {
+                            continue;
+                        }
                         let start = std::time::Instant::now();
                         let result = d_store.dedup_mounted(&d_ws, idle, |w, inode| {
                             d_stop_flag.load(Ordering::Relaxed)
@@ -1231,6 +1265,7 @@ fn run_mount_inner(
                                     && (d_adapter.has_open_handles(inode)
                                         || d_adapter.backend().is_file_dirty(inode)))
                         });
+                        last_dedup = std::time::Instant::now();
                         monitor.maintenance.lock().unwrap().record_dedup(start, &result);
                         match result {
                             Ok(sum) => {

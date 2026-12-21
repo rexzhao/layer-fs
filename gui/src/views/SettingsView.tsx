@@ -552,6 +552,20 @@ export function SettingsView({
                 </div>
               </div>
 
+              <div className="space-y-1 text-xs text-slate-700">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={mountPrefs.autoGc ?? (mountPrefs.metaMode === "resident")}
+                    onChange={(e) => setMountPrefs({ ...mountPrefs, autoGc: e.target.checked })}
+                  />
+                  自动回收空 Pack
+                </label>
+                <p className="pl-6 text-slate-500">
+                  每分钟检查一次，仅删除完全废弃的包。启用后独占存储库写入，不能同时挂载其他工作区。下次挂载生效。
+                </p>
+              </div>
+
               <div className="space-y-2 text-xs text-slate-700">
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input
