@@ -29,8 +29,8 @@ pub struct MountOptions {
     /// delayed cache writes do not outlive deleted temp files; use `u32::MAX` (`infinite`) / `--fast-read`
     /// for read-heavy mounts to enable persistent NTOS Cache Manager caching).
     pub info_timeout_ms: u32,
-    /// When `true`, enables WinFsp `PostCleanupWhenModifiedOnly` to eliminate synchronous
-    /// `IRP_MJ_CLEANUP` user-mode round trips on read-only handles (ideal for read-heavy / pack mounts).
+    /// Explicit opt-in only. Fast read needs Cleanup on read-only handles so cached
+    /// file objects waiting for Close do not count as active users during unmount.
     pub post_cleanup_when_modified_only: bool,
     /// Mount via `WinFsp.Net` (UNC/MUP provider) so Win32 `GetFinalPathNameByHandleW(VOLUME_NAME_DOS)`
     /// — used by `git-lfs`, C++ `std::filesystem::relative`, Go `filepath.EvalSymlinks`, Rust
@@ -1209,6 +1209,7 @@ fn run_mount_inner(
                 let p_stop = Arc::clone(&stop_pair);
                 let p_flag = Arc::clone(&stop_flag);
                 let p_busy = Arc::clone(&dedup_in_progress);
+                let cached_root = (opts.info_timeout_ms == u32::MAX).then_some(mp_clone);
                 let handle = std::thread::spawn(move || {
                     win_pipe::serve_pipe(
                         &p_name,
@@ -1220,6 +1221,7 @@ fn run_mount_inner(
                         &p_stop,
                         &p_flag,
                         &p_busy,
+                        cached_root.as_deref(),
                         Some(tx),
                     );
                 });
@@ -1452,6 +1454,50 @@ pub(crate) mod win_pipe {
         }
     }
 
+    fn prepare_unmount(
+        adapter: &fs_winfsp::DynAdapter,
+        cached_root: Option<&Path>,
+        force: bool,
+    ) -> std::result::Result<(), String> {
+        use fs_winfsp::admission::{Quiesce, QuiesceKind};
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let busy = |n| format!("{n} open file handle(s); close files or pass --force");
+        let (files, _) = adapter.open_handle_kinds();
+        if files != 0 && !force {
+            return Err(busy(files));
+        }
+        let Some(point) = cached_root else {
+            return Ok(());
+        };
+
+        // WinFsp flush.c treats a root directory flush as a volume flush. With
+        // infinite caching, even a closed file's Write may not have arrived yet.
+        // Open the root before closing admission. "R:" alone is drive-relative.
+        let root = is_drive_letter_mount(point)
+            .map(|drive| PathBuf::from(format!("{drive}\\")))
+            .unwrap_or_else(|| point.to_owned());
+        const FILE_WRITE_DATA: u32 = 2;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let volume = fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_DATA)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(root)
+            .map_err(|e| format!("cannot open mount root for flush: {e}"))?;
+
+        let closing = match adapter.quiesce(QuiesceKind::Switch, Duration::from_secs(5)) {
+            Quiesce::Quiesced(guard) => Some(guard),
+            Quiesce::HandlesOpen { .. } if force => None,
+            Quiesce::HandlesOpen { files, .. } => return Err(busy(files)),
+            Quiesce::TimedOut { .. } => return Err("opens still in progress; retry unmount".into()),
+        };
+        volume.sync_all().map_err(|e| format!("volume flush failed: {e}"))?;
+        // On error Drop reopens admission. On success keep it closed until the
+        // dispatcher stops. The guard holds only a reference to this mount's gate.
+        std::mem::forget(closing);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn serve_pipe(
         pipe_name: &str,
@@ -1463,6 +1509,7 @@ pub(crate) mod win_pipe {
         stop_pair: &Arc<(Mutex<bool>, Condvar)>,
         stop_flag: &Arc<AtomicBool>,
         dedup_in_progress: &Arc<AtomicBool>,
+        cached_root: Option<&Path>,
         mut pipe_ready: Option<std::sync::mpsc::Sender<()>>,
     ) {
         let wide: Vec<u16> = std::ffi::OsStr::new(pipe_name)
@@ -1659,11 +1706,8 @@ pub(crate) mod win_pipe {
                 }
                 "umount" | "umount-force" => {
                     let force = cmd == "umount-force";
-                    let (open_files, _) = adapter.open_handle_kinds();
-                    if open_files > 0 && !force {
-                        format!(
-                            "ERR {open_files} open file handle(s); close files or pass --force\n"
-                        )
+                    if let Err(err) = prepare_unmount(adapter, cached_root, force) {
+                        format!("ERR {err}\n")
                     } else {
                         let (lock, cvar) = &**stop_pair;
                         *lock.lock().unwrap() = true;
@@ -2102,6 +2146,7 @@ pub(crate) mod win_pipe {
                     &s_stop_pair,
                     &s_stop_flag,
                     &s_dedup,
+                    None,
                     Some(ready_tx),
                 );
             });

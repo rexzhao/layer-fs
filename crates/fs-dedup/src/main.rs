@@ -989,7 +989,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     "--fast-read" => {
                         opts.info_timeout_ms = u32::MAX;
-                        opts.post_cleanup_when_modified_only = true;
                         i += 1;
                     }
                     "--post-cleanup-modified-only" => {

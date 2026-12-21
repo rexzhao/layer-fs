@@ -206,12 +206,17 @@ also appear under `runtime` in `dedupfs mounts`. Older daemons have no runtime
 snapshot. A daemon with a held lock and an unavailable control pipe appears as
 `responsive: false`. Retry after checking the mount log.
 
-- With `--fast-read`, the kernel can retain file references long after the
-  application closes them. This can prevent normal unmount. Leave fast read
-  off for frequent remounts. For diagnostics, set `DEDUPFS_PROFILE_IO=1`
-  before starting a new mount. Inspect `runtime.handles` and
-  `runtime.callbacks` in `dedupfs mounts`. See the
-  [Windows measurements](docs/perf-results/p7-ecd.md).
+- `--fast-read` enables persistent Windows caching and keeps Cleanup callbacks
+  for read-only opens. After application close, cached references may remain
+  in `runtime.handles.live_refs` while `runtime.open_files` is zero. Open files
+  still block normal unmount. Explicitly adding `--post-cleanup-modified-only`
+  can keep closed files counted as open until Windows sends Close. See the
+  [mount comparisons](docs/perf-results/p8-e41-e51-e52.md). On unmount,
+  infinite-cache mounts flush Windows write-back data before stopping the
+  dispatcher. If the flush fails, the mount stays active. See the
+  [fast read tests](docs/perf-results/p8-fast-read-cleanup.md).
+  For diagnostics, set `DEDUPFS_PROFILE_IO=1` before starting a new mount and
+  inspect `runtime.handles` and `runtime.callbacks` in `dedupfs mounts`.
 - Dirty bytes sum the logical sizes of files awaiting size updates. Overlay
   totals include busy and excluded files. A busy snapshot may omit these sizes.
 - Cache counts cover decoded block lookups within this daemon. Windows can

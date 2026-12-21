@@ -246,6 +246,68 @@ fn import_cross_workspace_dedup_cow_clone_background_dedup_and_gc() {
 
 #[cfg(windows)]
 #[test]
+fn live_winfsp_fast_read_cleanup_preserves_busy_unmount() {
+    use std::io::Read;
+    use std::process::Command;
+
+    let tmp = TempDir::new("fast_read_cleanup");
+    let root = tmp.0.join("store");
+    let src = tmp.0.join("src");
+    let point = tmp.0.join("mnt");
+    let mount = point.to_str().unwrap();
+    std::fs::create_dir(&src).unwrap();
+    let data = [42u8; 4096];
+    std::fs::write(src.join("data"), data).unwrap();
+    let store = DedupStore::init(&root, StoreConfig::default()).unwrap();
+    store.import_dir(&src, "ws", 1, None).unwrap();
+    drop(store);
+
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dedupfs"))
+            .env("LOCALAPPDATA", &tmp.0)
+            .arg("--store")
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let started = cli(&[
+        "mount", "ws", mount, "--daemon", "--fast-read", "--meta-mode", "resident",
+        "--dedup-interval", "0",
+    ]);
+    assert!(started.status.success(), "{started:?}");
+    let result = std::panic::catch_unwind(|| {
+        let path = point.join("data");
+        let mut held = std::fs::File::open(&path).unwrap();
+        let mut buf = [0u8; 4096];
+        held.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, data);
+        // Cleanup of a second open must not hide the first, still-live handle.
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        let busy = cli(&["umount", mount]);
+        assert!(!busy.status.success());
+        assert!(String::from_utf8_lossy(&busy.stderr).contains("open file handle"));
+        drop(held);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        // Leave a Windows-cached write pending. A normal unmount must drain it.
+        std::fs::write(point.join("delayed"), data).unwrap();
+    });
+    let closed = cli(&["umount", mount]);
+    if !closed.status.success() {
+        // A regression must not leave this test daemon running.
+        let _ = cli(&["umount", mount, "--force"]);
+    }
+    result.unwrap();
+    assert!(closed.status.success(), "{closed:?}");
+    let backend = DedupWorkspaceBackend::open(DedupStore::open(&root).unwrap(), "ws").unwrap();
+    let file = backend
+        .create_or_open(&OpsPath::new(b"/delayed"), Disposition::Open)
+        .unwrap();
+    assert!(backend.read(file.file_id, 0, data.len()).unwrap() == data);
+}
+
+#[cfg(windows)]
+#[test]
 fn live_winfsp_mount_io_background_dedup_and_umount() {
     use std::process::Command;
     use std::time::{Duration, Instant};

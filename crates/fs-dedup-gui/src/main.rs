@@ -78,7 +78,6 @@ fn run_daemon_mount_args(store_dir: Option<PathBuf>, args: &[String]) -> Result<
             }
             "--fast-read" => {
                 opts.info_timeout_ms = u32::MAX;
-                opts.post_cleanup_when_modified_only = true;
                 i += 1;
             }
             "--post-cleanup-modified-only" => {

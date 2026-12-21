@@ -473,7 +473,7 @@ pub async fn mount_store(
             dedup_interval_secs: p.dedup_interval_secs,
             dedup_idle_secs: p.dedup_idle_secs,
             info_timeout_ms: if p.fast_read { u32::MAX } else { 5000 },
-            post_cleanup_when_modified_only: p.fast_read,
+            post_cleanup_when_modified_only: false,
             net: p.net,
             unc_prefix: p.unc_prefix.clone().filter(|s| !s.trim().is_empty()),
         };

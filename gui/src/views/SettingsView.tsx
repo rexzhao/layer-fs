@@ -551,8 +551,8 @@ export function SettingsView({
                   极速读取模式（<code className="font-mono">--fast-read</code>，适合重复读取）
                 </label>
                 {mountPrefs.fastRead && (
-                  <p className="pl-6 text-amber-800">
-                    应用关闭文件后，内核缓存仍可能长期保留引用，导致普通卸载被拒绝。需要频繁卸载时建议关闭。
+                  <p className="pl-6 text-slate-600">
+                    使用 Windows 持久文件缓存。卸载前请保存并关闭正在使用的文件。
                   </p>
                 )}
                 <label className="flex items-center gap-2 cursor-pointer">
