@@ -482,6 +482,52 @@ pub(crate) fn begin_write_tx(conn: &mut Connection) -> rusqlite::Result<rusqlite
     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
 }
 
+pub(crate) fn require_full_sync(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA synchronous = FULL;")?;
+    if conn.pragma_query_value(None, "synchronous", |row| row.get::<_, i32>(0))? != 2 {
+        return Err(Error::Other("durable transaction requires synchronous=FULL".into()));
+    }
+    Ok(())
+}
+
+/// The shared writer normally uses NORMAL. Never report a committed transaction
+/// as rolled back if restoring NORMAL fails: staying at FULL is safe.
+pub(crate) fn with_full_sync(
+    conn: &mut Connection,
+    operation: impl FnOnce(&mut Connection) -> Result<()>,
+) -> Result<()> {
+    require_full_sync(conn)?;
+    let result = operation(conn);
+    if let Err(err) = conn.execute_batch("PRAGMA synchronous = NORMAL;") {
+        eprintln!("[dedupfs] failed to restore synchronous=NORMAL: {err}");
+    }
+    result
+}
+
+#[test]
+fn full_sync_gates_writes_and_restores_normal() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA synchronous=NORMAL; BEGIN;")?;
+    // SQLite rejects a safety-level change in a transaction.
+    assert!(with_full_sync(&mut db, |_| panic!("operation must not run")).is_err());
+    db.execute_batch("ROLLBACK;")?;
+    let level = |db: &Connection| db.pragma_query_value(None, "synchronous", |r| r.get::<_, i32>(0));
+    for fail in [true, false] {
+        let result = with_full_sync(&mut db, |db| {
+            assert_eq!(level(db)?, 2);
+            let tx = begin_write_tx(db)?;
+            if fail {
+                return Err(Error::Other("abort".into()));
+            }
+            tx.commit()?;
+            Ok(())
+        });
+        assert_eq!(result.is_err(), fail);
+        assert_eq!(level(&db)?, 1);
+    }
+    Ok(())
+}
+
 pub(crate) fn init_meta(path: &Path) -> Result<()> {
     let conn = Connection::open(normalize_local_path(path))?;
     create_schema(&conn)

@@ -901,6 +901,12 @@ fn live_recovery_precedes_snapshot_after_process_exit() {
             .file_id;
         b.write(id, 0, b"saved").unwrap();
         b.flush_file(id).unwrap();
+        let large = b
+            .create_or_open(&Path::new(b"large"), Disposition::Create)
+            .unwrap()
+            .file_id;
+        b.write(large, 300_000, b"flushed").unwrap();
+        b.flush().unwrap();
         b.write(id, 1024 * 1024, b"tail").unwrap();
         std::process::exit(23);
     }
@@ -922,6 +928,9 @@ fn live_recovery_precedes_snapshot_after_process_exit() {
     assert_eq!(node.size, 1024 * 1024 + 4);
     assert_eq!(b.read(node.file_id, 0, 5).unwrap(), b"saved");
     assert_eq!(b.read(node.file_id, 1024 * 1024, 4).unwrap(), b"tail");
+    let large = b.lookup_child_info(0, b"large").unwrap().1;
+    assert_eq!(large.size, 300_007);
+    assert_eq!(b.read(large.file_id, 300_000, 7).unwrap(), b"flushed");
     drop(b);
     assert_eq!(fs::read(&marker).unwrap(), b"clean");
     verify_clean(&root);

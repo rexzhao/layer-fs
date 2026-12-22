@@ -1222,9 +1222,8 @@ impl DedupStore {
         let mut dead_by_pack: HashMap<u64, u64> = HashMap::new();
         {
             let mut conn = self.meta.lock().unwrap();
-            let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
-            let commit_res: Result<()> = (|| {
-                let tx = begin_write_tx(&mut conn)?;
+            crate::meta::with_full_sync(&mut conn, |conn| {
+                let tx = begin_write_tx(conn)?;
                 {
                     if !corrupt_chunks.is_empty() {
                         let mut mark_corrupt = tx.prepare_cached(
@@ -1260,9 +1259,7 @@ impl DedupStore {
                 }
                 tx.commit()?;
                 Ok(())
-            })();
-            let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
-            commit_res?;
+            })?;
         }
         if !corrupt_chunks.is_empty() {
             self.clear_chunk_loc_cache();
@@ -2400,18 +2397,15 @@ impl DedupStore {
             };
             let cur_ep = now_ns().max(1).max(prev_epoch.saturating_add(1));
             let persisted_floor = prev_floor.unwrap_or(cur_ep);
-            let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
-            let mark_res: Result<()> = (|| {
-                let tx = begin_write_tx(&mut conn)?;
+            crate::meta::with_full_sync(&mut conn, |conn| {
+                let tx = begin_write_tx(conn)?;
                 tx.execute(
                     "INSERT OR REPLACE INTO import_state (ws_id, in_progress, epoch, scrubbed) VALUES (?1, 1, ?2, 0)",
                     params![ws_id as i64, persisted_floor],
                 )?;
                 tx.commit()?;
                 Ok(())
-            })();
-            let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
-            mark_res?;
+            })?;
             (prev_floor, cur_ep)
         };
 
@@ -3578,9 +3572,8 @@ impl DedupStore {
         let final_next = next_inode.load(Ordering::Relaxed);
         {
             let mut conn = self.meta.lock().unwrap();
-            let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
-            let commit_res: Result<()> = (|| {
-                let tx = begin_write_tx(&mut conn)?;
+            crate::meta::with_full_sync(&mut conn, |conn| {
+                let tx = begin_write_tx(conn)?;
                 tx.execute(
                     "UPDATE workspaces SET next_inode = MAX(next_inode, ?1) WHERE ws_id = ?2",
                     params![final_next as i64, ws_id as i64],
@@ -3593,9 +3586,7 @@ impl DedupStore {
                 }
                 tx.commit()?;
                 Ok(())
-            })();
-            let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
-            commit_res?;
+            })?;
         }
         self.invalidate_workspace_inodes(ws_id);
         if !finished {
@@ -3987,9 +3978,8 @@ impl DedupStore {
                     let wait = Instant::now();
                     let mut conn = self.meta.lock().unwrap();
                     summary.commit_wait_us += wait.elapsed().as_micros() as u64;
-                    let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
-                    let tx_res: Result<()> = (|| {
-                        let tx = begin_write_tx(&mut conn)?;
+                    crate::meta::with_full_sync(&mut conn, |conn| {
+                        let tx = begin_write_tx(conn)?;
 
                         // Authoritative re-check of each non-busy survivor inside the write tx.
                         let mut valid_idx: Vec<usize> = Vec::with_capacity(non_busy_idx.len());
@@ -4088,9 +4078,7 @@ impl DedupStore {
                         tx.commit()?;
                         committed_out = valid_idx;
                         Ok(())
-                    })();
-                    let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
-                    tx_res?;
+                    })?;
                 }
 
                 if retry_needed {
@@ -4297,10 +4285,7 @@ impl DedupStore {
         // A private connection keeps FULL in effect for every destructive transaction,
         // without changing the foreground writer's durability on success or failure.
         let mut conn = crate::meta::open_guarded_connection(&self.meta_path)?;
-        conn.execute_batch("PRAGMA synchronous = FULL;")?;
-        if conn.pragma_query_value(None, "synchronous", |row| row.get::<_, i32>(0))? != 2 {
-            return Err(Error::Other("GC requires synchronous=FULL".into()));
-        }
+        crate::meta::require_full_sync(&conn)?;
         // Seal any active writer pack first so pack boundaries stay clean.
         {
             let mut pw = self.packs.writer();

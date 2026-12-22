@@ -1239,7 +1239,7 @@ fn run_mount_inner(
                         drop(guard);
 
                         // Persist any buffered foreground overlay size/mtime updates promptly.
-                        let result = m_adapter.backend().flush();
+                        let result = monitor.flush_all_dirty();
                         monitor.maintenance.lock().unwrap().record_flush(&result);
 
                         // Keep WAL bounded off the foreground dispatcher threads.
@@ -1787,7 +1787,10 @@ pub(crate) mod win_pipe {
                 let monitor = rm_backend.clone();
                 active_dedup_handle = Some(std::thread::spawn(move || {
                     let _busy_guard = busy_reset;
-                    let result = d_adapter.backend().flush();
+                    let result = match &monitor {
+                        Some(backend) => backend.flush_all_dirty(),
+                        None => d_adapter.backend().flush(),
+                    };
                     if let Some(m) = &monitor {
                         m.maintenance.lock().unwrap().record_flush(&result);
                     }
@@ -2042,7 +2045,11 @@ pub(crate) mod win_pipe {
         let mut pipe = open_pipe(pipe_name, retry_not_found)?;
         pipe.write_all(format!("{cmd}\n").as_bytes())?;
         pipe.flush()?;
-        if matches!(cmd, "ping" | "meta" | "status" | "umount" | "umount-force" | "metrics") {
+        // Cached unmount may need to drain many loose files before acknowledging.
+        if matches!(cmd, "umount" | "umount-force") {
+            return read_control_reply(&mut pipe, Duration::from_secs(60));
+        }
+        if matches!(cmd, "ping" | "meta" | "status" | "metrics") {
             return read_control_reply(&mut pipe, Duration::from_secs(2));
         }
         if cmd.starts_with("cache ") {

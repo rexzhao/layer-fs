@@ -35,6 +35,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+#[cfg(test)]
+mod durability_tests;
+
 const MAX_RO_CONNS: usize = 16;
 const DENTRY_SHARDS: usize = 16;
 const MAX_DENTRY_PER_SHARD: usize = 65_536; // 1,048k total across 16 shards (fits Unity Assets/)
@@ -326,6 +329,7 @@ pub struct DedupWorkspaceBackend {
     /// Dedicated background WAL checkpoint connection (N1): never acquires `store.lock_meta()` so
     /// periodic `wal_checkpoint(PASSIVE)` / idle `TRUNCATE` fsyncs never stall foreground writes.
     checkpoint_conn: Mutex<Option<Connection>>,
+    wal_sync: std::sync::OnceLock<std::fs::File>,
     /// Counter of periodic `checkpoint_wal()` calls for scheduling occasional idle `TRUNCATE`.
     checkpoint_ticks: AtomicU64,
     finalized: bool,
@@ -384,8 +388,54 @@ pub(crate) struct BackendStartup {
 }
 
 impl DedupWorkspaceBackend {
-    /// Called once the dispatcher and workers are stopped. Drop retries failed flushes.
+    fn sync_payloads(&self) -> crate::Result<()> {
+        let overlay = self.store.overlay();
+        let ids = overlay.pending_loose(self.ws_id);
+        let sync = |batch: &[u64]| -> crate::Result<()> {
+            for &id in batch {
+                let _stripe = self.store.lock_inode(self.ws_id, id);
+                overlay.sync_pending_loose(self.ws_id, id)?;
+            }
+            Ok(())
+        };
+        if ids.len() < 32 {
+            sync(&ids)?;
+        } else {
+            // Bound parallelism and never hold a metadata or pool lock across I/O.
+            std::thread::scope(|scope| -> crate::Result<()> {
+                let mut workers = Vec::new();
+                for batch in ids.chunks(ids.len().div_ceil(8)) {
+                    workers.push(std::thread::Builder::new().spawn_scoped(scope, || sync(batch))?);
+                }
+                for worker in workers {
+                    worker.join().map_err(|_| Error::Other("overlay sync worker failed".into()))??;
+                }
+                Ok(())
+            })?;
+        }
+        overlay.sync_slab(self.ws_id)
+    }
+
+    // NORMAL commits (including earlier metadata writeback) can still be in
+    // the OS cache. Flush the existing WAL without changing it or forcing a
+    // checkpoint past pinned readers. The store keeps its WAL connection open.
+    fn sync_wal(&self) -> OpsResult<()> {
+        let failure = |e| OpsError::Other(format!("WAL sync failed: {e}"));
+        if self.wal_sync.get().is_none() {
+            let mut path = self.store.meta_path().as_os_str().to_owned();
+            path.push("-wal");
+            let file = std::fs::OpenOptions::new().write(true).open(path).map_err(failure)?;
+            self.wal_sync.get_or_init(|| file);
+        }
+        self.wal_sync.get().unwrap().sync_data().map_err(failure)
+    }
+
+    /// Called once the dispatcher and workers are stopped. Never overwrite
+    /// a failed explicit shutdown's dirty marker from Drop.
     pub(crate) fn finish(&mut self) -> crate::Result<()> {
+        self.finalized = true;
+        self.wal_sync.take();
+        self.sync_payloads()?;
         // M3 / N11: Flush dirty overlay sizes AND verify a complete `wal_checkpoint(TRUNCATE)`
         // (`busy == 0 && log == checkpointed`) BEFORE writing and `sync_all()`-ing `"clean"`, so a
         // blocked checkpoint or power loss can never leave a clean marker while WAL frames remain.
@@ -401,20 +451,24 @@ impl DedupWorkspaceBackend {
             let _ = conn.busy_timeout(std::time::Duration::from_secs(30));
             ok
         };
-        self.store.overlay().sync_slab(self.ws_id)?;
         if checkpoint_ok {
             let marker = self.store.overlay().clean_marker_path(self.ws_id);
             if let Some(parent) = marker.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            // Never publish "clean" before the marker itself has been synced.
             use std::io::Write as _;
-            let mut file = std::fs::File::create(marker)?;
-            file.write_all(b"clean")?;
-            file.sync_all()?;
+            let tmp = marker.with_file_name(format!(".clean-{}-{}.tmp", std::process::id(), now_ns()));
+            let mut file = std::fs::File::create_new(&tmp)?;
+            let result = file.write_all(b"clean").and_then(|()| file.sync_all());
+            drop(file);
+            if let Err(err) = result.and_then(|()| std::fs::rename(&tmp, marker)) {
+                let _ = std::fs::remove_file(tmp);
+                return Err(err.into());
+            }
         } else {
-            eprintln!("[dedupfs] WAL checkpoint incomplete; leaving workspace dirty for recovery");
+            return Err(Error::Other("WAL checkpoint incomplete; leaving workspace dirty for recovery".into()));
         }
-        self.finalized = true;
         Ok(())
     }
 }
@@ -434,10 +488,14 @@ fn reconcile_overlay_sizes(conn: &mut Connection, store: &DedupStore, ws_id: u64
         )?;
         for row in rows {
             let (inode_id, db_size) = row?;
-            if let Some(disk_len) = store.overlay().file_len_if_exists(ws_id, inode_id) {
+            if let Some(disk_len) = store.overlay().recover_len(ws_id, inode_id)? {
                 if disk_len != db_size {
                     mismatched.push((inode_id, disk_len));
                 }
+            } else if db_size != 0 {
+                // Empty files need no slab record. Missing nonempty data must
+                // not turn into a clean shutdown on the next mount.
+                return Err(Error::Corrupt(format!("missing nonempty overlay {ws_id}/{inode_id}")));
             }
         }
     }
@@ -636,6 +694,7 @@ impl DedupWorkspaceBackend {
             resident: None,
             ro_pool,
             checkpoint_conn: Mutex::new(None),
+            wal_sync: std::sync::OnceLock::new(),
             checkpoint_ticks: AtomicU64::new(0),
             finalized: false,
             maintenance: Mutex::default(),
@@ -1053,7 +1112,7 @@ impl DedupWorkspaceBackend {
     /// Flushes all buffered dirty metadata updates in one batched SQLite transaction.
     /// Entries remain in `dirty_inodes` until AFTER commit; any inode mutated concurrently during
     /// commit retains its newer dirty entry and stays marked dirty.
-    fn flush_all_dirty(&self) -> OpsResult<()> {
+    pub(crate) fn flush_all_dirty(&self) -> OpsResult<()> {
         let _timer = io::DIRTY_FLUSH.start();
         if self.dirty_count.load(Ordering::Acquire) == 0 {
             return Ok(());
@@ -2830,13 +2889,16 @@ impl WorkspaceOps for DedupWorkspaceBackend {
     }
 
     fn flush(&self) -> OpsResult<()> {
-        self.flush_all_dirty()
+        self.sync_payloads().map_err(map_err)?;
+        self.flush_all_dirty()?;
+        self.sync_wal()
     }
 
     fn flush_file(&self, file_id: u64) -> OpsResult<()> {
         let _lock = self.store.lock_inode(self.ws_id, file_id);
+        self.store.overlay().sync_data(self.ws_id, file_id).map_err(map_err)?;
         self.flush_dirty_inode(file_id)?;
-        self.store.overlay().sync_data(self.ws_id, file_id).map_err(map_err)
+        self.sync_wal()
     }
 
     fn is_file_dirty(&self, file_id: u64) -> bool {

@@ -11,7 +11,7 @@ use crate::error::Result;
 use crate::io_profile as io;
 use crate::parallel_io::ParallelFile;
 use crate::slab::{SlabSetLenOutcome, SlabWriteOutcome, WorkspaceSlab, SLAB_MAX_FILE_BYTES};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -174,6 +174,8 @@ fn clock_returns_displaced_handles_and_preserves_second_chances() {
 pub struct OverlayStore {
     root: PathBuf,
     pool: Arc<Mutex<OverlayHandlePool>>,
+    // Outlives metadata writeback and handle eviction. Keep IDs, never pin handles.
+    pending_loose: Arc<Mutex<HashSet<(u64, u64)>>>,
     slabs: Arc<RwLock<HashMap<u64, Arc<WorkspaceSlab>>>>,
 }
 
@@ -182,6 +184,7 @@ impl OverlayStore {
         Self {
             root,
             pool: Arc::new(Mutex::new(OverlayHandlePool::new())),
+            pending_loose: Arc::default(),
             slabs: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -265,6 +268,7 @@ impl OverlayStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        self.pending_loose.lock().unwrap().remove(&(ws_id, inode_id));
         slab.register_empty(inode_id)
     }
 
@@ -547,7 +551,8 @@ impl OverlayStore {
             dst_file.write_all_at(offset, &buf[..n])?;
             offset += n as u64;
         }
-        let _ = dst_slab.remove(dst_inode);
+        self.pending_loose.lock().unwrap().insert((dst_ws, dst_inode));
+        dst_slab.remove(dst_inode)?;
         Ok(Some(offset))
     }
 
@@ -571,7 +576,8 @@ impl OverlayStore {
                 if !data.is_empty() {
                     io::LOOSE_WRITE.measure(|| file.write_all_at(offset, data))?;
                 }
-                let _ = io::SLAB_REMOVE.measure(|| slab.remove(inode_id));
+                self.pending_loose.lock().unwrap().insert((ws_id, inode_id));
+                io::SLAB_REMOVE.measure(|| slab.remove(inode_id))?;
                 return Ok(offset.saturating_add(data.len() as u64));
             }
             SlabWriteOutcome::NotInSlab => {}
@@ -593,7 +599,49 @@ impl OverlayStore {
 
         let file = io::LOOSE_HANDLE.measure(|| self.get_cached_rw(ws_id, inode_id))?;
         io::LOOSE_WRITE.measure(|| file.write_all_at(offset, data))?;
+        self.pending_loose.lock().unwrap().insert((ws_id, inode_id));
         Ok(end_pos)
+    }
+
+    // A process crash loses the pending set, even for unchanged file lengths.
+    // Rebuild it in the existing dirty-recovery scan only.
+    pub(crate) fn recover_len(&self, ws_id: u64, inode_id: u64) -> Result<Option<u64>> {
+        if let Some(len) = self.slab(ws_id)?.file_len(inode_id) {
+            return Ok(Some(len));
+        }
+        match fs::metadata(self.file_path(ws_id, inode_id)) {
+            Ok(meta) => {
+                self.pending_loose.lock().unwrap().insert((ws_id, inode_id));
+                Ok(Some(meta.len()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn pending_loose(&self, ws_id: u64) -> Vec<u64> {
+        self.pending_loose.lock().unwrap().iter()
+            .filter_map(|&(ws, id)| (ws == ws_id).then_some(id))
+            .collect()
+    }
+
+    /// Caller holds the inode lock. Recheck after the volume snapshot because
+    /// the inode may already have been synced, removed or deduplicated.
+    pub(crate) fn sync_pending_loose(&self, ws_id: u64, inode_id: u64) -> Result<()> {
+        let key = (ws_id, inode_id);
+        if !self.pending_loose.lock().unwrap().contains(&key) {
+            return Ok(());
+        }
+        // A one-shot sync of an evicted file must not displace another dirty handle.
+        let cached = self.pool.lock().unwrap().get(key);
+        if let Some(file) = cached {
+            file.sync_data()?;
+        } else {
+            fs::OpenOptions::new().write(true)
+                .open(self.file_path(ws_id, inode_id))?.sync_data()?;
+        }
+        self.pending_loose.lock().unwrap().remove(&key);
+        Ok(())
     }
 
     /// Flushes OS buffers for an overlay file to durable storage (`FlushFileBuffers` / `fdatasync`).
@@ -604,6 +652,9 @@ impl OverlayStore {
         }
         if let Some(file) = self.get_cached_existing(ws_id, inode_id)? {
             file.sync_data()?;
+            self.pending_loose.lock().unwrap().remove(&(ws_id, inode_id));
+        } else if self.pending_loose.lock().unwrap().contains(&(ws_id, inode_id)) {
+            return Err(crate::Error::Corrupt(format!("missing dirty overlay {ws_id}/{inode_id}")));
         }
         Ok(())
     }
@@ -659,7 +710,8 @@ impl OverlayStore {
                     file.set_sparse();
                 }
                 file.set_len(new_len)?;
-                let _ = slab.remove(inode_id);
+                self.pending_loose.lock().unwrap().insert((ws_id, inode_id));
+                slab.remove(inode_id)?;
                 return Ok(());
             }
             SlabSetLenOutcome::NotInSlab => {}
@@ -680,6 +732,7 @@ impl OverlayStore {
             file.set_sparse();
         }
         file.set_len(new_len)?;
+        self.pending_loose.lock().unwrap().insert((ws_id, inode_id));
         Ok(())
     }
 
@@ -696,11 +749,13 @@ impl OverlayStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        self.pending_loose.lock().unwrap().remove(&(ws_id, inode_id));
         Ok(())
     }
 
     /// Deletes all overlay files (including the staging slab) for a removed workspace.
     pub fn remove_workspace(&self, ws_id: u64) -> Result<()> {
+        self.pending_loose.lock().unwrap().retain(|&(ws, _)| ws != ws_id);
         let removed = self.pool.lock().unwrap().evict_workspace(ws_id);
         drop(removed);
         // Drop the workspace's open staging slab handle BEFORE removing its directory on Windows!

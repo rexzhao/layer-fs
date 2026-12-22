@@ -162,7 +162,8 @@ impl Collector {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         db.busy_timeout(std::time::Duration::ZERO)?;
-        db.execute_batch("PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0;")?;
+        crate::meta::require_full_sync(&db)?;
+        db.execute_batch("PRAGMA wal_autocheckpoint=0;")?;
         let ready = |conn: &Connection| -> rusqlite::Result<bool> {
             conn.query_row(
                 "SELECT NOT EXISTS(SELECT 1 FROM pending_chunk_releases)
