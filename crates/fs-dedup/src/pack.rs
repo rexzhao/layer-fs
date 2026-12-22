@@ -25,6 +25,7 @@ const CACHE_SHARDS: usize = 16;
 
 /// Location of a stored chunk inside a `.pack` file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "bench-snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChunkLoc {
     pub pack_id: u64,
     pub offset: u64,

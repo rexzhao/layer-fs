@@ -5,6 +5,7 @@ use super::{invalid, Result};
 const PAGE: u64 = 4096;
 const MISSING: u16 = u16::MAX;
 
+#[cfg_attr(feature = "bench-snapshot", derive(serde::Serialize, serde::Deserialize))]
 struct Page<T> {
     number: u64,
     base: usize,
@@ -24,6 +25,7 @@ impl<T> Page<T> {
     }
 }
 
+#[cfg_attr(feature = "bench-snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub(super) struct Table<T> {
     pages: Vec<Page<T>>,
     pub len: usize,
@@ -66,7 +68,9 @@ impl<T> Table<T> {
         let mut lows = Vec::with_capacity(PAGE as usize);
         while let Some((id, _)) = &pending {
             let number = id / PAGE;
-            let mut values = Vec::new();
+            // Predict dense runs without allocating a full page for sparse IDs.
+            let dense = lows.len() > PAGE as usize / 2;
+            let mut values = Vec::with_capacity(if dense { PAGE as usize } else { 0 });
             lows.clear();
             while pending.as_ref().is_some_and(|(id, _)| id / PAGE == number) {
                 let (id, value) = pending.take().unwrap();

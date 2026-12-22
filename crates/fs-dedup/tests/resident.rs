@@ -55,6 +55,27 @@ fn add(db: &Connection, id: i64, parent: i64, kind: u8, name: &[u8]) {
 }
 
 #[test]
+fn long_names_survive_arena_growth_and_utf16_sorting() {
+    let (root, store) = setup();
+    let db = store.open_conn().unwrap();
+    let suffix = "MixedCase".repeat(20);
+    // Supplementary characters precede U+E000 in UTF-16, but follow it in UTF-8.
+    let names = [format!("𐀀{suffix}"), format!("\u{e000}{suffix}")];
+    for (i, name) in names.iter().enumerate() {
+        add(&db, i as i64 + 1, 0, KIND_FILE, name.as_bytes());
+    }
+    let index = ResidentIndex::load(&root.0, "main").unwrap();
+    let mut entries = index.list(0).unwrap();
+    for (i, name) in names.iter().enumerate() {
+        let expected = Some((i as u64 + 1, name.as_bytes()));
+        assert_eq!(entries.next(), expected);
+        let folded = fs_semantics::name::fold_bytes(name.as_bytes());
+        assert_eq!(index.lookup(0, &folded), expected);
+    }
+    assert!(entries.next().is_none());
+}
+
+#[test]
 fn browse_orders_children_and_only_flags_direct_vcs_markers() {
     let (root, store) = setup();
     let db = store.open_conn().unwrap();

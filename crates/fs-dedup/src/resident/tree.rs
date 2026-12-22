@@ -4,6 +4,7 @@ use crate::meta;
 use rusqlite::Connection;
 use std::{collections::HashMap, ops::Range};
 
+#[cfg_attr(feature = "bench-snapshot", derive(serde::Serialize, serde::Deserialize))]
 struct Entry {
     child: u64,
     offset: usize,
@@ -18,6 +19,7 @@ impl Entry {
     }
 }
 
+#[cfg_attr(feature = "bench-snapshot", derive(serde::Serialize, serde::Deserialize))]
 struct Directory {
     parent: u64,
     range: Range<usize>,
@@ -31,6 +33,7 @@ fn folded_hash(name: &[u8]) -> u32 {
     })
 }
 
+#[cfg_attr(feature = "bench-snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub(super) struct Tree {
     names: Vec<u8>,
     entries: Vec<Entry>,
@@ -44,14 +47,10 @@ impl Tree {
         inodes: &Table<Inode>,
         metrics: &mut Metrics,
     ) -> Result<Self> {
-        let bytes: i64 = db.query_row(
-            "SELECT coalesce(sum(length(folded_name)),0) FROM dentries WHERE ws_id=?",
-            [ws],
-            |r| r.get(0),
-        )?;
-        let mut names = Vec::with_capacity(
-            usize::try_from(bytes).map_err(|_| invalid("name arena too large"))?,
-        );
+        let start = std::time::Instant::now();
+        // Reserve a rough name budget instead of scanning all dentries twice.
+        // Long names and extra hard links grow the arena normally.
+        let mut names = Vec::with_capacity((inodes.len - 1).saturating_mul(40));
         let mut entries = Vec::with_capacity(inodes.len - 1);
         let mut dirs: Vec<Directory> = Vec::new();
         let mut linked = vec![false; inodes.len];
@@ -126,6 +125,9 @@ impl Tree {
         if !children.is_empty() {
             return Err(invalid("disconnected directory cycle"));
         }
+        names.shrink_to_fit();
+        metrics.directory_rows_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let start = std::time::Instant::now();
         let mut widest = 0;
         let mut slots = Vec::new();
         let mut hash_bytes = 0;
@@ -172,6 +174,7 @@ impl Tree {
                 entry.order = slot;
             }
         }
+        metrics.directory_order_ms = start.elapsed().as_secs_f64() * 1000.0;
         metrics.dentries = entries.len();
         metrics.name_bytes = names.capacity();
         metrics.directory_bytes = hash_bytes

@@ -4,6 +4,8 @@ mod walk;
 use fs_dedup::resident::MetaMode;
 mod compare;
 mod fixture;
+#[cfg(feature = "bench-snapshot")]
+mod snapshot;
 mod verify;
 use fs_dedup::resident::ResidentIndex;
 
@@ -122,6 +124,8 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let usage = "usage: p3_probe generate NEW_DIR FILES | compare NEW_DIR FILES | sql DIR | index DIR WS | verify DIR WS | walk MOUNT THREADS | dirs NEW_DIR WIDTH | mount FIXTURE POINT --meta-mode sqlite|resident";
     match args.as_slice() {
+        #[cfg(feature = "bench-snapshot")]
+        [action, path, mode] if action == "snapshot" => snapshot::run(Path::new(path), mode),
         [action, path, n] if action == "walk" => walk::run(Path::new(path), n.parse()?),
         [action, root, point, flag, mode] if action == "mount" && flag == "--meta-mode" => {
             let mode = match mode.as_str() {

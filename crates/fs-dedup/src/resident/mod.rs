@@ -50,6 +50,7 @@ fn positive_or_zero(n: i64) -> Result<u64> {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "bench-snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct Chunk {
     pub hash: [u8; 32],
     pub location: ChunkLoc,
@@ -58,6 +59,7 @@ pub struct Chunk {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "bench-snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct Inode {
     pub size: u64,
     pub created_ns: i64,
@@ -77,6 +79,7 @@ pub struct Inode {
 const _: () = assert!(size_of::<Inode>() <= 64);
 
 #[derive(Debug, PartialEq)]
+#[cfg_attr(feature = "bench-snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct Extra {
     pub dirty_since_ns: i64,
     pub import_epoch: i64,
@@ -85,6 +88,7 @@ pub struct Extra {
 /// Byte counts cover the capacities owned by the snapshot, excluding SQLite,
 /// allocator overhead and transient sorting / validation buffers.
 #[derive(Default, serde::Serialize)]
+#[cfg_attr(feature = "bench-snapshot", derive(serde::Deserialize))]
 pub struct Metrics {
     pub chunks: usize,
     pub inodes: usize,
@@ -94,6 +98,8 @@ pub struct Metrics {
     pub chunk_ms: f64,
     pub inode_ms: f64,
     pub directory_ms: f64,
+    pub directory_rows_ms: f64,
+    pub directory_order_ms: f64,
     pub dentries: usize,
     pub directory_bytes: usize,
     pub name_bytes: usize,
@@ -105,6 +111,7 @@ pub struct Metrics {
 
 const STRIDE: usize = 64;
 type Offsets = std::collections::HashMap<u64, Vec<u64>>;
+#[cfg_attr(feature = "bench-snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct ResidentIndex {
     offsets: Offsets,
     pub workspace: u64,
@@ -116,12 +123,56 @@ pub struct ResidentIndex {
     metrics: Metrics,
 }
 
+// Mapped scans visit pages in table order, often far apart on disk. Sample
+// 32 KiB first: if all probes are fast, avoid rereading an already hot file.
+#[cfg(windows)]
+fn prefetch(path: &Path, size: u64, done: &std::sync::atomic::AtomicBool) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::sync::atomic::Ordering;
+    let mut file = std::fs::File::open(path)?;
+    let limit = size.min(2 << 30);
+    let start = Instant::now();
+    let mut sample = [0; 4096];
+    for i in 1..=8 {
+        file.seek(SeekFrom::Start(limit / 9 / 4096 * i * 4096))?;
+        file.read_exact(&mut sample)?;
+        if start.elapsed() >= std::time::Duration::from_micros(250) {
+            file.rewind()?;
+            let mut reader = file.take(limit);
+            let mut buffer = vec![0; 1 << 20];
+            while !done.load(Ordering::Relaxed) && reader.read(&mut buffer)? != 0 {}
+            break;
+        }
+    }
+    Ok(())
+}
+
 impl ResidentIndex {
     /// Load the workspace namespace and the shared chunk table in one read
     /// transaction. This does not run recovery, pin packs or validate their contents.
     pub fn load(root: &Path, workspace: &str) -> Result<Self> {
         DedupStore::read_config(root)?;
-        let mut db = meta::open_readonly_meta_connection(&root.join(meta::META_FILE))?;
+        let path = root.join(meta::META_FILE);
+        let mut db = meta::open_readonly_meta_connection(&path)?;
+        #[cfg(windows)]
+        const MIN_PREFETCH: u64 = 64 << 20;
+        #[cfg(windows)]
+        if let Ok(size @ MIN_PREFETCH..) = std::fs::metadata(&path).map(|m| m.len()) {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let done = AtomicBool::new(false);
+            return std::thread::scope(|scope| {
+                // Failure only loses a cache hint. SQLite is the sole source of data.
+                let _reader = std::thread::Builder::new()
+                    .spawn_scoped(scope, || prefetch(&path, size, &done));
+                let index = Self::load_from_db(&mut db, workspace);
+                done.store(true, Ordering::Relaxed);
+                index
+            });
+        }
+        Self::load_from_db(&mut db, workspace)
+    }
+
+    fn load_from_db(db: &mut Connection, workspace: &str) -> Result<Self> {
         let tx = db.transaction()?;
         let ws = meta::find_workspace_id(&tx, workspace)?;
         let mut metrics = Metrics::default();

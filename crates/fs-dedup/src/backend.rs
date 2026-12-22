@@ -379,6 +379,8 @@ pub(crate) struct BackendStartup {
     chunk_ms: f64,
     inode_ms: f64,
     directory_ms: f64,
+    directory_rows_ms: f64,
+    directory_order_ms: f64,
 }
 
 impl DedupWorkspaceBackend {
@@ -571,6 +573,8 @@ impl DedupWorkspaceBackend {
             startup.chunk_ms = metrics.chunk_ms;
             startup.inode_ms = metrics.inode_ms;
             startup.directory_ms = metrics.directory_ms;
+            startup.directory_rows_ms = metrics.directory_rows_ms;
+            startup.directory_order_ms = metrics.directory_order_ms;
             let live = Arc::new(crate::resident::LiveIndex::new(index));
             live.attach(&backend.store.lock_meta())?;
             backend.resident = Some(live);

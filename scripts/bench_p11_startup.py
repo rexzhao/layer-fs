@@ -116,6 +116,7 @@ def batch(cli, stores, files, mode, parallel, phase, trial):
             cpu = proc.cpu_times()
             row.update(profile, **backend, files=files, mode=mode, phase=phase, trial=trial,
                        case=case, index_ms=load, index_bytes=index["index_bytes"] if index else 0,
+                       page_faults=memory.num_page_faults, read_bytes=proc.io_counters().read_bytes,
                        private=memory.private, peak_private=memory.peak_pagefile,
                        peak_ws=memory.peak_wset, cpu_ms=(cpu.user + cpu.system) * 1000,
                        db_bytes=(store / DB).stat().st_size)
