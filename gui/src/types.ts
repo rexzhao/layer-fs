@@ -1,6 +1,7 @@
 export type StoreTab = "drive" | "storage" | "settings";
 
 export interface MountPrefs {
+  autoMount?: boolean;
   mountPoint: string;
   net: boolean;
   mountMode?: import("./mountMode").MountMode | null;

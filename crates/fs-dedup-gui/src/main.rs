@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod startup;
 mod state;
 mod update;
 mod vcs;
@@ -163,13 +164,29 @@ fn main() {
         std::process::exit(code);
     }
 
-    let app_state = AppState::load();
+    // Keep the login worker independent of WebView2 and the window lifetime.
+    match std::env::args().nth(1).as_deref() {
+        Some("--startup-background") => {
+            startup::mount_selected(&AppState::load());
+            return;
+        }
+        Some("--startup") => {
+            if std::env::current_exe()
+                .and_then(|exe| std::process::Command::new(exe).arg("--startup-background").spawn())
+                .is_err()
+            {
+                startup::mount_selected(&AppState::load());
+            }
+        }
+        _ => {}
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(app_state)
+        .manage(AppState::load())
         .manage(commands::Imports::default())
         .invoke_handler(tauri::generate_handler![
+            startup::login_startup,
             commands::get_bootstrap,
             commands::refresh_mounts,
             commands::preview_store_upgrade,

@@ -14,6 +14,8 @@ pub enum MountMode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MountPrefs {
+    #[serde(default)]
+    pub auto_mount: bool,
     pub mount_point: String,
     pub net: bool,
     #[serde(default)]
@@ -58,6 +60,7 @@ impl MountPrefs {
 impl Default for MountPrefs {
     fn default() -> Self {
         Self {
+            auto_mount: false,
             mount_point: "Z:".to_owned(),
             net: true,
             mount_mode: None,
@@ -233,10 +236,13 @@ fn mount_prefs_legacy_and_resident_roundtrip() {
     old.as_object_mut().unwrap().remove("metaMode");
     old.as_object_mut().unwrap().remove("mountMode");
     old.as_object_mut().unwrap().remove("autoGc");
+    old.as_object_mut().unwrap().remove("autoMount");
     let mut prefs: MountPrefs = serde_json::from_value(old).unwrap();
     assert_eq!(prefs.meta_mode, MetaMode::Sqlite);
     assert!(prefs.net && prefs.mount_mode.is_none());
     assert_eq!(prefs.options().unwrap().auto_gc, None);
+    assert!(!prefs.auto_mount);
+    prefs.auto_mount = true;
     prefs.auto_gc = Some(false);
     prefs.net = false;
     assert!(!prefs.options().unwrap().mount_manager);
@@ -244,5 +250,6 @@ fn mount_prefs_legacy_and_resident_roundtrip() {
     let json = serde_json::to_value(&prefs).unwrap();
     assert_eq!(json["metaMode"], "resident");
     assert_eq!(json["autoGc"], false);
+    assert_eq!(json["autoMount"], true);
     assert_eq!(serde_json::from_value::<MountPrefs>(json).unwrap().meta_mode, MetaMode::Resident);
 }

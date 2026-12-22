@@ -22,7 +22,7 @@ import { UpdateCheck } from "./components/UpdateCheck";
 import { LogDrawer } from "./components/LogDrawer";
 import type { MountTask, ActiveMountInfo, AppConfig, StoreEntry, StoreTab, UpdateNotice } from "./types";
 import { DriveView } from "./views/DriveView";
-import { SettingsView } from "./views/SettingsView";
+import { LoginStartup, SettingsView } from "./views/SettingsView";
 import { StorageView } from "./views/StorageView";
 
 const STORE_TABS: { key: StoreTab; label: string; icon: typeof FolderKanban }[] = [
@@ -471,6 +471,11 @@ export default function App() {
                 <Plus className="w-4 h-4" />
                 添加 / 初始化第一个 Store
               </button>
+              {bootstrapped && (
+                <div className="w-full max-w-xl text-left">
+                  <LoginStartup onToast={notify} />
+                </div>
+              )}
             </div>
           ) : activeTab === "drive" ? (
             <DriveView

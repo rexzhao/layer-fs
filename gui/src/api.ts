@@ -25,6 +25,8 @@ import type {
 } from "./types";
 
 export const api = {
+  loginStartup: (mode?: "off" | "window" | "background") =>
+    invoke<[string, string]>("login_startup", { mode: mode ?? null }),
   getBootstrap: () => invoke<BootstrapPayload>("get_bootstrap"),
   refreshMounts: () => invoke<[ActiveMountInfo[], string[]]>("refresh_mounts"),
   previewStoreUpgrade: (path: string) => invoke<string | null>("preview_store_upgrade", { path }),

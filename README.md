@@ -60,6 +60,28 @@ version and the new GUI shows a notice to unmount and remount them; new mounts
 use the updated executable. The release page link remains available for manual
 downloads.
 
+### Start and mount at Windows sign-in
+
+1. In **设置与规则 → 开机自启动**, choose **登录后仅后台挂载** to mount without a
+   window, or **登录后挂载并显示主窗口** to also open the GUI. This setting applies
+   immediately to the current Windows user. Choose **关闭** to remove the entry.
+2. For each store, choose **登录时自动挂载此库** and click **保存设置**. The login
+   worker uses the saved workspace, mount point, mode and cache settings.
+   Both startup and per-store mounting default to off.
+
+The GUI registers a least-privilege logon task with no added delay. If task
+registration is refused, the GUI can use the current user's Run entry, which
+Windows may delay. Keep the executable at the registered path. These options
+apply at interactive sign-in. Manual launches and update restarts leave
+mounts alone.
+
+The worker starts independent stores in parallel without waiting for WebView2.
+It waits up to 30 seconds for missing store configuration or the WinFsp DLL.
+Existing mounts and occupied locations are skipped. Mount Manager still needs
+same-account UAC approval. Use ordinary disk or network mode for unattended
+mounts. See **上次自动挂载结果** or `%LOCALAPPDATA%\dedupfs-gui\startup.log`
+for the last run.
+
 ## Quick start
 
 ```powershell
