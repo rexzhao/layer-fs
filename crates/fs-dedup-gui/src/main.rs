@@ -197,6 +197,7 @@ fn main() {
             commands::delete_store_path,
             commands::list_vcs_branches,
             commands::switch_vcs_branch,
+            commands::manage_cache,
             commands::run_dedup,
             commands::run_gc,
             commands::run_fsck,

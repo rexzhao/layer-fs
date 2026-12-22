@@ -14,6 +14,7 @@ import {
 import { api, errorMessage, fmtBytes, fmtNum } from "../api";
 import type {
   ActiveMountInfo,
+  CacheAction,
   DedupResult,
   FsckSummary,
   GcSummary,
@@ -38,6 +39,29 @@ export function StorageView({ store, activeMount, onMountTask, onMountsChanged, 
   const [updatedAt, setUpdatedAt] = useState<string | null>(initialCached?.updatedAt ?? null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const cache = activeMount?.runtime?.cache;
+  const [cacheBusy, setCacheBusy] = useState(false);
+  const [cacheInput, setCacheInput] = useState("");
+  const mib = Number(cacheInput);
+  const validLimit = cacheInput !== "" && Number.isInteger(mib) && mib >= 0 && mib <= 8192;
+  useEffect(() => setCacheInput(""), [activeMount?.pid]);
+
+  const manageCache = async (action: CacheAction) => {
+    if (!activeMount || cacheBusy) return;
+    setCacheBusy(true);
+    try {
+      const result = await api.manageCache(store.id, activeMount.pid, action);
+      if (typeof action === "object") setCacheInput("");
+      onToast("操作完成，读取缓存 " + fmtBytes(result.bytes) + " / " + fmtBytes(result.limit)
+        + "，Pack 读取句柄 " + result.pack_readers + " 个");
+      await onMountsChanged();
+    } catch (e) {
+      onToast(errorMessage(e), "err");
+    } finally {
+      setCacheBusy(false);
+    }
+  };
 
   // Maintenance state
   const [dedupIdle, setDedupIdle] = useState(0);
@@ -341,6 +365,56 @@ export function StorageView({ store, activeMount, onMountTask, onMountsChanged, 
         </div>
         <p className="text-slate-500">每分钟检查一次。连续两次确认包已完全废弃且旧读取结束后，每轮最多回收 4 个包、合计 512 MiB。</p>
       </section>
+
+      {activeMount && (
+        <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 text-xs">
+          <h2 className="text-sm font-semibold">本次挂载的读取缓存 · {activeMount.mount_point}</h2>
+          {!activeMount.responsive || !cache ? <p>暂时无法获取挂载状态。</p>
+            : cache.pack_readers == null ? <p>当前挂载不支持在线调整，使用新版重新挂载后可用。</p>
+            : <>
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="font-mono">{fmtBytes(cache.bytes)} / {fmtBytes(cache.limit)}</span>
+                <button disabled={cacheBusy} onClick={() => void manageCache("clear")}
+                  className="rounded-lg border border-slate-200 px-3 py-1.5 hover:bg-slate-50 disabled:opacity-50">释放读取缓存</button>
+                <span>Pack 读取句柄 {cache.pack_readers} 个</span>
+                <button disabled={cacheBusy} onClick={() => void manageCache("trim-handles")}
+                  className="rounded-lg border border-slate-200 px-3 py-1.5 hover:bg-slate-50 disabled:opacity-50">释放空闲句柄</button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label>上限（MiB）
+                  <input type="number" min={0} max={8192} placeholder={String(cache.limit / 1048576)}
+                    value={cacheInput} disabled={cacheBusy} onChange={(e) => setCacheInput(e.target.value)}
+                    className="ml-1 w-24 rounded-lg border border-slate-300 px-2 py-1.5 font-mono" />
+                </label>
+                <button disabled={cacheBusy || !validLimit} onClick={() => void manageCache({ resize: mib * 1048576 })}
+                  className="rounded-lg bg-blue-600 text-white px-3 py-1.5 hover:bg-blue-700 disabled:opacity-50">调整缓存上限</button>
+                <span className="text-slate-500">0–8192，0 关闭读取缓存。下次挂载仍按设置使用 {store.mountPrefs.cacheMb} MiB。</span>
+              </div>
+              <p className="text-slate-500">仅释放 Pack 读取资源。正在读取的数据会保留到读取结束，常驻索引和待写入数据不受影响。</p>
+            </>}
+        </section>
+      )}
+
+      {s?.fragmentation && (
+        <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 text-xs">
+          <h2 className="text-sm font-semibold">已封包碎片分布 · 上次统计</h2>
+          <table className="w-full text-right tabular-nums text-slate-700">
+            <thead><tr className="text-slate-500">
+              <th className="text-left">废弃占比</th><th>包数</th><th>存活数据</th><th>废弃数据</th>
+            </tr></thead>
+            <tbody>{s.fragmentation.buckets.map((group, i) => (
+              <tr key={i} className="border-t border-slate-100">
+                <td className="py-1 text-left">{["低于 30%", "30% 至不足 50%", "50% 至不足 75%", "75% 至不足 90%", "90% 及以上"][i]}</td>
+                <td>{fmtNum(group.packs)}</td><td>{fmtBytes(group.live_bytes)}</td><td>{fmtBytes(group.dead_bytes)}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+          <p>废弃至少 90% 且存活不超过 16 MiB 的包共 {s.fragmentation.candidates.packs} 个，搬迁 {fmtBytes(s.fragmentation.candidates.live_bytes)} 可回收约 {fmtBytes(s.fragmentation.candidates.dead_bytes)}。
+            {s.fragmentation.best.packs > 0 && <>其中单包最多可回收约 {fmtBytes(s.fragmentation.best.dead_bytes)}，需搬迁 {fmtBytes(s.fragmentation.best.live_bytes)}。</>}
+          </p>
+          <p className="text-slate-500">仅统计部分废弃且账目相符的已封包。按元数据估算，未校验内容。在线不会搬迁，离线 GC 按下方阈值执行。</p>
+        </section>
+      )}
 
       {/* 3 Maintenance Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">

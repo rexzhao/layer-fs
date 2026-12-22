@@ -122,6 +122,7 @@ dedupfs clone [src_ws] <new_ws>
 dedupfs rm <ws>
 dedupfs list
 dedupfs stats [--rebuild]
+dedupfs cache [--pid N] clear | trim-handles | resize <size>
 dedupfs dedup [ws] [--idle 0]
 dedupfs gc [--threshold 30]
 dedupfs fsck [--fix] [--verify-packs] [--verify-stats]
@@ -252,6 +253,15 @@ under `runtime.maintenance.auto_gc`.
 For partially live packs, oversized packs or orphan files left by interrupted
 deletion, unmount and use `dedupfs gc`. See the [P9 validation report](docs/perf-results/p9.md).
 
+`dedupfs stats` and **空间与维护 → 刷新统计** also group partially dead,
+sealed packs by dead bytes divided by total pack size. The estimate covers
+packs with consistent accounting, at least 90% dead space and at most 16 MiB
+of live records each. It shows the total and the single largest potential
+recovery. It reads pack metadata only. Offline GC still uses its own
+`--threshold` and verifies records before moving them. A mismatch between
+a live record's codec and its database entry causes GC to skip that pack.
+Use `fsck --verify-packs` to check for these mismatches.
+
 ### Resident metadata on Windows (experimental)
 
 SQLite is the default. For repeated scans of large trees, add `--meta-mode resident`
@@ -281,6 +291,22 @@ WAL size, checkpoint progress and the latest deduplication sweep. These values
 also appear under `runtime` in `dedupfs mounts`. Older daemons have no runtime
 snapshot. A daemon with a held lock and an unavailable control pipe appears as
 `responsive: false`. Retry after checking the mount log.
+
+Use **空间与维护** or the following commands to adjust a live mount.
+If the store has several mounts, add `--pid N` after `cache` using the PID
+from `dedupfs mounts`.
+
+```powershell
+dedupfs --store F:\my-store cache clear
+dedupfs --store F:\my-store cache trim-handles
+dedupfs --store F:\my-store cache resize 128M
+```
+
+`clear` drops cached read data while keeping the budget. `trim-handles`
+closes idle Pack readers. `resize 0` disables the decoded read cache.
+These operations leave the resident index, dirty writes, Windows file cache
+and next mount's settings alone. Ongoing reads can retain buffers until they
+finish. See the [P10 validation report](docs/perf-results/p10.md).
 
 - `--fast-read` enables persistent Windows caching and keeps Cleanup callbacks
   for read-only opens. After application close, cached references may remain

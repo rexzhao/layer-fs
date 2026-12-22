@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 pub const PACK_MAGIC: &[u8; 8] = b"DDFSPCK1";
@@ -264,6 +265,8 @@ pub struct CacheStats {
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_readers: Option<usize>,
 }
 
 // A raw page never satisfies a whole-chunk lookup or a different page's flight.
@@ -287,6 +290,7 @@ struct CacheShard {
     misses: u64,
     evictions: u64,
     map: HashMap<CacheKey, (Arc<[u8]>, bool)>,
+    generation: u64,
     in_flight: HashMap<CacheKey, SingleFlightSlot>,
     order: VecDeque<CacheKey>,
     // One replaceable scan block per shard under pressure, within the byte budget.
@@ -299,6 +303,7 @@ impl CacheShard {
     fn new(limit: usize) -> Self {
         Self {
             map: HashMap::new(),
+            generation: 0,
             in_flight: HashMap::new(),
             order: VecDeque::new(),
             scan: None,
@@ -334,26 +339,14 @@ impl CacheShard {
         None
     }
 
-    fn insert(&mut self, key: CacheKey, data: Arc<[u8]>, scan: bool) {
-        if self.limit == 0 || data.len() > self.limit {
-            return;
-        }
-        if let Some((_, referenced)) = self.map.get_mut(&key) {
-            *referenced = true;
-            return;
-        }
-        // Split/decoded blocks already cost an allocation. Reuse spare room for
-        // them on a second pass, reserving space for one maximum-size boundary.
-        let transient = scan
-            && self.bytes.saturating_add(data.len())
-                > self.limit.saturating_sub(crate::chunker::MAX_CHUNK_BYTES);
-        if transient || self.bytes.saturating_add(data.len()) > self.limit {
+    fn evict_to(&mut self, budget: usize, transient: bool) {
+        if transient || self.bytes > budget {
             if let Some((_, old)) = self.scan.take() {
                 self.bytes -= old.len();
                 self.evictions += 1;
             }
         }
-        while self.bytes.saturating_add(data.len()) > self.limit {
+        while self.bytes > budget {
             let Some(cand) = self.order.pop_front() else {
                 break;
             };
@@ -370,6 +363,22 @@ impl CacheShard {
                 self.bytes = self.bytes.saturating_sub(old.len());
             }
         }
+    }
+
+    fn insert(&mut self, key: CacheKey, data: Arc<[u8]>, scan: bool) {
+        if self.limit == 0 || data.len() > self.limit {
+            return;
+        }
+        if let Some((_, referenced)) = self.map.get_mut(&key) {
+            *referenced = true;
+            return;
+        }
+        // Split/decoded blocks already cost an allocation. Reuse spare room for
+        // them on a second pass, reserving space for one maximum-size boundary.
+        let transient = scan
+            && self.bytes.saturating_add(data.len())
+                > self.limit.saturating_sub(crate::chunker::MAX_CHUNK_BYTES);
+        self.evict_to(self.limit - data.len(), transient);
         self.bytes += data.len();
         if let (true, CacheKey::Whole(hash)) = (transient, key) {
             self.scan = Some((hash, data));
@@ -456,7 +465,11 @@ fn validate_record_header(record: &[u8], hash: &Hash32, loc: ChunkLoc) -> Result
     let codec = Codec::from_u8(record[4])?;
     let raw_len = u32::from_le_bytes(record[8..12].try_into().unwrap());
     let stored_len = u32::from_le_bytes(record[12..16].try_into().unwrap());
-    if raw_len != loc.raw_len || stored_len != loc.stored_len || &record[16..48] != hash {
+    if codec != loc.codec
+        || raw_len != loc.raw_len
+        || stored_len != loc.stored_len
+        || &record[16..48] != hash
+    {
         return Err(Error::Corrupt(format!(
             "chunk header mismatch in pack {} at offset {}",
             loc.pack_id, loc.offset
@@ -472,7 +485,7 @@ pub struct PackStore {
     writer: Mutex<PackWriter>,
     readers: RwLock<ReaderPool>,
     cache: Vec<Mutex<CacheShard>>,
-    cache_limit: usize,
+    cache_limit: AtomicUsize,
     // A collision only loses a sequential hint. Data is always keyed by content.
     read_ends: Mutex<[(u64, u64, bool); CACHE_SHARDS]>,
     verify_reads: bool,
@@ -495,7 +508,7 @@ impl PackStore {
             writer: Mutex::new(PackWriter::new(packs_dir, pack_target_bytes, next_pack_id)),
             readers: RwLock::new(ReaderPool::new()),
             cache,
-            cache_limit: per_shard * CACHE_SHARDS,
+            cache_limit: AtomicUsize::new(per_shard * CACHE_SHARDS),
             read_ends: Mutex::new([(0, 0, false); CACHE_SHARDS]),
             verify_reads: true,
         }
@@ -503,8 +516,9 @@ impl PackStore {
 
     pub(crate) fn read_mode(&self, id: u64, size: u64, offset: u64, len: usize) -> ReadMode {
         let small = len <= PAGE_BYTES && !self.verify_reads;
-        let oversized = size > self.cache_limit as u64;
-        if self.cache_limit == 0 {
+        let limit = self.cache_limit.load(Ordering::Relaxed);
+        let oversized = size > limit as u64;
+        if limit == 0 {
             return if small { ReadMode::Small } else { ReadMode::Normal };
         }
         if size < crate::chunker::MIN_CHUNK_BYTES as u64 || (!small && !oversized) {
@@ -529,9 +543,55 @@ impl PackStore {
         }
     }
 
+    // Only the single mount control thread changes budgets. Readers take one
+    // shard at a time and use the atomic total only as a read-mode hint.
+    pub(crate) fn adjust_cache(&self, limit: Option<usize>) {
+        for shard in &self.cache {
+            let mut s = shard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(bytes) = limit {
+                s.limit = bytes / CACHE_SHARDS;
+            }
+            let budget = s.limit;
+            if limit.is_none() || budget == 0 {
+                // Keep flight slots alive for waiters. An old leader may publish
+                // its result but must not refill the cache after a clear.
+                s.generation = s.generation.wrapping_add(1);
+                s.evictions += s.map.len() as u64 + u64::from(s.scan.is_some());
+                s.bytes = 0;
+                let retired = (std::mem::take(&mut s.map), std::mem::take(&mut s.order), s.scan.take());
+                drop(s);
+                drop(retired);
+            } else {
+                s.evict_to(budget, false);
+            }
+        }
+        if let Some(bytes) = limit {
+            self.cache_limit.store(bytes / CACHE_SHARDS * CACHE_SHARDS, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn trim_idle_readers(&self) {
+        let mut readers = self.readers.write().unwrap();
+        let ReaderPool { handles, order } = &mut *readers;
+        let mut retired = Vec::new();
+        order.retain(|id| {
+            if handles.get(id).is_some_and(|file| Arc::strong_count(file) == 1) {
+                retired.push(handles.remove(id).unwrap());
+                false
+            } else {
+                true
+            }
+        });
+        drop(readers);
+        drop(retired);
+    }
+
     // Counters use the existing shard locks. Never hold two shards at once.
     pub(crate) fn cache_stats(&self) -> CacheStats {
-        let mut stats = CacheStats::default();
+        let mut stats = CacheStats {
+            pack_readers: Some(self.reader_count()),
+            ..Default::default()
+        };
         for shard in &self.cache {
             let s = shard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             stats.bytes += s.bytes;
@@ -615,7 +675,7 @@ impl PackStore {
             && !self.verify_reads
             && loc.codec == Codec::None
             && loc.raw_len as usize >= crate::chunker::MIN_CHUNK_BYTES;
-        if self.cache_limit == 0 {
+        if self.cache_limit.load(Ordering::Relaxed) == 0 {
             if partial {
                 return self.read_raw_range(hash, loc, slice_start, dst);
             }
@@ -678,7 +738,7 @@ impl PackStore {
     /// `FILE_FLAG_OVERLAPPED` parallel kernel I/O, single-flight decompression coalescing, and
     /// single-allocation decompression directly into `Arc<[u8]>`.
     pub fn read_chunk(&self, hash: &Hash32, loc: ChunkLoc) -> Result<Arc<[u8]>> {
-        if self.cache_limit == 0 {
+        if self.cache_limit.load(Ordering::Relaxed) == 0 {
             return self.read_chunk_uncached(hash, loc, self.verify_reads);
         }
         self.read_cached(CacheKey::Whole(*hash), loc, false)
@@ -687,7 +747,7 @@ impl PackStore {
     fn read_cached(&self, key: CacheKey, loc: ChunkLoc, scan: bool) -> Result<Arc<[u8]>> {
         let (CacheKey::Whole(hash) | CacheKey::Page(hash, _)) = &key;
         let shard_idx = (hash[0] as usize) & (CACHE_SHARDS - 1);
-        let leader_slot = {
+        let (leader_slot, generation) = {
             let wait = io::CACHE_WAIT.start();
             let mut shard = self.cache[shard_idx]
                 .lock()
@@ -716,7 +776,7 @@ impl PackStore {
             }
             let slot: SingleFlightSlot = Arc::new((Mutex::new(None), Condvar::new()));
             shard.in_flight.insert(key, Arc::clone(&slot));
-            slot
+            (slot, shard.generation)
         };
 
         // RAII guard (N6): guarantees `in_flight` removal and waiter wakeup even if the leader
@@ -726,6 +786,7 @@ impl PackStore {
             key: CacheKey,
             slot: SingleFlightSlot,
             completed: bool,
+            generation: u64,
         }
         impl InFlightGuard<'_> {
             fn complete(mut self, outcome: &Result<Arc<[u8]>>, scan: bool) {
@@ -740,7 +801,9 @@ impl PackStore {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Ok(arc) = outcome {
-                        shard.insert(self.key, Arc::clone(arc), scan);
+                        if shard.generation == self.generation {
+                            shard.insert(self.key, Arc::clone(arc), scan);
+                        }
                     }
                     shard.in_flight.remove(&self.key);
                 }
@@ -775,6 +838,7 @@ impl PackStore {
             shard: &self.cache[shard_idx],
             key,
             slot: leader_slot,
+            generation,
             completed: false,
         };
 
@@ -939,22 +1003,9 @@ impl PackStore {
         let total_len = RECORD_HEADER_BYTES + loc.stored_len as usize;
         let mut record = vec![0u8; total_len];
         file.read_exact_at(loc.offset, &mut record)?;
-        let magic = u32::from_le_bytes(record[0..4].try_into().unwrap());
-        let codec = Codec::from_u8(record[4])?;
-        let raw_len = u32::from_le_bytes(record[8..12].try_into().unwrap());
-        let stored_len = u32::from_le_bytes(record[12..16].try_into().unwrap());
-        if magic != RECORD_MAGIC
-            || raw_len != loc.raw_len
-            || stored_len != loc.stored_len
-            || &record[16..48] != hash
-        {
-            return Err(Error::Corrupt(format!(
-                "corrupt record during GC in pack {} at offset {}",
-                loc.pack_id, loc.offset
-            )));
-        }
+        let codec = validate_record_header(&record, hash, loc)?;
         let stored = &record[RECORD_HEADER_BYTES..];
-        let raw = decompress_chunk_arc(codec, stored, raw_len as usize)?;
+        let raw = decompress_chunk_arc(codec, stored, loc.raw_len as usize)?;
         if crate::chunker::blake3_hash(&raw) != *hash {
             return Err(Error::Corrupt(format!(
                 "chunk payload checksum mismatch during GC in pack {} at offset {}",
@@ -1058,6 +1109,54 @@ mod tests {
             "expected Corrupt checksum mismatch, got {err:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resizing_and_clearing_preserve_flights_and_outstanding_buffers() {
+        let store = PackStore::open(PathBuf::new(), 0, 1, CACHE_SHARDS * 8);
+        let key = CacheKey::Whole([0; 32]);
+        let data: Arc<[u8]> = Arc::from([7; 4]);
+        let flight = Arc::new((Mutex::new(None), Condvar::new()));
+        {
+            let mut shard = store.cache[0].lock().unwrap();
+            shard.insert(key, Arc::clone(&data), false);
+            shard.insert(CacheKey::Whole([1; 32]), Arc::from([0; 4]), true);
+            shard.in_flight.insert(CacheKey::Page([0; 32], 0), Arc::clone(&flight));
+        }
+        store.adjust_cache(Some(CACHE_SHARDS * 4));
+        assert_eq!(store.cache_stats().bytes, 4);
+        assert!(store.cache[0].lock().unwrap().scan.is_none());
+        store.adjust_cache(None);
+        let stats = store.cache_stats();
+        assert_eq!((stats.bytes, stats.limit), (0, CACHE_SHARDS * 4));
+        assert_eq!(data.as_ref(), &[7; 4]);
+        let mut shard = store.cache[0].lock().unwrap();
+        assert_eq!(shard.generation, 1);
+        assert!(Arc::ptr_eq(shard.in_flight.values().next().unwrap(), &flight));
+        assert!(shard.get(key).is_none());
+        drop(shard);
+        store.adjust_cache(Some(0));
+        store.cache[0].lock().unwrap().insert(key, Arc::clone(&data), false);
+        assert_eq!(store.cache_stats().bytes, 0);
+        store.adjust_cache(Some(CACHE_SHARDS * 8));
+        store.cache[0].lock().unwrap().insert(key, data, false);
+        assert_eq!(store.cache_stats().bytes, 4);
+    }
+
+    #[test]
+    fn trim_skips_busy_reader_and_releases_it_when_idle() {
+        let dir = std::env::temp_dir().join(format!("trim-{}-{}", std::process::id(), crate::meta::now_ns()));
+        fs::create_dir(&dir).unwrap();
+        let store = PackStore::open(dir.clone(), 1024, 1, 0);
+        fs::write(pack_path(&dir, 1), [1; 16]).unwrap();
+        let reader = store.open_reader(1).unwrap();
+        store.trim_idle_readers();
+        assert_eq!(store.reader_count(), 1);
+        drop(reader);
+        store.trim_idle_readers();
+        assert_eq!(store.reader_count(), 0);
+        assert!(store.readers.read().unwrap().order.is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

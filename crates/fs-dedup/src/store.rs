@@ -28,6 +28,8 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub(crate) mod auto_gc;
+#[cfg(test)]
+mod gc_tests;
 
 const INODE_LOCK_STRIPES: usize = 1024;
 const KNOWN_SHARDS: usize = 64;
@@ -1157,26 +1159,24 @@ impl DedupStore {
                     r.get::<_, i64>(2)? as u64,
                     r.get::<_, i64>(3)? as u32,
                     r.get::<_, i64>(4)? as u32,
-                    r.get::<_, i64>(5)? as u8,
+                    r.get::<_, i64>(5)?,
                 ))
             })?;
             let mut out = Vec::new();
             for row in rows {
-                let (hb, pack_id, offset, raw_len, stored_len, codec_u8) = row?;
+                let (hb, pack_id, offset, raw_len, stored_len, codec_id) = row?;
                 if hb.len() == 32 {
-                    if let Ok(codec) = Codec::from_u8(codec_u8) {
-                        let h: Hash32 = hb.try_into().unwrap();
-                        out.push((
-                            h,
-                            ChunkLoc {
-                                pack_id,
-                                offset,
-                                raw_len,
-                                stored_len,
-                                codec,
-                            },
-                        ));
-                    }
+                    let codec = Codec::from_db(codec_id)?;
+                    out.push((
+                        hb.try_into().unwrap(),
+                        ChunkLoc {
+                            pack_id,
+                            offset,
+                            raw_len,
+                            stored_len,
+                            codec,
+                        },
+                    ));
                 }
             }
             (pack_ids, out)
@@ -1640,6 +1640,7 @@ impl DedupStore {
         Ok(StoreStats {
             empty_packs,
             empty_pack_bytes,
+            fragmentation: auto_gc::fragmentation(conn)?,
             workspaces,
             total_files,
             total_logical_bytes: total_logical,
@@ -1705,8 +1706,9 @@ impl DedupStore {
 
     /// Computes aggregate store statistics using a lock-free read-only SQLite connection.
     pub fn read_stats_readonly(dir: impl AsRef<Path>) -> Result<StoreStats> {
-        let (meta_path, conn) = Self::open_readonly_meta_for_dir(dir)?;
-        Self::query_stats(&conn, &meta_path, None)
+        let (meta_path, mut conn) = Self::open_readonly_meta_for_dir(dir)?;
+        let tx = conn.transaction()?;
+        Self::query_stats(&tx, &meta_path, None)
     }
 
     /// GUI overview: one WAL snapshot, one scan of inodes, no startup recovery or writer lock.
@@ -4292,13 +4294,19 @@ impl DedupStore {
         self.scrub_unsealed_packs_if_interrupted_locked()?;
         // Apply any pending deferred releases before scanning live/dead pack accounting.
         self.replay_pending_releases_locked()?;
+        // A private connection keeps FULL in effect for every destructive transaction,
+        // without changing the foreground writer's durability on success or failure.
+        let mut conn = crate::meta::open_guarded_connection(&self.meta_path)?;
+        conn.execute_batch("PRAGMA synchronous = FULL;")?;
+        if conn.pragma_query_value(None, "synchronous", |row| row.get::<_, i32>(0))? != 2 {
+            return Err(Error::Other("GC requires synchronous=FULL".into()));
+        }
         // Seal any active writer pack first so pack boundaries stay clean.
         {
             let mut pw = self.packs.writer();
             pw.seal_active()?;
             let updates = pw.take_pack_updates();
             if !updates.is_empty() {
-                let mut conn = self.meta.lock().unwrap();
                 let tx = begin_write_tx(&mut conn)?;
                 upsert_pack_updates(&tx, &updates)?;
                 tx.commit()?;
@@ -4306,7 +4314,6 @@ impl DedupStore {
         }
 
         let pack_rows: Vec<(u64, u64, u64, u64)> = {
-            let conn = self.meta.lock().unwrap();
             let mut stmt = conn.prepare(
                 "SELECT pack_id, size_bytes, live_bytes, dead_bytes FROM packs ORDER BY pack_id ASC",
             )?;
@@ -4326,10 +4333,9 @@ impl DedupStore {
         };
 
         let mut summary = GcSummary::default();
-        for (pack_id, size_bytes, live_bytes, dead_bytes) in pack_rows {
+        'packs: for (pack_id, size_bytes, live_bytes, dead_bytes) in pack_rows {
             if live_bytes == 0 {
                 // Entire pack is dead — delete immediately (corrupt rows do not keep packs alive).
-                let conn = self.meta.lock().unwrap();
                 let live_count: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM chunks WHERE pack_id = ?1 AND corrupt = 0",
                     params![pack_id as i64],
@@ -4337,7 +4343,6 @@ impl DedupStore {
                 )?;
                 if live_count == 0 {
                     conn.execute("DELETE FROM packs WHERE pack_id = ?1", params![pack_id as i64])?;
-                    drop(conn);
                     self.packs.delete_pack_file(pack_id)?;
                     summary.deleted_empty_packs += 1;
                     summary.reclaimed_disk_bytes += size_bytes;
@@ -4355,28 +4360,31 @@ impl DedupStore {
 
             // Compact live healthy chunks out of `pack_id` into fresh pack(s) without re-compressing.
             let live_chunks: Vec<(Hash32, ChunkLoc)> = {
-                let conn = self.meta.lock().unwrap();
                 let mut stmt = conn.prepare(
                     "SELECT hash, offset, raw_len, stored_len, codec FROM chunks WHERE pack_id = ?1 AND corrupt = 0 ORDER BY offset ASC",
                 )?;
-                let rows = stmt.query_map(params![pack_id as i64], |r| {
-                    let h: Vec<u8> = r.get(0)?;
-                    let hash: Hash32 = h.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?;
-                    Ok((
+                let mut rows = stmt.query(params![pack_id as i64])?;
+                let mut out = Vec::new();
+                while let Some(r) = rows.next()? {
+                    let hash: Hash32 = r.get(0)?;
+                    let codec = match Codec::from_db(r.get(4)?) {
+                        Ok(codec) => codec,
+                        Err(err) => {
+                            eprintln!("[gc] skipping corrupt pack {pack_id}: {err}");
+                            summary.skipped_corrupt_packs += 1;
+                            continue 'packs;
+                        }
+                    };
+                    out.push((
                         hash,
                         ChunkLoc {
                             pack_id,
                             offset: r.get::<_, i64>(1)? as u64,
-                            raw_len: r.get::<_, i64>(2)? as u32,
-                            stored_len: r.get::<_, i64>(3)? as u32,
-                            codec: Codec::from_u8(r.get::<_, i64>(4)? as u8)
-                                .unwrap_or(Codec::None),
+                            raw_len: r.get(2)?,
+                            stored_len: r.get(3)?,
+                            codec,
                         },
-                    ))
-                })?;
-                let mut out = Vec::new();
-                for row in rows {
-                    out.push(row?);
+                    ));
                 }
                 out
             };
@@ -4417,48 +4425,45 @@ impl DedupStore {
             {
                 let mut pw = self.packs.writer();
                 for (hash, old_loc, payload) in verified_chunks {
+                    #[cfg(test)]
+                    gc_tests::fail_if_armed(gc_tests::Fault::Append)?;
                     let new_loc = pw.append(&hash, old_loc.codec, old_loc.raw_len, &payload)?;
                     moved.push((hash, new_loc));
                 }
                 // Durably sync compacted pack bytes BEFORE updating SQLite and deleting old pack!
+                #[cfg(test)]
+                gc_tests::fail_if_armed(gc_tests::Fault::Sync)?;
                 pw.sync_data()?;
                 pack_updates.extend(pw.take_pack_updates());
             }
 
             {
-                let mut conn = self.meta.lock().unwrap();
-                let _ = conn.execute_batch("PRAGMA synchronous = FULL;");
-                let commit_res: Result<()> = (|| {
-                    let tx = begin_write_tx(&mut conn)?;
-                    upsert_pack_updates(&tx, &pack_updates)?;
-                    {
-                        let mut upd = tx.prepare_cached(
-                            "UPDATE chunks SET pack_id = ?1, offset = ?2 WHERE hash = ?3",
-                        )?;
-                        let mut add_live = tx.prepare_cached(
-                            "UPDATE packs SET live_bytes = live_bytes + ?1 WHERE pack_id = ?2",
-                        )?;
-                        for (hash, new_loc) in &moved {
-                            upd.execute(params![
-                                new_loc.pack_id as i64,
-                                new_loc.offset as i64,
-                                hash.as_slice()
-                            ])?;
-                            let rec_bytes =
-                                RECORD_HEADER_BYTES as i64 + i64::from(new_loc.stored_len);
-                            add_live.execute(params![rec_bytes, new_loc.pack_id as i64])?;
-                        }
+                let tx = begin_write_tx(&mut conn)?;
+                upsert_pack_updates(&tx, &pack_updates)?;
+                {
+                    let mut upd = tx.prepare_cached(
+                        "UPDATE chunks SET pack_id = ?1, offset = ?2 WHERE hash = ?3",
+                    )?;
+                    let mut add_live = tx.prepare_cached(
+                        "UPDATE packs SET live_bytes = live_bytes + ?1 WHERE pack_id = ?2",
+                    )?;
+                    for (hash, new_loc) in &moved {
+                        upd.execute(params![
+                            new_loc.pack_id as i64,
+                            new_loc.offset as i64,
+                            hash.as_slice()
+                        ])?;
+                        let rec_bytes =
+                            RECORD_HEADER_BYTES as i64 + i64::from(new_loc.stored_len);
+                        add_live.execute(params![rec_bytes, new_loc.pack_id as i64])?;
                     }
-                    tx.execute("DELETE FROM packs WHERE pack_id = ?1", params![pack_id as i64])?;
-                    tx.commit()?;
-                    Ok(())
-                })();
-                let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
-                commit_res?;
+                }
+                tx.execute("DELETE FROM packs WHERE pack_id = ?1", params![pack_id as i64])?;
+                tx.commit()?;
             }
 
-            self.packs.delete_pack_file(pack_id)?;
             self.clear_chunk_loc_cache();
+            self.packs.delete_pack_file(pack_id)?;
             summary.compacted_packs += 1;
             summary.moved_chunks += moved.len() as u64;
             summary.reclaimed_disk_bytes += dead_bytes;
@@ -4716,15 +4721,15 @@ impl DedupStore {
                         r.get::<_, i64>(2)? as u64,
                         r.get::<_, i64>(3)? as u32,
                         r.get::<_, i64>(4)? as u32,
-                        r.get::<_, i64>(5)? as u8,
+                        r.get::<_, i64>(5)?,
                     ))
                 })?;
                 let mut out = Vec::new();
                 for row in rows {
-                    let (hb, pack_id, offset, raw_len, stored_len, codec_u8) = row?;
+                    let (hb, pack_id, offset, raw_len, stored_len, codec_id) = row?;
                     if hb.len() == 32 {
                         let h: Hash32 = hb.try_into().unwrap();
-                        if let Ok(codec) = Codec::from_u8(codec_u8) {
+                        if let Ok(codec) = Codec::from_db(codec_id) {
                             out.push((
                                 h,
                                 ChunkLoc {
@@ -4792,21 +4797,21 @@ impl DedupStore {
                         )?;
                         let mut out = Vec::with_capacity(suspect_hashes.len());
                         for hash in suspect_hashes {
-                            let row: Option<(u64, u64, u32, u32, u8, i64)> = stmt
+                            let row: Option<(u64, u64, u32, u32, i64, i64)> = stmt
                                 .query_row(params![hash.as_slice()], |r| {
                                     Ok((
                                         r.get::<_, i64>(0)? as u64,
                                         r.get::<_, i64>(1)? as u64,
                                         r.get::<_, i64>(2)? as u32,
                                         r.get::<_, i64>(3)? as u32,
-                                        r.get::<_, i64>(4)? as u8,
+                                        r.get::<_, i64>(4)?,
                                         r.get::<_, i64>(5)?,
                                     ))
                                 })
                                 .optional()?;
                             match row {
                                 None => out.push((hash, None)),
-                                Some((pid, off, rlen, slen, codec_u8, corrupt)) => {
+                                Some((pid, off, rlen, slen, codec_id, corrupt)) => {
                                     if corrupt != 0 {
                                         out.push((
                                             hash,
@@ -4821,7 +4826,7 @@ impl DedupStore {
                                                 true,
                                             )),
                                         ));
-                                    } else if let Ok(codec) = Codec::from_u8(codec_u8) {
+                                    } else if let Ok(codec) = Codec::from_db(codec_id) {
                                         out.push((
                                             hash,
                                             Some((

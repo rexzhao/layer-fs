@@ -95,6 +95,7 @@ fn print_help() {
            dedupfs rm <ws>\n  \
            dedupfs list\n  \
            dedupfs stats [--rebuild]\n  \
+           dedupfs cache [--pid N] clear | trim-handles | resize <size>\n  \
            dedupfs dedup [ws] [--idle 0]\n  \
            dedupfs gc [--threshold 30]\n  \
            dedupfs fsck [--fix] [--verify-packs] [--verify-stats]\n  \
@@ -816,6 +817,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "online GC      : {} empty packs ({} eligible)",
                 s.empty_packs, fmt_bytes(s.empty_pack_bytes)
             );
+            let frag = &s.fragmentation;
+            for (range, group) in ["<30%", "30..<50%", "50..<75%", "75..<90%", ">=90%"]
+                .iter().zip(&frag.buckets)
+            {
+                println!("sealed mixed   : {range:>8} dead: {} packs, {} live, {} dead",
+                    group.packs, fmt_bytes(group.live_bytes), fmt_bytes(group.dead_bytes));
+            }
+            println!("offline estimate (>=90% dead, <=16 MiB live): {} packs, rewrite {}, reclaim ~{}",
+                frag.candidates.packs, fmt_bytes(frag.candidates.live_bytes), fmt_bytes(frag.candidates.dead_bytes));
+            println!("best one pack  : rewrite {}, reclaim ~{}",
+                fmt_bytes(frag.best.live_bytes), fmt_bytes(frag.best.dead_bytes));
             println!(
                 "overlay files  : {} files ({})",
                 s.overlay_files,
@@ -827,6 +839,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 fmt_bytes(physical),
                 saved_pct
             );
+        }
+        "cache" => {
+            use fs_dedup::mount::{manage_cache, CacheAction};
+            let (pid, command) = match &args[1..] {
+                [flag, id, rest @ ..] if flag == "--pid" => {
+                    (Some(id.parse::<u32>().map_err(|_| "invalid mount PID")?), rest)
+                }
+                rest => (None, rest),
+            };
+            let action = match command {
+                [cmd] if cmd == "clear" => CacheAction::Clear,
+                [cmd] if cmd == "trim-handles" => CacheAction::TrimHandles,
+                [cmd, size] if cmd == "resize" => CacheAction::Resize(
+                    usize::try_from(parse_size(size)?).map_err(|_| "cache size too large")?,
+                ),
+                _ => return Err("usage: dedupfs [--store <dir>] cache [--pid N] clear | trim-handles | resize <size>".into()),
+            };
+            let store = discover_store(explicit_store.as_deref())?;
+            let stats = manage_cache(&store, pid, action).map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string(&stats).unwrap());
         }
         "dedup" => {
             let mut idle_secs = 0u64;

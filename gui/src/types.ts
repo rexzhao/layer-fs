@@ -29,6 +29,8 @@ export interface AppConfig {
 }
 
 export type MountTask = "启动中" | "卸载中" | "正在回收空间";
+export type CacheAction = "clear" | "trim-handles" | { resize: number };
+
 export interface RuntimeStats {
   uptime_secs: number;
   open_files: number;
@@ -41,7 +43,7 @@ export interface RuntimeStats {
     stale_releases: number;
     pack_readers: number;
   };
-  cache: { bytes: number; limit: number; hits: number; misses: number; evictions: number };
+  cache: { pack_readers?: number; bytes: number; limit: number; hits: number; misses: number; evictions: number };
   dirty_inodes: number;
   dirty_logical_bytes: number | null;
   overlay: [number, number] | null;
@@ -116,7 +118,14 @@ export interface StoreConfig {
   verify_reads: boolean;
 }
 
+interface PackGroup {
+  packs: number;
+  live_bytes: number;
+  dead_bytes: number;
+}
+
 export interface StoreStats {
+  fragmentation: { buckets: PackGroup[]; candidates: PackGroup; best: PackGroup };
   workspaces: number;
   total_files: number;
   total_logical_bytes: number;

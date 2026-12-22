@@ -71,6 +71,12 @@ pub enum Codec {
 }
 
 impl Codec {
+    pub(crate) fn from_db(v: i64) -> Result<Self> {
+        Self::from_u8(
+            u8::try_from(v).map_err(|_| Error::Corrupt(format!("unknown chunk codec id {v}")))?,
+        )
+    }
+
     pub fn from_u8(v: u8) -> Result<Self> {
         match v {
             0 => Ok(Self::None),

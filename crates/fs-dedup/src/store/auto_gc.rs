@@ -22,6 +22,57 @@ pub(super) fn estimate(conn: &Connection) -> rusqlite::Result<(u64, u64)> {
     )
 }
 
+// Estimates only: no chunk traversal, payload reads, or changes to online GC eligibility.
+pub(super) fn fragmentation(conn: &Connection) -> rusqlite::Result<crate::meta::Fragmentation> {
+    let mut result = crate::meta::Fragmentation::default();
+    let mut stmt = conn.prepare(
+        "SELECT size_bytes,live_bytes,dead_bytes FROM packs
+         WHERE sealed=1 AND pack_id>0 AND live_bytes>0 AND dead_bytes>0
+         AND size_bytes=live_bytes+dead_bytes+?1",
+    )?;
+    let mut rows = stmt.query([PACK_HEADER_BYTES as i64])?;
+    while let Some(row) = rows.next()? {
+        let size = row.get::<_, i64>(0)? as u64;
+        let live = row.get::<_, i64>(1)? as u64;
+        let dead = row.get::<_, i64>(2)? as u64;
+        let pct = u128::from(dead) * 100 / u128::from(size);
+        let index = [30, 50, 75, 90].partition_point(|&min| pct >= min);
+        let add = |group: &mut crate::meta::PackGroup| {
+            group.packs += 1;
+            group.live_bytes += live;
+            group.dead_bytes += dead;
+        };
+        add(&mut result.buckets[index]);
+        if pct >= 90 && live <= 16 << 20 {
+            add(&mut result.candidates);
+            if dead > result.best.dead_bytes {
+                result.best = crate::meta::PackGroup::default();
+                add(&mut result.best);
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[test]
+fn fragmentation_boundaries_and_budget() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE packs(pack_id INTEGER PRIMARY KEY, size_bytes,live_bytes,dead_bytes,sealed);
+        INSERT INTO packs VALUES(NULL,1000,0,984,1),(NULL,1000,84,900,0),
+        (NULL,1000,83,900,1),(NULL,1000,984,0,1);").unwrap();
+    for dead in [299, 300, 500, 750, 899, 900, 910] {
+        db.execute("INSERT INTO packs VALUES(NULL,1000,984-?1,?1,1)", [dead]).unwrap();
+    }
+    for live in [16 << 20, (16 << 20) + 1] {
+        db.execute("INSERT INTO packs VALUES(NULL,200000000,?1,199999984-?1,1)", [live]).unwrap();
+    }
+    let stats = fragmentation(&db).unwrap();
+    assert_eq!(stats.buckets.map(|b| b.packs), [1,1,1,2,4]);
+    assert_eq!(stats.candidates.packs, 3);
+    assert_eq!(stats.best.live_bytes, 16 << 20);
+    assert_eq!(stats.candidates.dead_bytes, stats.best.dead_bytes + 1810);
+}
+
 // Readers join before resolving locations, including cache hits. Only the single
 // collector rotates slots, and only after the preceding slot has drained.
 #[derive(Default)]

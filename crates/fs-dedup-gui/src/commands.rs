@@ -735,6 +735,22 @@ pub async fn switch_vcs_branch(
 }
 
 #[tauri::command]
+pub async fn manage_cache(
+    state: State<'_, AppState>,
+    store_id: String,
+    pid: u32,
+    action: fs_dedup::mount::CacheAction,
+) -> Result<fs_dedup::pack::CacheStats, String> {
+    let entry = state.get_store(&store_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        fs_dedup::mount::manage_cache(Path::new(&entry.path), Some(pid), action)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("cache task failed: {e}"))?
+}
+
+#[tauri::command]
 pub async fn run_dedup(
     state: State<'_, AppState>,
     store_id: String,

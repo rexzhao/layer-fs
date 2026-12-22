@@ -141,6 +141,21 @@ pub struct WorkspaceInfo {
     pub overlay_bytes: u64,
 }
 
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct PackGroup {
+    pub packs: u64,
+    pub live_bytes: u64,
+    pub dead_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Fragmentation {
+    /// Lower bounds in percent: 0, 30, 50, 75, 90. Excludes fully dead packs.
+    pub buckets: [PackGroup; 5],
+    pub candidates: PackGroup,
+    pub best: PackGroup,
+}
+
 /// Overall store storage & deduplication statistics.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct StoreStats {
@@ -157,6 +172,7 @@ pub struct StoreStats {
     pub pack_dead_bytes: u64,
     pub empty_packs: u64,
     pub empty_pack_bytes: u64,
+    pub fragmentation: Fragmentation,
     pub meta_db_bytes: u64,
 }
 
@@ -647,7 +663,7 @@ pub fn get_chunk_loc(conn: &Connection, hash: &Hash32) -> Result<Option<ChunkLoc
             offset: offset as u64,
             raw_len: raw_len as u32,
             stored_len: stored_len as u32,
-            codec: Codec::from_u8(codec as u8)?,
+            codec: Codec::from_db(codec)?,
         })),
         None => Ok(None),
     }
@@ -670,7 +686,7 @@ pub fn get_healthy_chunk_loc(conn: &Connection, hash: &Hash32) -> Result<Option<
             offset: offset as u64,
             raw_len: raw_len as u32,
             stored_len: stored_len as u32,
-            codec: Codec::from_u8(codec as u8)?,
+            codec: Codec::from_db(codec)?,
         })),
         None => Ok(None),
     }

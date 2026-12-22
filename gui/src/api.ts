@@ -4,6 +4,8 @@ import type {
   ActiveMountInfo,
   AppConfig,
   BootstrapPayload,
+  CacheAction,
+  RuntimeStats,
   CopyResult,
   DedupResult,
   DeleteResult,
@@ -111,6 +113,8 @@ export const api = {
       createNew,
     }),
 
+  manageCache: (storeId: string, pid: number, action: CacheAction) =>
+    invoke<RuntimeStats["cache"]>("manage_cache", { storeId, pid, action }),
   runDedup: (storeId: string, idleSecs: number) =>
     invoke<DedupResult>("run_dedup", { storeId, idleSecs }),
   runGc: (storeId: string, threshold: number) =>

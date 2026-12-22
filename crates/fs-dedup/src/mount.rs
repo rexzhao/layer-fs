@@ -467,21 +467,21 @@ pub fn active_mount_info_for_store(store_root: &Path) -> Option<(String, String,
     find_mount_pipe(store_root, None)
 }
 
-fn find_mount_pipe(store_root: &Path, ws: Option<&str>) -> Option<(String, String, String)> {
+fn store_mount_records(store_root: &Path) -> impl Iterator<Item = MountRecord> {
     let target = norm_path_key(store_root);
-    let entries = fs::read_dir(mounts_dir()).ok()?;
-    for entry in entries.flatten() {
+    fs::read_dir(mounts_dir()).into_iter().flatten().flatten().filter_map(move |entry| {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
+            return None;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(rec) = serde_json::from_str::<MountRecord>(&raw) else {
-            continue;
-        };
-        if ws.is_some_and(|name| name != rec.workspace) || norm_path_key(Path::new(&rec.store)) != target {
+        let rec: MountRecord = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        (norm_path_key(Path::new(&rec.store)) == target).then_some(rec)
+    })
+}
+
+fn find_mount_pipe(store_root: &Path, ws: Option<&str>) -> Option<(String, String, String)> {
+    for rec in store_mount_records(store_root) {
+        if ws.is_some_and(|name| name != rec.workspace) {
             continue;
         }
         #[cfg(windows)]
@@ -504,6 +504,41 @@ fn find_mount_pipe(store_root: &Path, ws: Option<&str>) -> Option<(String, Strin
 pub fn active_mount_for_store(store_root: &Path) -> Option<String> {
     has_active_mount_lock(store_root)
         .or_else(|| active_mount_info_for_store(store_root).map(|(mp, _, _)| mp))
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheAction {
+    Clear,
+    TrimHandles,
+    Resize(usize),
+}
+
+pub fn manage_cache(
+    root: &Path,
+    pid: Option<u32>,
+    action: CacheAction,
+) -> Result<crate::pack::CacheStats> {
+    #[cfg(windows)]
+    {
+        let mut mounts = store_mount_records(root)
+            .filter(|rec| pid.is_none_or(|id| id == rec.pid) && rec.lock_held());
+        let rec = mounts.next()
+            .ok_or_else(|| Error::Other("no matching live mount for this store".into()))?;
+        if mounts.next().is_some() {
+            return Err(Error::InvalidInput("multiple mounts, specify --pid from dedupfs mounts".into()));
+        }
+        let request = serde_json::to_string(&(rec.pid, action)).unwrap();
+        let reply = win_pipe::send_command(&rec.pipe_name, &format!("cache {request}"))?;
+        let data = reply.strip_prefix("OK ")
+            .ok_or_else(|| Error::Other(reply.trim().to_owned()))?;
+        serde_json::from_str(data).map_err(|_| Error::Other("invalid cache reply".into()))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (root, pid, action);
+        Err(Error::Other("mount control pipe is Windows-only".into()))
+    }
 }
 
 /// Shared CLI/GUI routing. A missing pipe alone never authorizes an offline sweep.
@@ -1673,6 +1708,26 @@ pub(crate) mod win_pipe {
             }
             let cmd = line.trim();
 
+            if let Some(request) = cmd.strip_prefix("cache ") {
+                let Ok((pid, action)) = serde_json::from_str::<(u32, super::CacheAction)>(request) else {
+                    reply_and_disconnect(&mut pipe_file, "ERR invalid cache action\n");
+                    continue;
+                };
+                if pid != std::process::id() {
+                    reply_and_disconnect(&mut pipe_file, "ERR mount changed, refresh and retry\n");
+                    continue;
+                }
+                let packs = store.packs();
+                match action {
+                    super::CacheAction::Clear => packs.adjust_cache(None),
+                    super::CacheAction::TrimHandles => packs.trim_idle_readers(),
+                    super::CacheAction::Resize(bytes) => packs.adjust_cache(Some(bytes)),
+                }
+                let stats = serde_json::to_string(&packs.cache_stats()).unwrap();
+                reply_and_disconnect(&mut pipe_file, &format!("OK {stats}\n"));
+                continue;
+            }
+
             // N8 / M7: Run `dedup [idle_secs]` asynchronously while enforcing single-flight via
             // `dedup_in_progress` (returning `ERR busy` immediately on conflict instead of waiting
             // 5s on `pack.lock`) and tracking the `JoinHandle` so unmount joins it cleanly.
@@ -1963,6 +2018,9 @@ pub(crate) mod win_pipe {
         pipe.flush()?;
         if matches!(cmd, "ping" | "meta" | "status" | "umount" | "umount-force" | "metrics") {
             return read_control_reply(&mut pipe, Duration::from_secs(2));
+        }
+        if cmd.starts_with("cache ") {
+            return read_control_reply(&mut pipe, Duration::from_secs(15));
         }
         // File operations may legitimately take minutes.
         let mut resp = String::new();
