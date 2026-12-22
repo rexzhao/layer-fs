@@ -14,24 +14,12 @@ fn log_dir() -> PathBuf {
         .join("dedupfs-gui")
 }
 
-#[tauri::command]
-pub async fn login_startup(mode: Option<String>) -> Result<(String, String), String> {
-    let mode = mode.as_deref().unwrap_or("query");
-    if !matches!(mode, "off" | "window" | "background" | "query") {
-        return Err("无效的登录启动方式".into());
-    }
-    let mode = mode.to_owned();
-    tauri::async_runtime::spawn_blocking(move || {
-        let status = configure(&mode)?;
-        let report = fs::read_to_string(log_dir().join("startup.log")).unwrap_or_default();
-        Ok((status, report))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+pub fn last_report() -> String {
+    fs::read_to_string(log_dir().join("startup.log")).unwrap_or_default()
 }
 
 #[cfg(windows)]
-fn configure(mode: &str) -> Result<String, String> {
+pub fn configure(enabled: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let system = std::env::var_os("SystemRoot").ok_or("找不到 Windows 目录")?;
     let output = std::process::Command::new(
@@ -44,7 +32,10 @@ fn configure(mode: &str) -> Result<String, String> {
         "-Command",
         include_str!("startup.ps1"),
     ])
-    .env("DEDUPFS_STARTUP_MODE", mode)
+    .env(
+        "DEDUPFS_STARTUP_MODE",
+        if enabled { "background" } else { "off" },
+    )
     .env(
         "DEDUPFS_STARTUP_EXE",
         std::env::current_exe().map_err(|e| e.to_string())?,
@@ -58,11 +49,11 @@ fn configure(mode: &str) -> Result<String, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    Ok(())
 }
 
 #[cfg(not(windows))]
-fn configure(_: &str) -> Result<String, String> {
+pub fn configure(_: bool) -> Result<(), String> {
     Err("仅支持 Windows".into())
 }
 

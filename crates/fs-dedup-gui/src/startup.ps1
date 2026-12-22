@@ -1,4 +1,4 @@
-# Embedded in the GUI. Only the settings page calls this script.
+# Reconcile the current user login entry with the saved store preferences.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -36,47 +36,43 @@ function Remove-DedupfsRunEntry {
 if ($mode -eq 'off') {
     if ($task) { $root.DeleteTask($name, 0) }
     Remove-DedupfsRunEntry
-    'off'
-} elseif ($mode -eq 'query') {
-    if ($task) {
-        $action = $task.Definition.Actions.Item(1)
-        if (!$task.Enabled -or $action.Path -ne $exe) { 'stale' }
-        elseif ($action.Arguments -eq '--startup-background') { 'task-background' }
-        elseif ($action.Arguments -eq '--startup') { 'task-window' }
-        else { 'stale' }
-    } elseif ($entry) {
-        if ($entry -eq ('"' + $exe + '" --startup-background')) { 'run-background' }
-        elseif ($entry -eq ('"' + $exe + '" --startup')) { 'run-window' }
-        else { 'stale' }
-    } else { 'off' }
-} else {
-    $arg = if ($mode -eq 'background') { '--startup-background' } else { '--startup' }
-    $def = $service.NewTask(0)
-    $def.RegistrationInfo.Source = $source
-    $def.Principal.UserId = $sid
-    $def.Principal.LogonType = 3 # InteractiveToken
-    $def.Principal.RunLevel = 0 # LeastPrivilege
-    $def.Settings.DisallowStartIfOnBatteries = $false
-    $def.Settings.StopIfGoingOnBatteries = $false
-    $def.Settings.ExecutionTimeLimit = 'PT0S'
-    $def.Settings.Priority = 5 # Normal priority for the mount daemons
-    $trigger = $def.Triggers.Create(9) # At logon, no delay
-    $trigger.UserId = $sid
-    $action = $def.Actions.Create(0)
-    $action.Path = $exe
-    $action.Arguments = $arg
-    try {
-        $null = $root.RegisterTaskDefinition($name, $def, 6, $sid, $null, 3)
-    } catch {
-        # Some policies deny task registration. Never leave two startup sources.
-        $command = '"' + $exe + '" ' + $arg
-        if ($task -or $command.Length -gt 260) { throw }
-        $key = $hkcu.CreateSubKey($runKey)
-        $key.SetValue($runName, $command)
-        $key.Close()
-        'run-' + $mode
+    return
+}
+if ($mode -ne 'background') { throw 'Unexpected startup mode.' }
+$arg = '--startup-background'
+$command = '"' + $exe + '" ' + $arg
+if ($task) {
+    $action = $task.Definition.Actions.Item(1)
+    if ($task.Enabled -and $task.Definition.Triggers.Item(1).Enabled -and
+        $action.Path -eq $exe -and $action.Arguments -eq $arg) {
+        Remove-DedupfsRunEntry
         return
     }
-    Remove-DedupfsRunEntry
-    'task-' + $mode
+} elseif ($entry -eq $command) {
+    return
 }
+$def = $service.NewTask(0)
+$def.RegistrationInfo.Source = $source
+$def.Principal.UserId = $sid
+$def.Principal.LogonType = 3 # InteractiveToken
+$def.Principal.RunLevel = 0 # LeastPrivilege
+$def.Settings.DisallowStartIfOnBatteries = $false
+$def.Settings.StopIfGoingOnBatteries = $false
+$def.Settings.ExecutionTimeLimit = 'PT0S'
+$def.Settings.Priority = 5 # Normal priority for the mount daemons
+$trigger = $def.Triggers.Create(9) # At logon, no delay
+$trigger.UserId = $sid
+$action = $def.Actions.Create(0)
+$action.Path = $exe
+$action.Arguments = $arg
+try {
+    $null = $root.RegisterTaskDefinition($name, $def, 6, $sid, $null, 3)
+} catch {
+    # Some policies deny task registration. Never leave two startup sources.
+    if ($task -or $command.Length -gt 260) { throw }
+    $key = $hkcu.CreateSubKey($runKey)
+    $key.SetValue($runName, $command)
+    $key.Close()
+    return
+}
+Remove-DedupfsRunEntry

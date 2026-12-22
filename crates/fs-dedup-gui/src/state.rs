@@ -94,9 +94,42 @@ pub struct AppConfig {
     pub dedupfs_exe_override: Option<String>,
 }
 
+impl AppConfig {
+    pub fn needs_startup(&self) -> bool {
+        self.stores.iter().any(|s| s.mount_prefs.auto_mount)
+    }
+}
+
+#[test]
+fn startup_follows_first_opt_in_and_last_opt_out_or_removal() {
+    let mut cfg = AppConfig::default();
+    assert!(!cfg.needs_startup());
+    for id in ["one", "two", "three"] {
+        cfg.stores.push(StoreEntry {
+            id: id.into(),
+            name: id.into(),
+            path: id.into(),
+            active_workspace: "main".into(),
+            mount_prefs: MountPrefs::default(),
+        });
+    }
+    assert!(!cfg.needs_startup());
+    cfg.stores[1].mount_prefs.auto_mount = true;
+    assert!(cfg.needs_startup());
+    cfg.stores[2].mount_prefs.auto_mount = true;
+    cfg.stores[1].mount_prefs.auto_mount = false;
+    assert!(cfg.needs_startup());
+    cfg.stores[2].mount_prefs.auto_mount = false;
+    assert!(!cfg.needs_startup());
+    cfg.stores[2].mount_prefs.auto_mount = true;
+    cfg.stores.pop();
+    assert!(!cfg.needs_startup());
+}
+
 pub struct AppState {
     pub config: Mutex<AppConfig>,
     config_path: PathBuf,
+    pub loaded_config: bool,
 }
 
 impl AppState {
@@ -104,12 +137,31 @@ impl AppState {
         let config_path = default_config_path();
         let config = fs::read_to_string(&config_path)
             .ok()
-            .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok())
-            .unwrap_or_default();
+            .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok());
         Self {
-            config: Mutex::new(config),
+            loaded_config: config.is_some(),
+            config: Mutex::new(config.unwrap_or_default()),
             config_path,
         }
+    }
+
+    // Keep the old preferences if Windows refuses registration. If saving
+    // fails after registration, restore the previous login behavior.
+    pub fn save_stores(&self, current: &mut AppConfig, next: AppConfig) -> Result<AppConfig, String> {
+        let before = current.needs_startup();
+        let after = next.needs_startup();
+        if before != after {
+            crate::startup::configure(after)?;
+        }
+        if let Err(error) = self.save(&next) {
+            if before != after {
+                crate::startup::configure(before)
+                    .map_err(|e| format!("{error}。恢复登录启动设置失败：{e}"))?;
+            }
+            return Err(error);
+        }
+        *current = next;
+        Ok(current.clone())
     }
 
     pub fn save(&self, cfg: &AppConfig) -> Result<(), String> {

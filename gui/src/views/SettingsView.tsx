@@ -22,6 +22,7 @@ import type {
 } from "../types";
 
 interface Props {
+  startupReport: string;
   store: StoreEntry;
   activeMount: ActiveMountInfo | null;
   appConfig: AppConfig;
@@ -32,6 +33,7 @@ interface Props {
 }
 
 export function SettingsView({
+  startupReport,
   store,
   activeMount,
   appConfig,
@@ -64,7 +66,6 @@ export function SettingsView({
 
   const [savingPrefs, setSavingPrefs] = useState(false);
   const [savingRules, setSavingRules] = useState(false);
-  const [startup, setStartup] = useState("");
 
   useEffect(() => {
     setName(store.name);
@@ -183,6 +184,8 @@ export function SettingsView({
     }
   };
 
+  const savedCount = appConfig.stores.filter((s) => s.mountPrefs.autoMount).length;
+  const changed = !!mountPrefs.autoMount !== !!store.mountPrefs.autoMount;
   const liveMountPoint = activeMount ? formatMountPoint(activeMount.mount_point) : null;
   const driveOptions = buildMountPointOptions(
     [liveMountPoint, mountPrefs.mountPoint],
@@ -198,8 +201,6 @@ export function SettingsView({
           配置虚拟盘默认挂载参数、过滤规则（store.json）与兼容选项
         </p>
       </div>
-
-      <LoginStartup onToast={onToast} onStatus={setStartup} />
 
       {/* Section 1: Basic Store & Mount Point */}
       <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
@@ -256,20 +257,30 @@ export function SettingsView({
             </p>
           </div>
         </div>
-        <div className="space-y-1">
-          <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={mountPrefs.autoMount ?? false}
-              onChange={(e) => setMountPrefs({ ...mountPrefs, autoMount: e.target.checked })}
-            />
-            登录时自动挂载此库
-          </label>
+        <div className="border-t border-slate-100 pt-3 space-y-1.5">
+          <div className="flex items-center justify-between gap-3">
+            <label className="flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={mountPrefs.autoMount ?? false}
+                onChange={(e) => setMountPrefs({ ...mountPrefs, autoMount: e.target.checked })}
+              />
+              登录时自动挂载此库
+            </label>
+            <span className={changed ? "text-xs text-amber-700" : "text-xs text-slate-500"}>
+              {changed ? "尚未保存" : `已设置 ${savedCount} 个自动挂载库`}
+            </span>
+          </div>
           <p className="pl-5 text-[11px] text-slate-500">
-            点击「保存设置」后生效，使用已保存的工作区、挂载位置和挂载方式。
-            {mountPrefs.autoMount && startup === "off" && " 请同时开启上方的开机自启动。"}
+            点击「保存设置」后生效。只要有一个库启用，登录 Windows 时就会在后台挂载，不打开主窗口。全部取消后自动关闭开机自启动。
             {mountPrefs.autoMount && modeOf(mountPrefs) === "manager" && " 增强本地磁盘仍需同账号 UAC 确认。"}
           </p>
+          {startupReport && (
+            <details className="pl-5 text-xs text-slate-600">
+              <summary className="cursor-pointer">上次自动挂载结果</summary>
+              <p className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-all">{startupReport}</p>
+            </details>
+          )}
         </div>
       </div>
 
@@ -711,67 +722,5 @@ export function SettingsView({
         )}
       </div>
     </div>
-  );
-}
-
-export function LoginStartup({ onToast, onStatus }: Pick<Props, "onToast"> & { onStatus?: (value: string) => void }) {
-  const [startup, setStartup] = useState("");
-  const [report, setReport] = useState("");
-  const [startupBusy, setStartupBusy] = useState(false);
-  const [startupError, setStartupError] = useState("");
-
-  const loginStartup = async (mode?: "off" | "background" | "window") => {
-    setStartupBusy(true);
-    setStartupError("");
-    try {
-      const [status, log] = await api.loginStartup(mode);
-      setStartup(status);
-      onStatus?.(status);
-      setReport(log);
-      if (mode) onToast("已更新当前用户的登录启动方式");
-    } catch (e) {
-      setStartupError(errorMessage(e));
-    } finally {
-      setStartupBusy(false);
-    }
-  };
-
-  useEffect(() => { void loginStartup(); }, []);
-
-  return (
-    <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-2">
-      <div className="flex items-center justify-between gap-3">
-        <label htmlFor="login-startup" className="font-semibold text-slate-900 text-sm">
-          开机自启动
-          <span className="ml-2 font-normal text-xs text-slate-500">当前 Windows 用户 · 全局设置</span>
-        </label>
-        <select
-          id="login-startup"
-          disabled={startupBusy || !startup}
-          value={startup.split("-").at(-1)}
-          onChange={(e) => loginStartup(e.target.value as "off" | "background" | "window")}
-          className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs disabled:opacity-50"
-        >
-          {!startup && <option value="">{startupBusy ? "读取中…" : "状态未知"}</option>}
-          {startup === "stale" && <option disabled value="stale">请重新选择</option>}
-          <option value="off">关闭</option>
-          <option value="background">登录后仅后台挂载</option>
-          <option value="window">登录后挂载并显示主窗口</option>
-        </select>
-      </div>
-      <p className="text-xs text-slate-500">
-        选择后立即生效。登录时按各库保存的设置自动挂载，手动打开或更新程序不会触发。
-        {startup.startsWith("task-") && " 已启用无延迟登录任务。"}
-        {startup.startsWith("run-") && " 使用 Windows 启动项，系统可能延迟启动。"}
-        {startup === "stale" && " 启动项已禁用或程序路径已改变，请重新选择。"}
-      </p>
-      {startupError && <p role="alert" className="text-xs break-all text-rose-600">{startupError}</p>}
-      {report && (
-        <details className="text-xs text-slate-600">
-          <summary className="cursor-pointer">上次自动挂载结果</summary>
-          <p className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-all">{report}</p>
-        </details>
-      )}
-    </section>
   );
 }

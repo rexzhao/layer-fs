@@ -26,6 +26,8 @@ use tauri::State;
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapPayload {
     pub config: AppConfig,
+    pub startup_error: Option<String>,
+    pub startup_report: String,
     pub active_mounts: Vec<ActiveMountInfo>,
     pub winfsp_ready: bool,
     pub dedupfs_exe: Option<String>,
@@ -153,6 +155,15 @@ fn push_unique(list: &mut Vec<String>, pat: &str) {
 #[tauri::command]
 pub async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String> {
     let config = state.config.lock().unwrap().clone();
+    // Migrate v0.3.3 login settings on a normal launch. A missing or unreadable
+    // config must never be interpreted as a request to remove a login task.
+    let startup_error = if state.loaded_config {
+        let enabled = config.needs_startup();
+        tauri::async_runtime::spawn_blocking(move || crate::startup::configure(enabled))
+            .await.unwrap_or_else(|e| Err(e.to_string())).err()
+    } else {
+        None
+    };
     let dedupfs_exe = state
         .resolve_dedupfs_exe()
         .ok()
@@ -160,6 +171,8 @@ pub async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayloa
     let (active_mounts, available_drive_letters) = refresh_mounts().await?;
     Ok(BootstrapPayload {
         config,
+        startup_error,
+        startup_report: crate::startup::last_report(),
         active_mounts,
         winfsp_ready: is_winfsp_installed(),
         dedupfs_exe,
@@ -325,18 +338,18 @@ pub fn init_new_store(
     add_existing_store(state, path, name, mount_point)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_store_from_list(
     state: State<'_, AppState>,
     store_id: String,
 ) -> Result<AppConfig, String> {
-    let mut cfg = state.config.lock().unwrap();
+    let mut current = state.config.lock().unwrap();
+    let mut cfg = current.clone();
     cfg.stores.retain(|s| s.id != store_id);
     if cfg.selected_store_id.as_deref() == Some(&store_id) {
         cfg.selected_store_id = cfg.stores.first().map(|s| s.id.clone());
     }
-    state.save(&cfg)?;
-    Ok(cfg.clone())
+    state.save_stores(&mut current, cfg)
 }
 
 #[tauri::command]
@@ -349,7 +362,7 @@ pub fn select_store(state: State<'_, AppState>, store_id: String) -> Result<AppC
     Ok(cfg.clone())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_store_entry(
     state: State<'_, AppState>,
     store_id: String,
@@ -360,7 +373,8 @@ pub fn update_store_entry(
     if let Some(prefs) = &mount_prefs {
         prefs.options()?;
     }
-    let mut cfg = state.config.lock().unwrap();
+    let mut current = state.config.lock().unwrap();
+    let mut cfg = current.clone();
     let entry = cfg
         .stores
         .iter_mut()
@@ -381,8 +395,7 @@ pub fn update_store_entry(
     if let Some(prefs) = mount_prefs {
         entry.mount_prefs = prefs;
     }
-    state.save(&cfg)?;
-    Ok(cfg.clone())
+    state.save_stores(&mut current, cfg)
 }
 
 #[tauri::command]
@@ -466,7 +479,8 @@ pub async fn mount_store(
     {
         let mut cfg = state.config.lock().unwrap();
         if let Some(s) = cfg.stores.iter_mut().find(|s| s.id == store_id) {
-            s.mount_prefs = entry.mount_prefs.clone();
+            s.mount_prefs.mount_point = entry.mount_prefs.mount_point.clone();
+            s.mount_prefs.fast_read = entry.mount_prefs.fast_read;
             let _ = state.save(&cfg);
         }
     }

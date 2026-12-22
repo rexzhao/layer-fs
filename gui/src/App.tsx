@@ -22,7 +22,7 @@ import { UpdateCheck } from "./components/UpdateCheck";
 import { LogDrawer } from "./components/LogDrawer";
 import type { MountTask, ActiveMountInfo, AppConfig, StoreEntry, StoreTab, UpdateNotice } from "./types";
 import { DriveView } from "./views/DriveView";
-import { LoginStartup, SettingsView } from "./views/SettingsView";
+import { SettingsView } from "./views/SettingsView";
 import { StorageView } from "./views/StorageView";
 
 const STORE_TABS: { key: StoreTab; label: string; icon: typeof FolderKanban }[] = [
@@ -43,6 +43,7 @@ export default function App() {
   const [winfspReady, setWinfspReady] = useState(true);
   const [dedupfsExe, setDedupfsExe] = useState<string | null>(null);
   const [updateNotice, setUpdateNotice] = useState<UpdateNotice | null>(null);
+  const [startupReport, setStartupReport] = useState("");
   const [bootstrapped, setBootstrapped] = useState(false);
 
   const [activeTab, setActiveTab] = useState<StoreTab>("drive");
@@ -68,6 +69,8 @@ export default function App() {
     try {
       const data = await api.getBootstrap();
       setConfig(data.config);
+      setStartupReport(data.startupReport);
+      if (data.startupError) notify(data.startupError, "err");
       setActiveMounts(data.activeMounts);
       setAvailableDriveLetters(data.availableDriveLetters);
       setWinfspReady(data.winfspReady);
@@ -471,11 +474,6 @@ export default function App() {
                 <Plus className="w-4 h-4" />
                 添加 / 初始化第一个 Store
               </button>
-              {bootstrapped && (
-                <div className="w-full max-w-xl text-left">
-                  <LoginStartup onToast={notify} />
-                </div>
-              )}
             </div>
           ) : activeTab === "drive" ? (
             <DriveView
@@ -501,6 +499,7 @@ export default function App() {
             />
           ) : (
             <SettingsView
+              startupReport={startupReport}
               store={selectedStore}
               activeMount={selectedMount}
               appConfig={config}

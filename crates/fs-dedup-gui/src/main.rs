@@ -164,21 +164,10 @@ fn main() {
         std::process::exit(code);
     }
 
-    // Keep the login worker independent of WebView2 and the window lifetime.
-    match std::env::args().nth(1).as_deref() {
-        Some("--startup-background") => {
-            startup::mount_selected(&AppState::load());
-            return;
-        }
-        Some("--startup") => {
-            if std::env::current_exe()
-                .and_then(|exe| std::process::Command::new(exe).arg("--startup-background").spawn())
-                .is_err()
-            {
-                startup::mount_selected(&AppState::load());
-            }
-        }
-        _ => {}
+    // Older tasks pass --startup. Both login paths must stay headless.
+    if matches!(std::env::args().nth(1).as_deref(), Some("--startup" | "--startup-background")) {
+        startup::mount_selected(&AppState::load());
+        return;
     }
 
     tauri::Builder::default()
@@ -186,7 +175,6 @@ fn main() {
         .manage(AppState::load())
         .manage(commands::Imports::default())
         .invoke_handler(tauri::generate_handler![
-            startup::login_startup,
             commands::get_bootstrap,
             commands::refresh_mounts,
             commands::preview_store_upgrade,

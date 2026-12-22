@@ -62,12 +62,11 @@ downloads.
 
 ### Start and mount at Windows sign-in
 
-1. In **设置与规则 → 开机自启动**, choose **登录后仅后台挂载** to mount without a
-   window, or **登录后挂载并显示主窗口** to also open the GUI. This setting applies
-   immediately to the current Windows user. Choose **关闭** to remove the entry.
-2. For each store, choose **登录时自动挂载此库** and click **保存设置**. The login
-   worker uses the saved workspace, mount point, mode and cache settings.
-   Both startup and per-store mounting default to off.
+In **设置与规则**, check **登录时自动挂载此库** for each desired store and
+click **保存设置**. The first selected store enables background startup for the
+current Windows user. Clearing or removing the last selected store disables it.
+There is no separate startup switch. The login worker opens no main window,
+including when invoked by an older login task. Saved mount options are reused.
 
 The GUI registers a least-privilege logon task with no added delay. If task
 registration is refused, the GUI can use the current user's Run entry, which

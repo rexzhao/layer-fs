@@ -96,6 +96,8 @@ export interface UpdateNotice {
 }
 
 export interface BootstrapPayload {
+  startupError: string | null;
+  startupReport: string;
   config: AppConfig;
   activeMounts: ActiveMountInfo[];
   winfspReady: boolean;
