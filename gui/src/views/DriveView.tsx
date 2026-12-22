@@ -17,7 +17,6 @@ import {
   Search,
   Terminal,
   Trash2,
-  Zap,
 } from "lucide-react";
 import { api, errorMessage, fmtBytes, fmtNum } from "../api";
 import { modeNames, modeOf, withMode, type MountMode } from "../mountMode";
@@ -400,13 +399,6 @@ export function DriveView({
               className="w-44 rounded-lg border border-slate-300 bg-white pl-8 pr-2.5 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
             />
           </div>
-          <button
-            onClick={() => setCopySrc(relPath)}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700"
-          >
-            <Zap className="w-3.5 h-3.5" />
-            零拷贝复制...
-          </button>
           <button
             onClick={() => setImportTarget({ path: relPath, update: false })}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-100"
