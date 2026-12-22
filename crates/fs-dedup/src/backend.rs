@@ -371,6 +371,16 @@ impl Drop for DedupWorkspaceBackend {
     }
 }
 
+/// Startup-only diagnostics. No extra fields in live mounts or the on-disk format.
+#[derive(Default, serde::Serialize)]
+pub(crate) struct BackendStartup {
+    reconciled: bool,
+    recovery_ms: f64,
+    chunk_ms: f64,
+    inode_ms: f64,
+    directory_ms: f64,
+}
+
 impl DedupWorkspaceBackend {
     /// Called once the dispatcher and workers are stopped. Drop retries failed flushes.
     pub(crate) fn finish(&mut self) -> crate::Result<()> {
@@ -544,13 +554,23 @@ impl DedupWorkspaceBackend {
         if store.resident {
             return Err(Error::InvalidInput("resident store already in use".into()));
         }
-        Self::open_mounted(store, ws_name)
+        Self::open_mounted(store, ws_name, &mut Default::default())
     }
 
-    pub(crate) fn open_mounted(store: Arc<DedupStore>, ws_name: &str) -> crate::Result<Self> {
-        let mut backend = Self::recover(store, ws_name)?;
+    pub(crate) fn open_mounted(
+        store: Arc<DedupStore>,
+        ws_name: &str,
+        startup: &mut BackendStartup,
+    ) -> crate::Result<Self> {
+        let start = std::time::Instant::now();
+        let mut backend = Self::recover(store, ws_name, startup)?;
+        startup.recovery_ms = start.elapsed().as_secs_f64() * 1000.0;
         if backend.store.resident {
             let index = crate::resident::ResidentIndex::load(backend.store.root(), ws_name)?;
+            let metrics = index.metrics();
+            startup.chunk_ms = metrics.chunk_ms;
+            startup.inode_ms = metrics.inode_ms;
+            startup.directory_ms = metrics.directory_ms;
             let live = Arc::new(crate::resident::LiveIndex::new(index));
             live.attach(&backend.store.lock_meta())?;
             backend.resident = Some(live);
@@ -558,7 +578,11 @@ impl DedupWorkspaceBackend {
         Ok(backend)
     }
 
-    fn recover(store: Arc<DedupStore>, ws_name: &str) -> crate::Result<Self> {
+    fn recover(
+        store: Arc<DedupStore>,
+        ws_name: &str,
+        startup: &mut BackendStartup,
+    ) -> crate::Result<Self> {
         let (ws_id, start_inode) = {
             let mut conn = store.lock_meta();
             // Disable foreground WAL auto-checkpoint on the shared write connection so dispatcher
@@ -581,6 +605,7 @@ impl DedupWorkspaceBackend {
                 file.write_all(b"dirty")?;
                 file.sync_all()?;
             }
+            startup.reconciled = !was_clean;
             if !was_clean {
                 reconcile_overlay_sizes(&mut conn, &store, ws_id)?;
             }
@@ -622,7 +647,11 @@ impl DedupWorkspaceBackend {
 
     /// Open an exclusively owned store and load this workspace after crash recovery.
     pub fn open_resident(root: &std::path::Path, ws: &str, cache: usize) -> crate::Result<Self> {
-        Self::open_mounted(DedupStore::open_for_mount(root, cache, true, false)?, ws)
+        Self::open_mounted(
+            DedupStore::open_for_mount(root, cache, true, false)?,
+            ws,
+            &mut Default::default(),
+        )
     }
 
     // Only sizes buffered in metadata, not outstanding physical device writes.

@@ -283,6 +283,12 @@ hits and fallbacks count inode probes. Index and name-cache sizes are estimates,
 excluding process overhead and directory snapshots held by open handles.
 See the [read-write measurements](docs/perf-results/2026-12-17-p3-ghi/README.md).
 
+Set `DEDUPFS_PROFILE_STARTUP=1` in the launching process to emit a single
+`[startup]` JSON line when a new mount is ready. The daemon writes this line
+to its mount log. The `backend` fields break down `backend_ms` into recovery
+and the three resident loading stages. The total `ready_ms` excludes parent
+process startup and polling. See the [P11-A startup measurements](docs/perf-results/p11-a.md).
+
 ### Mount health and maintenance
 
 The GUI refreshes mount health every ten seconds. Expand the status row to see

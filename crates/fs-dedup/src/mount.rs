@@ -960,9 +960,13 @@ fn run_mount_inner(
     mount_point: &Path,
     opts: MountOptions,
 ) -> Result<()> {
+    let profile = std::env::var_os("DEDUPFS_PROFILE_STARTUP").is_some_and(|v| v == "1");
+    let started = std::time::Instant::now();
+    let elapsed_ms = move || started.elapsed().as_secs_f64() * 1000.0;
     let store = DedupStore::open_for_mount(
         store_dir, opts.cache_bytes, opts.meta_mode == MetaMode::Resident, opts.auto_gc_enabled(),
     )?;
+    let opened = elapsed_ms();
     let mut opts = opts;
     if store.link_format {
         // WinFsp caches per name. Another name would see stale bytes and size.
@@ -1010,7 +1014,12 @@ fn run_mount_inner(
     if store.resident {
         eprintln!("Loading resident metadata for {ws_name}...");
     }
-    let backend = Arc::new(DedupWorkspaceBackend::open_mounted(Arc::clone(&store), ws_name)?);
+    let registered = elapsed_ms();
+    let mut startup = crate::backend::BackendStartup::default();
+    let backend = Arc::new(DedupWorkspaceBackend::open_mounted(
+        Arc::clone(&store), ws_name, &mut startup,
+    )?);
+    let backend_ready = elapsed_ms();
     if let Some(stats) = backend.resident_stats() {
         eprintln!("Loaded {stats:?}");
     }
@@ -1109,6 +1118,7 @@ fn run_mount_inner(
     let dyn_backend: DynOps = Box::new(Arc::clone(&backend));
     let pipe_backend = Arc::clone(&backend);
 
+    let before_winfsp = elapsed_ms();
     let report = mount_serving_with_options(
         &library,
         &winfsp_mount_point,
@@ -1117,6 +1127,7 @@ fn run_mount_inner(
         Some(capacity),
         &winfsp_opts,
         move |mounted| {
+            let serving = elapsed_ms();
             struct SymlinkCleanup(Option<PathBuf>);
             impl Drop for SymlinkCleanup {
                 fn drop(&mut self) {
@@ -1360,6 +1371,21 @@ fn run_mount_inner(
             #[cfg(not(windows))]
             let ready = true;
             if ready {
+                if profile {
+                    let ready_ms = elapsed_ms();
+                    // The backend breakdown is nested, not additional elapsed time.
+                    let sample = serde_json::json!({
+                        "open_ms": opened,
+                        "register_ms": registered - opened,
+                        "backend_ms": backend_ready - registered,
+                        "backend": startup,
+                        "prepare_ms": before_winfsp - backend_ready,
+                        "winfsp_ms": serving - before_winfsp,
+                        "workers_ms": ready_ms - serving,
+                        "ready_ms": ready_ms,
+                    });
+                    eprintln!("[startup] {sample}");
+                }
                 write_ready_signal(&format!("OK\n{mounted_banner}\n"));
             } else {
                 *serve_error_inner.lock().unwrap() = Some("mount control pipe did not start".into());
