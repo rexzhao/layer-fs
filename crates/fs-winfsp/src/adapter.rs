@@ -73,6 +73,8 @@ pub struct Adapter<B: WorkspaceOps> {
     ops: B,
     pub(crate) private_descriptor: Option<Vec<u8>>,
     #[cfg(windows)]
+    pub(crate) recycle_bin: Option<crate::manager::RecycleBinSecurity>,
+    #[cfg(windows)]
     pub(crate) resolver: Option<crate::reparse::Resolver>,
     #[cfg(windows)]
     pub(crate) trace: Option<Box<crate::trace::Trace>>,
@@ -126,11 +128,36 @@ impl<B: WorkspaceOps> Adapter<B> {
         self.private_descriptor.as_deref()
     }
 
+    /// Only the live, direct /$RECYCLE.BIN/<mount user SID> directory gets
+    /// Shell's compatibility descriptor. GetSecurityByName stays private.
+    #[cfg(windows)]
+    pub(crate) fn recycle_descriptor(&self, handle: HandleId) -> Option<&[u8]> {
+        let bin = self.recycle_bin.as_ref()?;
+        let id = {
+            let table = self.shard_for_handle(handle).lock().ok()?;
+            let h = table.get(handle)?;
+            if !h.is_dir || !table.bound_name(h.file_id)?.eq_ignore_ascii_case(bin.user.as_bytes()) {
+                return None;
+            }
+            h.file_id
+        };
+        // Revalidate after renames, including moves of the parent. Never
+        // consult the backend under the handle lock or cache a stale id.
+        let _ticket = self.admit().ok()?;
+        let path = format!("/$RECYCLE.BIN/{}", bin.user);
+        let node = self.ops.lookup_info(&crate::ops::Path::new(path.as_bytes())).ok()?;
+        (node.file_id == id && node.kind == Kind::Directory
+            && node.attributes.0 & crate::file_info::REPARSE == 0)
+            .then_some(bin.descriptor.as_slice())
+    }
+
     /// Wraps a backend. One adapter per mounted volume.
     pub fn new(ops: B) -> Self {
         Self {
             ops,
             private_descriptor: None,
+            #[cfg(windows)]
+            recycle_bin: None,
             #[cfg(windows)]
             resolver: None,
             #[cfg(windows)]
@@ -150,6 +177,8 @@ impl<B: WorkspaceOps> Adapter<B> {
         Self {
             ops,
             private_descriptor: None,
+            #[cfg(windows)]
+            recycle_bin: None,
             #[cfg(windows)]
             resolver: None,
             #[cfg(windows)]
@@ -597,4 +626,50 @@ impl<B: WorkspaceOps> Adapter<B> {
             .ok_or(OpsError::NotFound)?
             .file_id)
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn recycle_descriptor_follows_only_the_current_sid_directory() {
+    use crate::ops::Path;
+    let bin = crate::manager::RecycleBinSecurity::current().unwrap();
+    let path = format!("/$Recycle.Bin/{}", bin.user);
+    let backend = crate::MockBackend::new();
+    let parent = backend.mkdir(&Path::new(b"/$Recycle.Bin")).unwrap();
+    let id = backend.mkdir(&Path::new(path.as_bytes())).unwrap();
+    let other = backend.mkdir(&Path::new(b"/$Recycle.Bin/S-1-0-0")).unwrap();
+    let mut adapter = crate::DynAdapter::new(Box::new(backend));
+    let handle = adapter.open_handle(id, Some((parent, bin.user.as_bytes().to_vec())), true).unwrap();
+    let sibling = adapter.open_handle(other, Some((parent, b"S-1-0-0".to_vec())), true).unwrap();
+    assert!(adapter.recycle_descriptor(handle).is_none());
+    let private = crate::manager::private_descriptor().unwrap();
+    adapter.private_descriptor = Some(private.clone());
+    let expected = crate::callbacks::descriptor_from_sddl(&format!(
+        "O:{0}G:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{0})",
+        bin.user
+    ));
+    adapter.recycle_bin = Some(bin);
+    assert_eq!(adapter.recycle_descriptor(handle).unwrap(), expected);
+    assert_ne!(expected, private);
+    assert!(adapter.recycle_descriptor(sibling).is_none());
+
+    // Opening by name must still check the original private ACL.
+    let wide: Vec<_> = path.replace('/', "\\").encode_utf16().chain(Some(0)).collect();
+    let mut buf = [0u8; 512];
+    let mut size = buf.len();
+    // SAFETY: wide is terminated, and size describes the writable buffer.
+    let status = unsafe {
+        crate::callbacks::get_security_by_name_shell(
+            Some(&adapter), wide.as_ptr(), std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size,
+        )
+    };
+    assert_eq!(status, 0);
+    assert_eq!(&buf[..size], private);
+    adapter.rename(b"/$Recycle.Bin", b"/old", false).unwrap();
+    assert!(adapter.recycle_descriptor(handle).is_none());
+    adapter.backend().mkdir(&Path::new(b"/$Recycle.Bin")).unwrap();
+    adapter.backend().mkdir(&Path::new(path.as_bytes())).unwrap();
+    assert!(adapter.recycle_descriptor(handle).is_none());
+    adapter.close(handle).unwrap();
+    adapter.close(sibling).unwrap();
 }

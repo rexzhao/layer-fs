@@ -508,7 +508,11 @@ mod platform {
         let Some(adapter) = crate::registry::mounts().get(file_system as usize) else {
             return 0xc000_0022_u32 as i32;
         };
-        unsafe { crate::callbacks::get_security_for_mount(adapter.private_descriptor(), file_context, descriptor_out, descriptor_size_out) }
+        let descriptor = adapter.recycle_bin.as_ref()
+            .and_then(|_| crate::callbacks::entry_of(file_context))
+            .and_then(|entry| adapter.recycle_descriptor(entry.handle))
+            .or_else(|| adapter.private_descriptor());
+        unsafe { crate::callbacks::get_security_for_mount(descriptor, file_context, descriptor_out, descriptor_size_out) }
     }
 
     /// `Write` — `winfsp.h:471-475`, slot **9**.
@@ -1047,6 +1051,10 @@ mod platform {
         let private = crate::manager::private_descriptor().map_err(|e| LoadError::LoadFailed {
             path: mount_point.to_owned(), last_error: e.raw_os_error().unwrap_or(5) as u32,
         })?;
+        let recycle_bin = options.mount_manager.then(crate::manager::RecycleBinSecurity::current)
+            .transpose().map_err(|e| LoadError::LoadFailed {
+                path: mount_point.to_owned(), last_error: e.raw_os_error().unwrap_or(5) as u32,
+            })?;
         let file_info_timeout_ms = options.file_info_timeout_ms;
         let module_path = wide(library.as_os_str());
         // SAFETY: `module_path` is NUL-terminated and outlives the call.
@@ -1208,6 +1216,7 @@ mod platform {
             );
             mounted_adapter.resolver = resolver;
             mounted_adapter.private_descriptor = Some(private);
+            mounted_adapter.recycle_bin = recycle_bin;
             if std::env::var("DEDUPFS_TRACE_IO").as_deref() == Ok("1") {
                 let address = resolve("FspFileSystemGetOperationContext").ok();
                 // SAFETY: from this dispatcher DLL, only used in its live callbacks.

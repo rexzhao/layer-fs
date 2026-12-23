@@ -34,4 +34,4 @@ mod windows;
 #[cfg(windows)]
 pub use windows::run_helper_if_requested;
 #[cfg(windows)]
-pub(crate) use windows::{private_descriptor, Registration};
+pub(crate) use windows::{private_descriptor, RecycleBinSecurity, Registration};

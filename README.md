@@ -248,6 +248,12 @@ Only the helper registering and removing the mount needs elevation. Drive
 letters are globally visible. The mounted files and control pipe grant
 access to the mounting account and SYSTEM. No v2 migration is needed.
 
+On Mount Manager volumes, the mounting user's `$RECYCLE.BIN\<SID>` directory
+reports a Shell-compatible security descriptor when queried by handle.
+Access checks still use the private mount ACL. If an older build reports a
+corrupt Recycle Bin, decline the prompt and remount with the updated build
+before considering any deletion. See the [P14 tests and limits](docs/perf-results/p14-recycle.md).
+
 For CommonJS on either disk mode, keep the entry script and modules in a
 subdirectory such as `R:\app`. On Node.js 25.2.1 and WinFsp 2.2, relative
 `require()` at the drive root can report `MODULE_NOT_FOUND` even when

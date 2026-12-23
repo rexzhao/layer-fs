@@ -91,6 +91,24 @@ pub(crate) fn private_descriptor() -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Shell validates this directory on the first recycle-bin query in each process.
+/// Only for QuerySecurity, never for access checks, volume registration or IPC.
+pub(crate) struct RecycleBinSecurity {
+    pub user: String,
+    pub descriptor: Vec<u8>,
+}
+
+impl RecycleBinSecurity {
+    pub fn current() -> io::Result<Self> {
+        let user = sid(unsafe { GetCurrentProcess() })?;
+        let descriptor = crate::callbacks::descriptor_from_sddl(&format!(
+            "O:{user}G:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})"
+        ));
+        require(!descriptor.is_empty())?;
+        Ok(Self { user, descriptor })
+    }
+}
+
 // Stable prefix of FSP_FILE_SYSTEM in winfsp.h. The handle follows
 // FSP_FSCTL_VOLUME_NAME_SIZEMAX (256 WCHARs).
 #[repr(C)]
