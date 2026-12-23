@@ -7,6 +7,13 @@ export function tagVersion(tag: string) {
   return semver.valid(tag.replace(/^V/, "v"));
 }
 
+// Match the installer's stable tag policy without changing CI tag parsing.
+function updateVersion(tag: string) {
+  const version = tagVersion(tag);
+  return version && tag.replace(/^[vV]/, "") === version && !semver.prerelease(version)
+    ? version : null;
+}
+
 type Release = {
   tag_name: string;
   draft: boolean;
@@ -31,8 +38,8 @@ export async function checkForUpdate(
     const prefix = releasesUrl + "/tag/";
     if (!url.startsWith(prefix)) throw new Error("Unexpected release redirect");
     const tag = decodeURIComponent(url.slice(prefix.length));
-    const version = tagVersion(tag);
-    if (!version || semver.prerelease(version) || !semver.gt(version, current)) return null;
+    const version = updateVersion(tag);
+    if (!version || !semver.gt(version, current)) return null;
     return { version, tag, url: prefix + encodeURIComponent(tag) };
   }
   if (!response.ok) throw new Error("GitHub HTTP " + response.status);
@@ -41,8 +48,8 @@ export async function checkForUpdate(
   let latest = null;
   for (const release of releases) {
     if (release.draft || release.prerelease) continue;
-    const version = tagVersion(release.tag_name);
-    if (!version || semver.prerelease(version) || !semver.gt(version, latest?.version ?? current)) continue;
+    const version = updateVersion(release.tag_name);
+    if (!version || !semver.gt(version, latest?.version ?? current)) continue;
     if (!release.assets.some((a) => a.name === "dedupfs-gui.exe" && a.state === "uploaded")) continue;
     latest = {
       version,

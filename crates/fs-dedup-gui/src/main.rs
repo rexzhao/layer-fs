@@ -217,7 +217,7 @@ fn main() {
             commands::restart_explorer,
             update::download_update,
             update::apply_update,
-            update::quit_for_update,
+            update::confirm_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running dedupfs-gui");

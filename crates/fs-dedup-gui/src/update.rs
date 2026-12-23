@@ -40,7 +40,7 @@ fn updates_root() -> Result<PathBuf, String> {
     Ok(base.join("dedupfs-gui").join("updates"))
 }
 
-fn system32_tool(name: &str) -> PathBuf {
+pub fn system32_tool(name: &str) -> PathBuf {
     std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
@@ -48,33 +48,37 @@ fn system32_tool(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn validate_tag(tag: &str) -> Result<(), String> {
-    if tag.is_empty()
-        || tag.len() > 128
-        || tag.contains("..")
-        || !tag
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
-        return Err(format!("无效的发布标签: {tag:?}"));
-    }
-    Ok(())
+pub fn stable_version(tag: &str) -> Option<semver::Version> {
+    let version = semver::Version::parse(tag.strip_prefix(['v', 'V']).unwrap_or(tag)).ok()?;
+    (version.pre.is_empty() && version.build.is_empty()).then_some(version)
+}
+
+fn newer_version(tag: &str, current: &semver::Version) -> Result<String, String> {
+    stable_version(tag)
+        .filter(|version| version > current)
+        .map(|version| version.to_string())
+        .ok_or_else(|| "仅允许更新到更高的正式版本".into())
 }
 
 fn parse_checksum(sums: &str, asset: &str) -> Option<String> {
+    let mut result = None;
     for line in sums.lines() {
         let mut parts = line.split_whitespace();
         let Some(hash) = parts.next() else { continue };
-        let Some(raw_name) = parts.next() else { continue };
-        let name = raw_name.trim_start_matches('*');
-        if name == asset
-            && hash.len() == 64
-            && hash.chars().all(|c| c.is_ascii_hexdigit())
-        {
-            return Some(hash.to_ascii_lowercase());
+        let Some(name) = parts.next() else { continue };
+        if name.strip_prefix('*').unwrap_or(name) != asset {
+            continue;
         }
+        if result.is_some()
+            || parts.next().is_some()
+            || hash.len() != 64
+            || !hash.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        result = Some(hash.to_ascii_lowercase());
     }
-    None
+    result
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -96,12 +100,20 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 fn run_download(url: &str, dst: &Path) -> Result<(), String> {
-    let _ = fs::remove_file(dst);
+    if let Err(e) = fs::remove_file(dst) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("无法清理下载目标: {e}"));
+        }
+    }
     let mut cmd = Command::new(system32_tool("curl.exe"));
     cmd.args([
         "-q",
         "--fail",
         "--location",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
         "--silent",
         "--show-error",
         "--retry",
@@ -133,12 +145,28 @@ fn run_download(url: &str, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn download_update_blocking(tag: &str) -> Result<String, String> {
-    validate_tag(tag)?;
+struct Download {
+    version: String,
+    path: PathBuf,
+    digest: String,
+}
+
+// Only the process that checked the release can install it. Never take a path or hash from IPC.
+static DOWNLOAD: std::sync::Mutex<Option<Download>> = std::sync::Mutex::new(None);
+
+fn download_update_blocking(tag: &str, current: &semver::Version) -> Result<(), String> {
+    let version = newer_version(tag, current)?;
+    let mut pending = DOWNLOAD.try_lock().map_err(|_| "更新任务正在运行")?;
+    *pending = None;
     let root = updates_root()?;
     let dir = root.join(tag);
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("无法创建更新目录 {}: {e}", dir.display()))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建更新目录 {}: {e}", dir.display()))?;
+    let canonical = fs::canonicalize(&root)
+        .map_err(|e| e.to_string())?
+        .join(tag);
+    if fs::canonicalize(&dir).map_err(|e| e.to_string())? != canonical {
+        return Err("更新目录不能重定向".into());
+    }
 
     let sums_path = dir.join(SUMS_ASSET);
     run_download(
@@ -151,104 +179,58 @@ fn download_update_blocking(tag: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{SUMS_ASSET} 中缺少 {GUI_ASSET} 的 SHA-256 校验值"))?;
 
     let exe_path = dir.join(GUI_ASSET);
-    if exe_path.is_file() && sha256_file(&exe_path).ok().as_deref() == Some(expected.as_str()) {
-        return Ok(exe_path.to_string_lossy().into_owned());
+    if !exe_path.is_file() || sha256_file(&exe_path).as_deref() != Ok(expected.as_str()) {
+        let part = dir.join(format!("{GUI_ASSET}.part"));
+        run_download(
+            &format!("https://github.com/{REPO}/releases/download/{tag}/{GUI_ASSET}"),
+            &part,
+        )?;
+        if sha256_file(&part)? != expected {
+            let _ = fs::remove_file(&part);
+            return Err(format!("下载的 {GUI_ASSET} 校验失败"));
+        }
+        fs::rename(&part, &exe_path)
+            .map_err(|e| format!("无法保存更新文件 {}: {e}", exe_path.display()))?;
     }
-
-    let part = dir.join(format!("{GUI_ASSET}.part"));
-    run_download(
-        &format!("https://github.com/{REPO}/releases/download/{tag}/{GUI_ASSET}"),
-        &part,
-    )?;
-    let actual = sha256_file(&part)?;
-    if actual != expected {
-        let _ = fs::remove_file(&part);
-        return Err(format!(
-            "下载的 {GUI_ASSET} 校验失败（期望 {expected}，实际 {actual}）"
-        ));
-    }
-    let _ = fs::remove_file(&exe_path);
-    fs::rename(&part, &exe_path)
-        .map_err(|e| format!("无法保存更新文件 {}: {e}", exe_path.display()))?;
-    Ok(exe_path.to_string_lossy().into_owned())
+    *pending = Some(Download {
+        version,
+        path: canonical.join(GUI_ASSET),
+        digest: expected,
+    });
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn download_update(tag: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || download_update_blocking(&tag))
-        .await
-        .map_err(|e| format!("下载更新任务失败: {e}"))?
+pub async fn download_update(app: AppHandle, tag: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        download_update_blocking(&tag, &app.package_info().version)
+    })
+    .await
+    .map_err(|e| format!("下载更新任务失败: {e}"))?
 }
 
-const APPLY_SCRIPT: &str = r#"param(
- [Parameter(Mandatory=$true)][int]$ParentPid,
- [Parameter(Mandatory=$true)][string]$Target,
- [Parameter(Mandatory=$true)][string]$Replacement,
- [Parameter(Mandatory=$true)][string]$Backup,
- [Parameter(Mandatory=$true)][string]$StagedDir,
- [Parameter(Mandatory=$true)][string]$Notice,
- [Parameter(Mandatory=$true)][string]$Log
-)
-$ErrorActionPreference = 'Stop'
-function Write-Log([string]$Message) {
-  try { Add-Content -LiteralPath $Log -Value ("[{0}] {1}" -f (Get-Date -Format 's'), $Message) } catch { }
-}
-try {
-  Write-Log ("waiting for process {0}" -f $ParentPid)
-  $deadline = (Get-Date).AddSeconds(30)
-  while ((Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
-    Start-Sleep -Milliseconds 200
-  }
-  $swapped = $false
-  $deadline = (Get-Date).AddSeconds(60)
-  while (-not $swapped -and ((Get-Date) -lt $deadline)) {
-    try {
-      if (Test-Path -LiteralPath $Target) { Move-Item -LiteralPath $Target -Destination $Backup -Force -ErrorAction Stop }
-      Move-Item -LiteralPath $Replacement -Destination $Target -Force -ErrorAction Stop
-      $swapped = $true
-    } catch {
-      Write-Log ("swap attempt failed: {0}" -f $_.Exception.Message)
-      if (-not (Test-Path -LiteralPath $Target) -and (Test-Path -LiteralPath $Backup)) {
-        try { Move-Item -LiteralPath $Backup -Destination $Target -Force -ErrorAction Stop } catch { }
-      }
-      Start-Sleep -Milliseconds 500
+fn verified_copy(download: &Download, version: &str, replacement: &Path) -> Result<(), String> {
+    if download.version != version
+        || fs::canonicalize(&download.path).map_err(|e| e.to_string())? != download.path
+    {
+        return Err("更新版本或路径与已验证下载不一致".into());
     }
-  }
-  if (-not $swapped) { throw "target is still in use after timeout" }
-  Write-Log "updated successfully; restarting"
-  Start-Process -FilePath $Target
-  Start-Sleep -Seconds 2
-  if (Test-Path -LiteralPath $Backup) { try { Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue } catch { } }
-  if (Test-Path -LiteralPath $StagedDir) { try { Remove-Item -LiteralPath $StagedDir -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
-  if (Test-Path -LiteralPath $Replacement) { try { Remove-Item -LiteralPath $Replacement -Force -ErrorAction SilentlyContinue } catch { } }
-} catch {
-  Write-Log ("update failed: {0}" -f $_.Exception.Message)
-  if (Test-Path -LiteralPath $Notice) { try { Remove-Item -LiteralPath $Notice -Force -ErrorAction SilentlyContinue } catch { } }
-  if (Test-Path -LiteralPath $Replacement) { try { Remove-Item -LiteralPath $Replacement -Force -ErrorAction SilentlyContinue } catch { } }
-  if (Test-Path -LiteralPath $Target) { try { Start-Process -FilePath $Target } catch { } }
+    let mut input = fs::File::open(&download.path).map_err(|e| e.to_string())?;
+    let mut output =
+        fs::File::create_new(replacement).map_err(|e| format!("无法写入程序目录: {e}"))?;
+    let result = std::io::copy(&mut input, &mut output);
+    drop(output);
+    if result.is_err() || sha256_file(replacement).as_deref() != Ok(download.digest.as_str()) {
+        let _ = fs::remove_file(replacement);
+        return Err("更新文件复制或二次校验失败，请重新下载".into());
+    }
+    Ok(())
 }
-"#;
 
-fn apply_update_blocking(staged_exe: &str, version: &str) -> Result<(), String> {
-    let staged = PathBuf::from(staged_exe);
+fn apply_update_blocking(version: &str) -> Result<(), String> {
+    let mut pending = DOWNLOAD.try_lock().map_err(|_| "更新任务正在运行")?;
+    let download = pending.take().ok_or("请先下载并验证更新")?;
     let root = updates_root()?;
-    let canon_root = fs::canonicalize(&root).unwrap_or(root.clone());
-    let canon_staged = fs::canonicalize(&staged)
-        .map_err(|e| format!("找不到已下载的更新文件 {}: {e}", staged.display()))?;
-    if !canon_staged.starts_with(&canon_root)
-        || canon_staged.file_name().and_then(|s| s.to_str()) != Some(GUI_ASSET)
-    {
-        return Err("无效的更新文件路径".into());
-    }
-    if version.is_empty()
-        || version.len() > 64
-        || !version
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
-        return Err("无效的版本号".into());
-    }
-
     let current = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
     let target = {
         let raw = current.to_string_lossy();
@@ -266,37 +248,13 @@ fn apply_update_blocking(staged_exe: &str, version: &str) -> Result<(), String> 
         ));
     }
 
-    // Clean stale files from previous updates when they are no longer locked by old daemons.
-    if let Some(dir) = target.parent() {
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with(&format!("{GUI_ASSET}.old-"))
-                    || name.starts_with(&format!("{GUI_ASSET}.new-"))
-                {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
-        }
-    }
-
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let replacement = target.with_file_name(format!("{GUI_ASSET}.new-{}-{nanos}", std::process::id()));
+    let replacement =
+        target.with_file_name(format!("{GUI_ASSET}.new-{}-{nanos}", std::process::id()));
     let backup = target.with_file_name(format!("{GUI_ASSET}.old-{}-{nanos}", std::process::id()));
-    fs::copy(&canon_staged, &replacement).map_err(|e| {
-        format!(
-            "无法写入程序目录 {}（可能需要管理员权限）: {e}",
-            target
-                .parent()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-        )
-    })?;
-
     let mounts: Vec<String> = list_active_mounts()
         .into_iter()
         .map(|m| m.mount_point)
@@ -306,53 +264,25 @@ fn apply_update_blocking(staged_exe: &str, version: &str) -> Result<(), String> 
         version: version.to_owned(),
         mounts,
     };
-    fs::write(
-        &notice_path,
-        serde_json::to_vec_pretty(&notice).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("无法写入更新提示 {}: {e}", notice_path.display()))?;
-
-    let script_path = root.join("apply-update.ps1");
-    if let Some(parent) = script_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("无法创建更新目录 {}: {e}", parent.display()))?;
-    }
-    fs::write(&script_path, APPLY_SCRIPT)
-        .map_err(|e| format!("无法写入更新辅助脚本 {}: {e}", script_path.display()))?;
-    let log_path = root.join("update.log");
-    let staged_dir = canon_staged
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| canon_root.clone());
-    let staged_dir = {
-        let raw = staged_dir.to_string_lossy();
-        PathBuf::from(raw.strip_prefix(r"\\?\").unwrap_or(&raw))
-    };
-
+    let notice_json = serde_json::to_string(&notice).map_err(|e| e.to_string())?;
+    verified_copy(&download, version, &replacement)?;
     let mut cmd = Command::new(system32_tool(r"WindowsPowerShell\v1.0\powershell.exe"));
     cmd.args([
         "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
+        "-NonInteractive",
         "-WindowStyle",
         "Hidden",
-        "-File",
+        "-Command",
+        include_str!("apply-update.ps1"),
     ])
-    .arg(&script_path)
-    .arg("-ParentPid")
-    .arg(std::process::id().to_string())
-    .arg("-Target")
-    .arg(&target)
-    .arg("-Replacement")
-    .arg(&replacement)
-    .arg("-Backup")
-    .arg(&backup)
-    .arg("-StagedDir")
-    .arg(&staged_dir)
-    .arg("-Notice")
-    .arg(&notice_path)
-    .arg("-Log")
-    .arg(&log_path)
+    .env("DEDUPFS_UPDATE_PARENT", std::process::id().to_string())
+    .env("DEDUPFS_UPDATE_TARGET", &target)
+    .env("DEDUPFS_UPDATE_REPLACEMENT", &replacement)
+    .env("DEDUPFS_UPDATE_BACKUP", &backup)
+    .env("DEDUPFS_UPDATE_HASH", &download.digest)
+    .env("DEDUPFS_UPDATE_VERSION", version)
+    .env("DEDUPFS_UPDATE_NOTICE", &notice_path)
+    .env("DEDUPFS_UPDATE_JSON", notice_json)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null());
@@ -361,22 +291,39 @@ fn apply_update_blocking(staged_exe: &str, version: &str) -> Result<(), String> 
 
     cmd.spawn().map_err(|e| {
         let _ = fs::remove_file(&replacement);
-        let _ = fs::remove_file(&notice_path);
         format!("无法启动更新辅助程序: {e}")
     })?;
+    let _ = fs::remove_file(download.path);
     Ok(())
 }
 
 #[tauri::command]
-pub async fn apply_update(staged_exe: String, version: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || apply_update_blocking(&staged_exe, &version))
+pub async fn apply_update(app: AppHandle, version: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || apply_update_blocking(&version))
         .await
-        .map_err(|e| format!("应用更新任务失败: {e}"))?
+        .map_err(|e| format!("应用更新任务失败: {e}"))??;
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn quit_for_update(app: AppHandle) {
-    app.exit(0);
+pub fn confirm_update(app: AppHandle) -> Result<(), String> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--update-health") {
+        return Ok(());
+    }
+    let id = args
+        .next()
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("无效的更新确认参数")?;
+    let ready = updates_root()?.join(format!("{id}.ready"));
+    let tmp = ready.with_extension("tmp");
+    fs::write(
+        &tmp,
+        format!("{} {}", std::process::id(), app.package_info().version),
+    )
+    .and_then(|_| fs::rename(tmp, ready))
+    .map_err(|e| format!("无法确认更新: {e}"))
 }
 
 #[cfg(test)]
@@ -384,13 +331,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn release_tags_are_restricted_to_safe_characters() {
-        assert!(validate_tag("v1.2.3").is_ok());
-        assert!(validate_tag("v1.2.3-rc.1").is_ok());
-        assert!(validate_tag("").is_err());
-        assert!(validate_tag("../v1.2.3").is_err());
-        assert!(validate_tag("v1/2").is_err());
-        assert!(validate_tag("v1 2").is_err());
+    fn only_newer_stable_releases_are_accepted() {
+        let current = semver::Version::new(1, 2, 3);
+        for tag in ["v1.2.4", "V1.2.4", "1.2.4"] {
+            assert_eq!(newer_version(tag, &current).unwrap(), "1.2.4");
+        }
+        for tag in [
+            "",
+            "v1.2.3",
+            "v1.1.0",
+            "../2.0.0",
+            "2.0.0-rc.1",
+            "2.0.0+x",
+            "v2/0",
+        ] {
+            assert!(newer_version(tag, &current).is_err());
+        }
+    }
+
+    #[test]
+    fn install_binds_version_digest_and_new_destination() {
+        let dir = std::env::temp_dir().join(format!("gui-update-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(GUI_ASSET);
+        let target = dir.join("new");
+        fs::write(&path, b"release").unwrap();
+        let download = Download {
+            version: "1.2.3".into(),
+            path: fs::canonicalize(&path).unwrap(),
+            digest: sha256_file(&path).unwrap(),
+        };
+        assert!(verified_copy(&download, "1.2.4", &target).is_err());
+        verified_copy(&download, "1.2.3", &target).unwrap();
+        assert!(verified_copy(&download, "1.2.3", &target).is_err());
+        fs::remove_file(&target).unwrap();
+        fs::write(&path, b"changed").unwrap();
+        assert!(verified_copy(&download, "1.2.3", &target).is_err());
+        assert!(!target.exists());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -403,5 +382,6 @@ BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB  *dedupfs-gui.e
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
         assert_eq!(parse_checksum(sums, "missing.exe"), None);
+        assert_eq!(parse_checksum(&sums.repeat(2), GUI_ASSET), None);
     }
 }

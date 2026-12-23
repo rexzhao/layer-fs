@@ -2355,20 +2355,6 @@ pub unsafe fn get_security_by_name_shell(
 /// received.
 const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005_u32 as i32;
 
-/// The volume's security descriptor: a **real** one, built once from SDDL.
-///
-/// The previous answer was a zero-length descriptor described as "the truth for a workspace-backed volume". It is not the truth, it is the absence of an answer:
-/// with no descriptor WinFsp falls back to its default, Explorer decides the user may not write, and the shell's **New** menu offers only a folder and asks for
-/// elevation (reported from a real mount).
-///
-/// The DACL grants full access to `SY` (LocalSystem), `BA` (Builtin Administrators) and `WD` (Everyone). Everyone is deliberate: this is a **local** volume whose
-/// backing store is a directory the caller already owns, and resolving the mounting process's SID into the SDDL would buy no protection the store's own ACL does
-/// not already give. The owner is `SY`, which is what a volume normally reports.
-/// **Copied verbatim from the SDK's memfs** (`memfs.cpp:2399`): `O:BAG:BAD:P(...)`. The differences from my first attempt matter — owner/group `BA`, a **protected**
-/// DACL (`P`), and `FA` (file-all) instead of `GA` (generic-all). WinFsp hands this descriptor straight to Win32 `AccessCheck` (`wf-security.c:213`), and an
-/// `AccessCheck` that cannot map what it is given answers "access denied" for a DACL that grants everyone — which is exactly what the first attempt produced.
-const VOLUME_SDDL: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)";
-
 #[cfg(windows)]
 mod security_api {
     #[link(name = "advapi32")]
@@ -2388,9 +2374,10 @@ mod security_api {
 /// The descriptor's bytes, built at most once per process.
 static VOLUME_DESCRIPTOR: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 
+/// Process user and SYSTEM only. An empty descriptor must be rejected.
 #[cfg(windows)]
-fn volume_descriptor() -> &'static [u8] {
-    VOLUME_DESCRIPTOR.get_or_init(|| descriptor_from_sddl(VOLUME_SDDL))
+pub fn volume_descriptor() -> &'static [u8] {
+    VOLUME_DESCRIPTOR.get_or_init(|| crate::manager::private_descriptor().unwrap_or_default())
 }
 
 #[cfg(windows)]
@@ -2446,6 +2433,10 @@ unsafe fn write_descriptor(descriptor: Option<&[u8]>, descriptor_out: *mut c_voi
         return 0;
     }
     let descriptor = descriptor.unwrap_or_else(|| volume_descriptor());
+    #[cfg(windows)]
+    if descriptor.is_empty() {
+        return crate::error::to_status_of(&crate::ops::OpsError::AccessDenied).code() as i32;
+    }
     // SAFETY: non-null per the check above; it is an **in/out** parameter.
     let capacity = unsafe { std::ptr::read(descriptor_size_out) };
     if descriptor.len() > capacity {

@@ -1577,28 +1577,31 @@ pub(crate) mod win_pipe {
         Ok(())
     }
 
-    fn create_pipe_instance(wide: &[u16], descriptor: Option<&[u8]>, first: bool) -> Option<fs::File> {
+    fn create_pipe_instance(wide: &[u16], descriptor: &[u8], first: bool) -> Option<fs::File> {
         #[repr(C)]
         struct SecurityAttributes {
             size: u32,
             descriptor: *const c_void,
             inherit: i32,
         }
-        let security = descriptor.map(|bytes| SecurityAttributes {
+        if descriptor.is_empty() {
+            return None;
+        }
+        let security = SecurityAttributes {
             size: std::mem::size_of::<SecurityAttributes>() as u32,
-            descriptor: bytes.as_ptr().cast(),
+            descriptor: descriptor.as_ptr().cast(),
             inherit: 0,
-        });
+        };
         let raw = unsafe {
             CreateNamedPipeW(
                 wide.as_ptr(),
-                PIPE_ACCESS_DUPLEX | if first && security.is_some() { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 },
-                PIPE_TYPE_BYTE | PIPE_WAIT | if security.is_some() { PIPE_REJECT_REMOTE_CLIENTS } else { 0 },
+                PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 },
+                PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 4096,
                 4096,
                 0,
-                security.as_ref().map_or(std::ptr::null(), |s| std::ptr::from_ref(s).cast()),
+                std::ptr::from_ref(&security).cast(),
             )
         };
         if raw as isize == INVALID_HANDLE_VALUE || raw.is_null() {
@@ -1697,12 +1700,14 @@ pub(crate) mod win_pipe {
         let mut cp_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
         let cp_lock = Arc::new(Mutex::new(()));
         let mut next_pipe: Option<fs::File> = None;
+        let descriptor = adapter.private_descriptor()
+            .unwrap_or_else(|| fs_winfsp::callbacks::volume_descriptor());
 
         while !stop_flag.load(Ordering::Relaxed) {
             reap_finished(&mut cp_handles);
 
             let mut pipe_file = match next_pipe.take().or_else(|| {
-                create_pipe_instance(&wide, adapter.private_descriptor(), pipe_ready.is_some())
+                create_pipe_instance(&wide, descriptor, pipe_ready.is_some())
             }) {
                 Some(f) => f,
                 None => {
@@ -1721,7 +1726,7 @@ pub(crate) mod win_pipe {
             // back-to-back callers (such as `ping` immediately followed by `cp`) never see zero
             // pipe instances (`ERROR_FILE_NOT_FOUND`) or a single busy instance (`ERROR_PIPE_BUSY`).
             if !stop_flag.load(Ordering::Relaxed) {
-                next_pipe = create_pipe_instance(&wide, adapter.private_descriptor(), false);
+                next_pipe = create_pipe_instance(&wide, descriptor, false);
             }
 
             if !connected {
@@ -2144,10 +2149,21 @@ pub(crate) mod win_pipe {
         }
 
         #[test]
+        fn control_requires_descriptor_and_exclusive_first_instance() {
+            let name = format!(r"\\.\pipe\dedupfs-private-{}", std::process::id());
+            let wide = std::ffi::OsStr::new(&name).encode_wide().chain([0]).collect::<Vec<_>>();
+            let acl = fs_winfsp::callbacks::volume_descriptor();
+            assert!(create_pipe_instance(&wide, &[], true).is_none());
+            let _first = create_pipe_instance(&wide, acl, true).unwrap();
+            assert!(create_pipe_instance(&wide, acl, true).is_none());
+            assert!(create_pipe_instance(&wide, acl, false).is_some());
+        }
+
+        #[test]
         fn control_never_accepts_partial_or_stalled_responses() {
             let name = format!(r"\\.\pipe\dedupfs-stalled-{}", std::process::id());
             let wide = std::ffi::OsStr::new(&name).encode_wide().chain([0]).collect::<Vec<_>>();
-            let mut server = create_pipe_instance(&wide, None, false).unwrap();
+            let mut server = create_pipe_instance(&wide, fs_winfsp::callbacks::volume_descriptor(), false).unwrap();
             let mut client = open_pipe(&name, Duration::ZERO).unwrap();
             server.write_all(b"OK unmounting").unwrap();
             let err = read_control_reply(&mut client, Duration::from_millis(30)).unwrap_err();
@@ -2433,7 +2449,7 @@ pub(crate) mod win_pipe {
             let server = std::thread::spawn(move || {
                 // First request (`ping`), then deliberately close the sole handle and sleep 25ms
                 // before recreating — guaranteeing the next client initially sees os error 2.
-                let mut first = create_pipe_instance(&wide, None, false).unwrap();
+                let mut first = create_pipe_instance(&wide, fs_winfsp::callbacks::volume_descriptor(), false).unwrap();
                 let _ = ready_tx.send(());
                 let raw = first.as_raw_handle();
                 assert!(
@@ -2447,7 +2463,7 @@ pub(crate) mod win_pipe {
 
                 std::thread::sleep(Duration::from_millis(25));
 
-                let mut second = create_pipe_instance(&wide, None, false).unwrap();
+                let mut second = create_pipe_instance(&wide, fs_winfsp::callbacks::volume_descriptor(), false).unwrap();
                 let raw = second.as_raw_handle();
                 assert!(
                     unsafe { ConnectNamedPipe(raw, std::ptr::null_mut()) } != 0

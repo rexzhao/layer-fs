@@ -1043,13 +1043,10 @@ mod platform {
         options: &super::MountOptions,
         serve: impl FnOnce(&super::Mounted) -> Result<(), String>,
     ) -> Result<super::MountReport, LoadError> {
-        let private = if options.mount_manager {
-            Some(crate::manager::private_descriptor().map_err(|e| LoadError::LoadFailed {
-                path: mount_point.to_owned(), last_error: e.raw_os_error().unwrap_or(5) as u32,
-            })?)
-        } else {
-            None
-        };
+        // All disk, network and Mount Manager volumes share the daemon's ACL.
+        let private = crate::manager::private_descriptor().map_err(|e| LoadError::LoadFailed {
+            path: mount_point.to_owned(), last_error: e.raw_os_error().unwrap_or(5) as u32,
+        })?;
         let file_info_timeout_ms = options.file_info_timeout_ms;
         let module_path = wide(library.as_os_str());
         // SAFETY: `module_path` is NUL-terminated and outlives the call.
@@ -1210,7 +1207,7 @@ mod platform {
                 },
             );
             mounted_adapter.resolver = resolver;
-            mounted_adapter.private_descriptor = private;
+            mounted_adapter.private_descriptor = Some(private);
             if std::env::var("DEDUPFS_TRACE_IO").as_deref() == Ok("1") {
                 let address = resolve("FspFileSystemGetOperationContext").ok();
                 // SAFETY: from this dispatcher DLL, only used in its live callbacks.

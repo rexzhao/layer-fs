@@ -34,7 +34,7 @@ export function LogDrawer({ storeId, storeName, onClose }: Props) {
     setLoading(true);
     setError(null);
     try {
-      const text = await api.readLogTail(logPath, 131072);
+      const text = await api.readLogTail(storeId, logPath, 131072);
       setContent(text || "（日志为空）");
     } catch (e) {
       setError(errorMessage(e));

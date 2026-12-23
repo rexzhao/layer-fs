@@ -31,6 +31,13 @@ test("select the highest newer stable Windows GUI regardless of publication orde
   });
 });
 
+test("only offer tags that the installer accepts verbatim", async (t) => {
+  const next = await check(t, "1.0.0", [
+    release("v4.0.0+build"), release(" 3.0.0 "), release("V2.0.0"),
+  ]);
+  assert.equal(next.tag, "V2.0.0");
+});
+
 test("no published release", async (t) => {
   assert.equal(await check(t, "1.0.0", []), null);
 });

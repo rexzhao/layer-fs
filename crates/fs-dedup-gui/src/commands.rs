@@ -2,7 +2,7 @@ use crate::state::{
     available_drive_letters, is_winfsp_installed, new_store_id, norm_path_key, AppConfig, AppState,
     MountPrefs, StoreEntry,
 };
-use crate::update::{take_update_notice, UpdateNotice};
+use crate::update::{stable_version, system32_tool, take_update_notice, UpdateNotice};
 use crate::vcs::{self, VcsInfo};
 use fs_dedup::filter::{matches_any, path_matches};
 use fs_dedup::meta::is_hot_db_name;
@@ -1014,6 +1014,9 @@ pub fn list_store_logs(state: State<'_, AppState>, store_id: String) -> Result<V
     let files = store_mount_logs(Path::new(&entry.path));
     let mut out = Vec::new();
     for path in files {
+        if !is_mount_log(Path::new(&entry.path), &path) {
+            continue;
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1030,25 +1033,69 @@ pub fn list_store_logs(state: State<'_, AppState>, store_id: String) -> Result<V
     Ok(out)
 }
 
+fn is_mount_log(store: &Path, path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some(key) = name.strip_prefix("mount-")
+        .and_then(|s| s.strip_suffix(".prev.log").or_else(|| s.strip_suffix(".log")))
+    else { return false };
+    if key.len() != 16 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(root) = store.canonicalize() else { return false };
+    path.canonicalize().is_ok_and(|p| p == root.join("mounts").join(name))
+}
+
 #[tauri::command]
-pub fn read_log_tail(log_path: String, max_bytes: Option<u64>) -> Result<String, String> {
+pub fn read_log_tail(
+    state: State<'_, AppState>, store_id: String, log_path: String, max_bytes: Option<u64>,
+) -> Result<String, String> {
+    let entry = state.get_store(&store_id)?;
+    read_mount_log(Path::new(&entry.path), Path::new(&log_path), max_bytes)
+}
+
+fn read_mount_log(store: &Path, path: &Path, max_bytes: Option<u64>) -> Result<String, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let log = store_mount_logs(store).into_iter()
+        .find(|file| file == path && is_mount_log(store, file))
+        .ok_or("只能读取当前库的挂载日志")?;
     let limit = max_bytes.unwrap_or(65_536).min(1024 * 1024);
-    let mut file = File::open(&log_path).map_err(|e| format!("打开日志失败: {e}"))?;
+    let mut file = File::options().read(true)
+        .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+        .open(log).map_err(|e| format!("打开日志失败: {e}"))?;
     let len = file.metadata().map_or(0, |m| m.len());
     if len > limit {
         file.seek(SeekFrom::Start(len - limit))
             .map_err(|e| format!("读取日志偏移失败: {e}"))?;
     }
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf)
+    file.take(limit).read_to_end(&mut buf)
         .map_err(|e| format!("读取日志失败: {e}"))?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+fn local_directory(path: &str) -> Result<&Path, String> {
+    use std::path::{Component, Prefix};
+    let dir = Path::new(path);
+    if !dir.is_absolute()
+        || !matches!(dir.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        || dir.components().any(|p| matches!(p, Component::ParentDir))
+        || !dir.is_dir()
+    {
+        return Err("请选择本机盘符下的有效目录".into());
+    }
+    Ok(dir)
+}
+
+fn explorer() -> Result<Command, String> {
+    let root = std::env::var_os("SystemRoot").ok_or("missing SystemRoot")?;
+    Ok(Command::new(PathBuf::from(root).join("explorer.exe")))
+}
+
 #[tauri::command]
 pub fn open_in_explorer(path: String) -> Result<(), String> {
-    Command::new("explorer.exe")
-        .arg(&path)
+    explorer()?.arg(local_directory(&path)?)
         .spawn()
         .map_err(|e| format!("打开资源管理器失败: {e}"))?;
     Ok(())
@@ -1056,12 +1103,16 @@ pub fn open_in_explorer(path: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn open_in_terminal(path: String) -> Result<(), String> {
-    // Prefer Windows Terminal if installed, fallback to PowerShell
-    if Command::new("wt.exe").args(["-d", &path]).spawn().is_ok() {
-        return Ok(());
+    let dir = local_directory(&path)?;
+    // Keep directory names out of shell and Windows Terminal command lines.
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let wt = PathBuf::from(local).join(r"Microsoft\WindowsApps\wt.exe");
+        if Command::new(wt).current_dir(dir).args(["-d", "."]).spawn().is_ok() {
+            return Ok(());
+        }
     }
-    Command::new("cmd.exe")
-        .args(["/C", "start", "", "/D", &path, "powershell.exe", "-NoExit"])
+    Command::new(system32_tool(r"WindowsPowerShell\v1.0\powershell.exe"))
+        .current_dir(dir).args(["-NoProfile", "-NoExit"])
         .spawn()
         .map_err(|e| format!("打开终端失败: {e}"))?;
     Ok(())
@@ -1096,14 +1147,18 @@ pub async fn latest_release_redirect() -> Result<String, String> {
     .map_err(|e| e.to_string())?
 }
 
+fn allowed_url(url: &str) -> bool {
+    url == "https://winfsp.dev/rel/"
+        || url.strip_prefix("https://github.com/rexzhao/layer-fs/releases/tag/")
+            .and_then(stable_version).is_some()
+}
+
 #[tauri::command]
 pub fn open_url(url: String) -> Result<(), String> {
-    let trimmed = url.trim();
-    if !trimmed.starts_with("https://") {
-        return Err("仅支持打开 https:// 链接".to_owned());
+    if !allowed_url(&url) {
+        return Err("仅允许打开 WinFsp 官网和本项目的正式发布页".to_owned());
     }
-    Command::new("cmd.exe")
-        .args(["/C", "start", "", trimmed])
+    explorer()?.arg(url)
         .spawn()
         .map_err(|e| format!("打开浏览器失败: {e}"))?;
     Ok(())
@@ -1117,7 +1172,7 @@ pub async fn restart_explorer() -> Result<(), String> {
         #[cfg(windows)]
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        let mut kill = Command::new("taskkill.exe");
+        let mut kill = Command::new(system32_tool("taskkill.exe"));
         kill.args(["/F", "/IM", "explorer.exe"]);
         #[cfg(windows)]
         kill.creation_flags(CREATE_NO_WINDOW);
@@ -1125,7 +1180,7 @@ pub async fn restart_explorer() -> Result<(), String> {
 
         std::thread::sleep(std::time::Duration::from_millis(400));
 
-        Command::new("explorer.exe")
+        explorer()?
             .spawn()
             .map_err(|e| format!("重新启动 explorer.exe 失败: {e}"))?;
         Ok(())
@@ -1153,7 +1208,7 @@ fn find_bundled_winfsp_msi() -> Option<PathBuf> {
 }
 
 fn run_msiexec(msi_path: &Path) -> Result<(), String> {
-    let status = Command::new("msiexec.exe")
+    let status = Command::new(system32_tool("msiexec.exe"))
         .arg("/i")
         .arg(msi_path)
         .arg("/qb")
@@ -1192,7 +1247,10 @@ pub async fn install_winfsp(local_msi_path: Option<String>) -> Result<InstallWin
             .or_else(find_bundled_winfsp_msi);
 
         if let Some(msi) = msi_candidate {
-            if !msi.is_file() {
+            if !msi.is_absolute()
+                || !msi.extension().is_some_and(|s| s.eq_ignore_ascii_case("msi"))
+                || !msi.is_file()
+            {
                 return Err(format!("未找到 MSI 安装包: {}", msi.display()));
             }
             run_msiexec(&msi)?;
@@ -1259,7 +1317,7 @@ pub async fn install_winfsp(local_msi_path: Option<String>) -> Result<InstallWin
              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile '{}'",
             temp_msi.display().to_string().replace('\'', "''")
         );
-        let mut dl = Command::new("powershell.exe");
+        let mut dl = Command::new(system32_tool(r"WindowsPowerShell\v1.0\powershell.exe"));
         dl.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_script]);
         #[cfg(windows)]
         dl.creation_flags(CREATE_NO_WINDOW);
@@ -1291,4 +1349,45 @@ pub async fn install_winfsp(local_msi_path: Option<String>) -> Result<InstallWin
     })
     .await
     .map_err(|e| format!("WinFsp 安装任务失败: {e}"))?
+}
+
+#[cfg(test)]
+mod gui_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn only_official_release_links_and_winfsp_are_allowed() {
+        assert!(allowed_url("https://winfsp.dev/rel/"));
+        assert!(allowed_url("https://github.com/rexzhao/layer-fs/releases/tag/v1.2.3"));
+        for url in ["https://example.org/", "https://winfsp.dev/rel/?a=1",
+                    "https://github.com/rexzhao/layer-fs/releases/tag/v1.2.3/extra"] {
+            assert!(!allowed_url(url));
+        }
+    }
+
+    #[test]
+    fn directory_and_log_inputs_are_scoped() {
+        let root = std::env::temp_dir().join(format!("gui-logs-{}", std::process::id()));
+        let logs = root.join("mounts");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&logs).unwrap();
+        assert!(local_directory(root.to_str().unwrap()).is_ok());
+        for bad in ["relative", r"\\server\share", r"C:\dir\.."] {
+            assert!(local_directory(bad).is_err());
+        }
+        for suffix in ["log", "prev.log"] {
+            let log = logs.join(format!("mount-0123456789abcdef.{suffix}"));
+            fs::write(&log, b"abc123").unwrap();
+            assert_eq!(read_mount_log(&root, &log, Some(3)).unwrap(), "123");
+            assert!(read_mount_log(&logs, &log, None).is_err());
+            assert!(local_directory(log.to_str().unwrap()).is_err());
+            fs::remove_file(log).unwrap();
+        }
+        let other = logs.join("other.log");
+        fs::write(&other, b"private").unwrap();
+        assert!(read_mount_log(&root, &other, None).is_err());
+        fs::remove_file(other).unwrap();
+        fs::remove_dir(logs).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 }

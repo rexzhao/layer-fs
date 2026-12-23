@@ -45,11 +45,9 @@ export function UpdateCheck() {
     setMessage("");
     try {
       setPhase("downloading");
-      const staged = await api.downloadUpdate(update.tag);
+      await api.downloadUpdate(update.tag);
       setPhase("applying");
-      await api.applyUpdate(staged, update.version);
-      setMessage("正在重启以完成更新…");
-      void api.quitForUpdate().catch(() => {});
+      await api.applyUpdate(update.version);
     } catch (e) {
       setMessage(errorMessage(e));
       setPhase("");

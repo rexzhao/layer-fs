@@ -44,7 +44,8 @@ export default function App() {
   const [dedupfsExe, setDedupfsExe] = useState<string | null>(null);
   const [updateNotice, setUpdateNotice] = useState<UpdateNotice | null>(null);
   const [startupReport, setStartupReport] = useState("");
-  const [bootstrapped, setBootstrapped] = useState(false);
+  const [bootstrap, setBootstrap] = useState<"pending" | "ready" | "failed">("pending");
+  const bootstrapped = bootstrap !== "pending";
 
   const [activeTab, setActiveTab] = useState<StoreTab>("drive");
   const [expandedStores, setExpandedStores] = useState<Record<string, boolean>>({});
@@ -82,12 +83,18 @@ export default function App() {
           s.id === data.config.selectedStoreId || data.config.stores.length <= 3;
       }
       setExpandedStores(initialExpanded);
+      setBootstrap("ready");
     } catch (e) {
+      setBootstrap("failed");
       notify(errorMessage(e), "err");
-    } finally {
-      setBootstrapped(true);
     }
   };
+
+  useEffect(() => {
+    if (bootstrap === "ready") {
+      void api.confirmUpdate().catch((e) => notify(errorMessage(e), "err"));
+    }
+  }, [bootstrap]);
 
   const refreshMounts = async () => {
     try {

@@ -166,8 +166,8 @@ export const api = {
     }),
 
   listStoreLogs: (storeId: string) => invoke<LogFileItem[]>("list_store_logs", { storeId }),
-  readLogTail: (logPath: string, maxBytes?: number) =>
-    invoke<string>("read_log_tail", { logPath, maxBytes: maxBytes ?? null }),
+  readLogTail: (storeId: string, logPath: string, maxBytes?: number) =>
+    invoke<string>("read_log_tail", { storeId, logPath, maxBytes: maxBytes ?? null }),
 
   openInExplorer: (path: string) => invoke<void>("open_in_explorer", { path }),
   openInTerminal: (path: string) => invoke<void>("open_in_terminal", { path }),
@@ -175,10 +175,9 @@ export const api = {
   installWinfsp: (localMsiPath?: string) =>
     invoke<InstallWinfspResult>("install_winfsp", { localMsiPath: localMsiPath || null }),
   latestReleaseRedirect: () => invoke<string>("latest_release_redirect"),
-  downloadUpdate: (tag: string) => invoke<string>("download_update", { tag }),
-  applyUpdate: (stagedExe: string, version: string) =>
-    invoke<void>("apply_update", { stagedExe, version }),
-  quitForUpdate: () => invoke<void>("quit_for_update"),
+  downloadUpdate: (tag: string) => invoke<void>("download_update", { tag }),
+  applyUpdate: (version: string) => invoke<void>("apply_update", { version }),
+  confirmUpdate: () => invoke<void>("confirm_update"),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   restartExplorer: () => invoke<void>("restart_explorer"),
 
