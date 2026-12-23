@@ -136,6 +136,7 @@ dedupfs stats [--rebuild]
 dedupfs cache [--pid N] clear | trim-handles | resize <size>
 dedupfs dedup [ws] [--idle 0]
 dedupfs gc [--threshold 30]
+dedupfs scrub [--status | [--restart] [--batches N]]
 dedupfs fsck [--fix] [--verify-packs] [--verify-stats]
 dedupfs mount [ws] <mount_point> [-d|--daemon] [--net | --mount-manager] [--unc \\server\share]
                [--cache 256M] [--dedup-interval 60] [--dedup-idle 30]
@@ -272,6 +273,29 @@ recovery. It reads pack metadata only. Offline GC still uses its own
 `--threshold` and verifies records before moving them. A mismatch between
 a live record's codec and its database entry causes GC to skip that pack.
 Use `fsck --verify-packs` to check for these mismatches.
+
+### Incremental Pack verification on Windows
+
+`dedupfs --store <dir> scrub` starts or resumes one pass, even during a
+resident mount. By default it checks one batch and exits. Use `--batches 10`
+for up to ten batches, `--status` to read saved progress, or `--restart` to
+start over with the current highest chunk ID. Newly appended IDs above
+the saved upper bound wait for the next pass. The IDs may have gaps.
+A completed pass stays complete until explicitly restarted.
+
+Each batch selects up to 256 rows and budgets 4 MiB of decoded data plus
+headers. Suspect records get one additional check against the current
+location under the Pack lock. A busy lock or transient I/O error stops the
+batch without advancing the checkpoint. Confirmed errors are counted,
+the latest error is retained, and the CLI exits with a nonzero status.
+There is no repair or automatic scheduling. Use `fsck --verify-packs`
+for the full reference and chunk audit.
+
+Only `scrub` creates `scrub.lock` and `scrub-progress.json` in the store.
+It publishes a checkpoint by syncing and renaming a temporary file after
+each batch. An interruption can cause the current batch to run again.
+Use `--restart` after copying or replacing a database or if saved progress
+is damaged. The checkpoint checksum detects accidental changes.
 
 ### Resident metadata on Windows (experimental)
 

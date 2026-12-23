@@ -889,6 +889,15 @@ impl PackStore {
         Ok(())
     }
 
+    pub(crate) fn verify_pack_header(&self, pack_id: u64) -> Result<()> {
+        let mut header = [0; PACK_HEADER_BYTES as usize];
+        self.open_reader(pack_id)?.read_exact_at(0, &mut header)?;
+        if &header[..8] != PACK_MAGIC || header[8..] != pack_id.to_le_bytes() {
+            return Err(Error::Corrupt(format!("invalid header for pack {pack_id}")));
+        }
+        Ok(())
+    }
+
     /// Reads and verifies one chunk directly from its `.pack` file (header + decompress + BLAKE3-256),
     /// bypassing the RAM chunk cache. Used by interrupted-import recovery (Q3) and `fsck --verify-packs` (Q5).
     pub fn verify_chunk(&self, hash: &Hash32, loc: ChunkLoc) -> Result<()> {

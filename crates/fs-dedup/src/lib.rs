@@ -20,6 +20,7 @@ pub mod pack;
 pub mod parallel_io;
 mod reparse;
 pub mod resident;
+pub mod scrub;
 pub mod slab;
 mod import_monitor;
 pub use import_monitor::{ImportControl, Pipeline};

@@ -98,6 +98,7 @@ fn print_help() {
            dedupfs cache [--pid N] clear | trim-handles | resize <size>\n  \
            dedupfs dedup [ws] [--idle 0]\n  \
            dedupfs gc [--threshold 30]\n  \
+           dedupfs scrub [--status | [--restart] [--batches N]]  (default: resume one batch)\n  \
            dedupfs fsck [--fix] [--verify-packs] [--verify-stats]\n  \
            dedupfs mounts  (active mounts and resident metadata statistics)\n  \
            dedupfs mount [ws] <mount_point> [-d|--daemon] [--auto-gc | --no-auto-gc] [--net | --mount-manager] [--unc \\server\\share] [--cache 256M] [--dedup-interval 60] [--dedup-idle 30] [--info-timeout 5000|infinite] [--meta-mode sqlite|resident] [--fast-read]  (default ws: `main`)\n  \
@@ -934,6 +935,42 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "warning: skipped {} corrupt pack(s); run `dedupfs fsck --verify-packs` to inspect",
                     sum.skipped_corrupt_packs
                 );
+            }
+        }
+        "scrub" => {
+            use fs_dedup::scrub::Scrub;
+            let store = discover_store(explicit_store.as_deref())?;
+            let progress = if args[1..] == ["--status"] {
+                let Some(saved) = Scrub::status(&store)? else {
+                    println!("scrub: not started");
+                    return Ok(());
+                };
+                saved
+            } else {
+                let mut restart = false;
+                let mut batches = None;
+                let mut flags = args[1..].iter();
+                while let Some(arg) = flags.next() {
+                    match arg.as_str() {
+                        "--restart" if !restart => restart = true,
+                        "--batches" if batches.is_none() => {
+                            batches = Some(flags.next().ok_or("--batches requires a count")?.parse::<u32>()?);
+                        }
+                        _ => return Err("usage: dedupfs scrub [--status | [--restart] [--batches N]]".into()),
+                    }
+                }
+                Scrub::run(&store, restart, batches.unwrap_or(1))?
+            };
+            println!(
+                "scrub: {} through={} end={} verified={} removed={} failed={}",
+                if progress.complete() { "complete" } else { "paused" },
+                progress.through, progress.end, progress.verified, progress.removed, progress.failed
+            );
+            if progress.failed != 0 {
+                return Err(format!(
+                    "pack verification failed, last error: {}. Run fsck --verify-packs for a full check",
+                    progress.last_error.as_deref().unwrap_or("unknown")
+                ).into());
             }
         }
         "fsck" => {

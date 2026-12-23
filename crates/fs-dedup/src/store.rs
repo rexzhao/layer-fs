@@ -1672,7 +1672,7 @@ impl DedupStore {
 
     /// Opens a fast read-only SQLite connection directly against `<store>/meta.v2.sqlite` without
     /// acquiring write locks or running startup recovery (safe while a mount is live).
-    fn open_readonly_meta_for_dir(dir: impl AsRef<Path>) -> Result<(PathBuf, Connection)> {
+    pub(crate) fn open_readonly_meta_for_dir(dir: impl AsRef<Path>) -> Result<(PathBuf, Connection)> {
         let root = crate::meta::normalize_local_path(
             &fs::canonicalize(dir.as_ref()).unwrap_or_else(|_| dir.as_ref().to_path_buf()),
         );
