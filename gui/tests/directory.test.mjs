@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { filterEntries, probeBranches, probePaths, rowHeight, visibleRange } from "../src/directory.ts";
+import { renameSelectionEnd, filterEntries, probeBranches, probePaths, rowHeight, visibleRange } from "../src/directory.ts";
+
+test("rename selects the stem of files and the full name of folders and dotfiles", () => {
+  for (const [name, is_dir, selected] of [
+    ["game.tar.gz", false, "game.tar"], [".gitignore", false, ".gitignore"],
+    ["README", false, "README"], ["测试😀.目录", true, "测试😀.目录"],
+  ]) {
+    assert.equal(name.slice(0, renameSelectionEnd({ name, is_dir })), selected);
+  }
+});
 
 test("virtual list stays bounded and reaches the last row after resizing", () => {
   for (const height of [100, 600, 2160]) {

@@ -100,6 +100,8 @@ export const api = {
     into: boolean;
     keepGoing: boolean;
   }) => invoke<CopyResult>("copy_store_path", params),
+  renameStorePath: (storeId: string, workspace: string, pid: number | null, entry: StoreDirEntry, newName: string) =>
+    invoke<void>("rename_store_path", { storeId, workspace, pid, relPath: entry.rel_path, inode: entry.inode, newName }),
   deleteStorePath: (storeId: string, relPath: string) =>
     invoke<DeleteResult>("delete_store_path", { storeId, relPath }),
 

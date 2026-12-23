@@ -1,7 +1,8 @@
 import { RuntimePanel } from "../components/RuntimePanel";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { filterEntries, probeBranches, probePaths, rowHeight, visibleRange } from "../directory";
+import { renameSelectionEnd, filterEntries, probeBranches, probePaths, rowHeight, visibleRange } from "../directory";
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -12,11 +13,13 @@ import {
   GitBranch,
   HardDrive,
   Loader2,
+  Pencil,
   Power,
   RefreshCw,
   Search,
   Terminal,
   Trash2,
+  X,
 } from "lucide-react";
 import { api, errorMessage, fmtBytes, fmtNum } from "../api";
 import { modeNames, modeOf, withMode, type MountMode } from "../mountMode";
@@ -74,6 +77,9 @@ export function DriveView({
   const branches = useMemo(() => new Map<string, VcsInfo | null>(), [entries, activeMount?.pid]);
   const [loadingEntries, setLoadingEntries] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
+  const [editing, setEditing] = useState<StoreDirEntry | null>(null);
+  const [renaming, setRenaming] = useState(false);
+  const nameInput = useRef<HTMLInputElement>(null);
   const [search, setSearch] = useState("");
 
   // On-demand subtree summaries keyed by rel_path
@@ -94,6 +100,7 @@ export function DriveView({
 
   const loadEntries = async (targetRel = relPath) => {
     const id = ++listingId.current;
+    setEditing(null);
     setLoadingEntries(true);
     setEntries([]);
     setSummaries({});
@@ -165,6 +172,31 @@ export function DriveView({
       controller.abort();
     };
   }, [entries, branches, store.id, mountPid, probeStart, probeEnd]);
+
+  const canRename = !mounting && !unmounting && !renaming && (!activeMount || activeMount.responsive);
+
+  useLayoutEffect(() => {
+    if (!editing || renaming) return;
+    nameInput.current?.focus();
+    nameInput.current?.setSelectionRange(0, renameSelectionEnd(editing));
+  }, [editing, renaming]);
+
+  const submitRename = async (entry: StoreDirEntry, name: string) => {
+    if (!canRename) return;
+    if (name === entry.name) return setEditing(null);
+    const listing = listingId.current;
+    const start = performance.now();
+    setRenaming(true);
+    try {
+      await api.renameStorePath(store.id, activeMount?.workspace ?? store.activeWorkspace, mountPid, entry, name);
+      onToast(`已改名为 ${name}（${Math.round(performance.now() - start)} ms）`);
+      if (listing === listingId.current) void loadEntries(relPath);
+    } catch (e) {
+      onToast(errorMessage(e), "err");
+    } finally {
+      setRenaming(false);
+    }
+  };
 
   const handleMount = async () => {
     onMountTask("启动中");
@@ -456,11 +488,51 @@ export function DriveView({
                 ? mountedRootPath.replace(/[\\/]+$/, "") + "\\" + e.rel_path.replaceAll("/", "\\")
                 : null;
               const sum = summaries[e.rel_path];
+              const style = { top: (start + offset) * rowHeight, height: rowHeight - 8 };
+              if (editing === e) {
+                return (
+                  <form key={e.rel_path} style={style}
+                    className="absolute inset-x-0 flex items-center gap-2 rounded-xl border border-blue-300 bg-white px-4"
+                    onSubmit={event => {
+                      event.preventDefault();
+                      void submitRename(e, nameInput.current!.value);
+                    }}
+                    onBlur={event => {
+                      if (!renaming && !event.currentTarget.contains(event.relatedTarget)) setEditing(null);
+                    }}
+                    onKeyDown={event => {
+                      if (event.key === "Escape" && !renaming && !event.nativeEvent.isComposing) setEditing(null);
+                    }}
+                  >
+                    <input ref={nameInput} defaultValue={e.name} required maxLength={255}
+                      readOnly={renaming} aria-label="新名称"
+                      className="flex-1 min-w-0 rounded-lg border border-blue-400 px-2 py-1 text-sm outline-blue-500" />
+                    <button type="submit" title="确认改名 (Enter)" disabled={!canRename}
+                      className="rounded-lg p-2 text-blue-700 bg-blue-50 hover:bg-blue-100">
+                      {renaming ? <Loader2 size={16} className="animate-spin" /> : <Check size={16} />}
+                    </button>
+                    <button type="button" title="取消 (Esc)" disabled={renaming}
+                      onClick={() => setEditing(null)} className="rounded-lg p-2 hover:bg-slate-100">
+                      <X size={16} />
+                    </button>
+                  </form>
+                );
+              }
               return (
                 <div
                   key={e.rel_path}
-                  style={{ top: (start + offset) * rowHeight, height: rowHeight - 8 }}
-                  className="absolute inset-x-0 group rounded-xl border border-slate-200 bg-white px-4 py-3 hover:border-blue-300/80 hover:shadow-xs transition flex items-center justify-between gap-4"
+                  tabIndex={0}
+                  onClick={event => {
+                    if (!(event.target as Element).closest("input,button")) event.currentTarget.focus();
+                  }}
+                  onKeyDown={event => {
+                    if (event.key === "F2" && canRename && event.target === event.currentTarget) {
+                      event.preventDefault();
+                      setEditing(e);
+                    }
+                  }}
+                  style={style}
+                  className="absolute inset-x-0 group rounded-xl border border-slate-200 bg-white px-4 py-3 focus:border-blue-500 focus:outline-none hover:border-blue-300/80 hover:shadow-xs transition flex items-center justify-between gap-4"
                 >
                   <div
                     className={`flex items-center gap-3 min-w-0 flex-1 ${
@@ -563,6 +635,14 @@ export function DriveView({
                       </>
                     )}
 
+                    <button
+                      onClick={() => setEditing(e)}
+                      disabled={!canRename}
+                      className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-500 hover:text-blue-600 hover:border-blue-200 disabled:opacity-40"
+                      title="改名 (F2)"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
                     <button
                       onClick={() => setDeleteTarget(e)}
                       className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-500 hover:text-red-600 hover:border-red-200 hover:bg-red-50 transition"

@@ -1,5 +1,10 @@
 import type { StoreDirEntry, VcsInfo } from "./types";
 
+export function renameSelectionEnd(entry: Pick<StoreDirEntry, "name" | "is_dir">) {
+  const dot = entry.name.lastIndexOf(".");
+  return !entry.is_dir && dot > 0 ? dot : entry.name.length;
+}
+
 export const rowHeight = 76;
 const overscan = 5;
 

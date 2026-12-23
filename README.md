@@ -215,6 +215,15 @@ No pack rewrite or format migration is required. Once a store contains links,
 use link-aware clients for all writes. Older versions cannot preserve links
 during operations such as copying a workspace.
 
+### Renaming a file or directory
+
+In **虚拟盘与目录**, click the pencil or focus a row and press **F2**.
+Press **Enter** to confirm or **Esc** to cancel. Enter a single name in the
+same directory. Existing targets are never replaced. Mounted stores use a
+Windows handle so sharing restrictions apply. Offline renames require an
+exclusive store writer lock. Neither operation walks the renamed subtree or
+rewrites packs. See the [P13 measurements](docs/perf-results/p13-rename.md).
+
 ### Choosing a Windows mount mode
 
 Use the arrow **to the right of the mount button** in the GUI to select

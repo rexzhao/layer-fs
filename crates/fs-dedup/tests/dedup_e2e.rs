@@ -3924,3 +3924,45 @@ fn import_preserves_junction_without_traversing_its_target() {
     assert_eq!(std::fs::read(external.join("keep")).unwrap(), b"target");
     store.fsck(false).unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn offline_rename_is_exclusive_atomic_and_preserves_identity() {
+    let tmp = TempDir::new("offline-rename");
+    let store = DedupStore::init(&tmp.0, StoreConfig::default()).unwrap();
+    store.create_workspace("ws").unwrap();
+    let b = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+    let dir = b.mkdir(&OpsPath::new(b"A")).unwrap();
+    b.mkdir(&OpsPath::new(b"B")).unwrap();
+    let file = b.create_or_open(&OpsPath::new(b"A/x"), Disposition::Create).unwrap().file_id;
+    b.write(file, 0, b"preserved").unwrap();
+    let rename = |src, id, dst| DedupStore::rename_offline(&tmp.0, "ws", src, id, dst);
+    assert!(rename("A", dir, "new").is_err());
+    drop(b);
+    let db = store.open_conn().unwrap();
+    db.execute_batch("CREATE TRIGGER abort_rename AFTER UPDATE ON inodes BEGIN SELECT RAISE(ABORT,'fail'); END;").unwrap();
+    drop(db);
+    drop(store);
+    assert!(rename("A", dir, "new").is_err());
+    let store = DedupStore::open(&tmp.0).unwrap();
+    let db = store.open_conn().unwrap();
+    db.execute_batch("DROP TRIGGER abort_rename").unwrap();
+    drop(db);
+    drop(store);
+    assert!(rename("A", dir + 1, "new").is_err());
+    assert!(rename("A", dir, "../new").is_err());
+    assert!(matches!(rename("A", dir, "b"), Err(fs_dedup::Error::AlreadyExists(_))));
+    rename("A", dir, "a").unwrap();
+    assert!(rename("A", dir, "stale").is_err());
+    rename("a", dir, "项目").unwrap();
+    rename("项目/x", file, "ArtifactDB").unwrap();
+    let items = DedupStore::list_dir_readonly(&tmp.0, "ws", "项目").unwrap();
+    assert_eq!(items[0].inode, file.to_string());
+    assert_eq!(items[0].name, "ArtifactDB");
+    let store = DedupStore::open(&tmp.0).unwrap();
+    assert!(store.open_conn().unwrap().query_row(
+        "SELECT pinned_overlay FROM inodes WHERE inode_id=?1", [file as i64], |r| r.get::<_, bool>(0),
+    ).unwrap());
+    let b = DedupWorkspaceBackend::open(store, "ws").unwrap();
+    assert_eq!(b.read(file, 0, 9).unwrap(), b"preserved");
+}

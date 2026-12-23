@@ -652,6 +652,44 @@ pub async fn copy_store_path(
 }
 
 #[tauri::command]
+pub async fn rename_store_path(
+    state: State<'_, AppState>,
+    store_id: String,
+    workspace: String,
+    pid: Option<u32>,
+    rel_path: String,
+    inode: String,
+    new_name: String,
+) -> Result<(), String> {
+    let entry = state.get_store(&store_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let id = inode.parse::<u64>().map_err(|_| "文件标识无效")?;
+        rename_entry(&entry, &workspace, pid, &rel_path, id, &new_name)
+    })
+    .await
+    .map_err(|e| format!("rename task failed: {e}"))?
+}
+
+fn rename_entry(
+    entry: &StoreEntry, workspace: &str, pid: Option<u32>, source: &str, inode: u64, name: &str,
+) -> Result<(), String> {
+    match (pid, find_active_mount_for_entry(entry)) {
+        (Some(pid), Some(m)) if m.responsive && m.pid == pid && m.workspace == workspace => {
+            let dest = fs_dedup::store::rename_destination(source, name).map_err(|e| e.to_string())?;
+            crate::rename::online(&join_mounted_path(&m.mount_point, ""), source, &dest, inode)
+        }
+        (None, None) if workspace == entry.active_workspace => {
+            DedupStore::rename_offline(&entry.path, workspace, source, inode, name)
+                .map_err(|e| match e {
+                    fs_dedup::Error::AlreadyExists(_) => "同名文件或目录已存在，不会覆盖".to_owned(),
+                    other => other.to_string(),
+                })
+        }
+        _ => Err("挂载或工作区已变化，请刷新目录后重试".to_owned()),
+    }
+}
+
+#[tauri::command]
 pub async fn delete_store_path(
     state: State<'_, AppState>,
     store_id: String,

@@ -173,9 +173,37 @@ pub struct GcSummary {
     pub skipped_corrupt_packs: u64,
 }
 
+/// Validate both names before joining an untrusted GUI request to a mounted path.
+pub fn rename_destination(source: &str, name: &str) -> Result<String> {
+    // IPC accepts a store-relative listing key and exactly one new component.
+    let valid = |part: &str| {
+        !matches!(part, "" | "." | "..")
+            && !part.contains(['/', '\\'])
+            && fs_windows::path::normalize(&format!(r"\{part}")).is_ok()
+            && !matches!(
+                part.split('.')
+                    .next()
+                    .unwrap()
+                    .trim_end()
+                    .to_ascii_uppercase()
+                    .as_str(),
+                "CONIN$" | "CONOUT$" | "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³"
+            )
+    };
+    if !valid(name) || !source.split('/').all(valid) {
+        return Err(Error::InvalidInput("名称无效，请检查 Windows 保留名、特殊字符、长度和末尾空格或句点".into()));
+    }
+    Ok(match source.rsplit_once('/') {
+        Some((parent, _)) => format!("{parent}/{name}"),
+        None => name.to_owned(),
+    })
+}
+
 /// One directory entry returned by read-only store browsing.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct StoreDirEntry {
+    // String avoids losing precision in the WebView for 64-bit file IDs.
+    pub inode: String,
     pub vcs_candidate: bool,
     pub name: String,
     pub rel_path: String,
@@ -1770,6 +1798,60 @@ impl DedupStore {
             .map(|(_, kind)| kind == KIND_DIR))
     }
 
+    /// Same-parent rename only. Hold the exclusive writer lease even for SQLite-mode
+    /// mounts: no live kernel name cache may outlast this transaction.
+    pub fn rename_offline(
+        dir: impl AsRef<Path>,
+        workspace: &str,
+        source: &str,
+        inode: u64,
+        name: &str,
+    ) -> Result<()> {
+        let dest = rename_destination(source, name)?;
+        let (parent, old) = source.rsplit_once('/').unwrap_or(("", source));
+        let root = crate::meta::normalize_local_path(&fs::canonicalize(dir)?);
+        Self::read_config(&root)?;
+        let _guard = crate::meta::writer_guard(&root, true)?;
+        let mut db = crate::meta::open_guarded_connection(&root.join(crate::meta::META_FILE))?;
+        crate::meta::require_full_sync(&db)?;
+        let tx = begin_write_tx(&mut db)?;
+        let ws = find_workspace_id(&tx, workspace)?;
+        let Some((parent_id, KIND_DIR)) = Self::resolve_rel_inode_readonly(&tx, ws, parent)? else {
+            return Err(Error::NotFound(parent.to_owned()));
+        };
+        let from = fold_bytes(old.as_bytes());
+        let to = fold_bytes(name.as_bytes());
+        if from != to && Self::resolve_rel_inode_readonly(&tx, ws, &dest)?.is_some() {
+            return Err(Error::AlreadyExists(dest));
+        }
+        let (ws, parent_id, inode) = (ws as i64, parent_id as i64, inode as i64);
+        let changed = tx.execute(
+            "UPDATE dentries SET folded_name=?1, case_mask=case_mask(?2)
+             WHERE ws_id=?3 AND parent_id=?4 AND folded_name=?5 AND child_id=?6
+             AND display_name(folded_name,case_mask)=?7",
+            params![to, name.as_bytes(), ws, parent_id, from, inode, old.as_bytes()],
+        )?;
+        if changed != 1 {
+            return Err(Error::NotFound("原条目已变化，请刷新目录".into()));
+        }
+        let ts = now_ns();
+        tx.execute(
+            "UPDATE inodes SET written_ns=?1, changed_ns=?1 WHERE ws_id=?2 AND inode_id=?3",
+            params![ts, ws, parent_id],
+        )?;
+        // Match the hot database pinning rule used by the mounted rename path.
+        if tx.execute(
+            "UPDATE inodes SET changed_ns=?1,
+             pinned_overlay=CASE WHEN kind=?2 THEN ?3 ELSE pinned_overlay END
+             WHERE ws_id=?4 AND inode_id=?5",
+            params![ts, KIND_FILE, is_hot_db_name(name), ws, inode],
+        )? != 1 {
+            return Err(Error::Corrupt("missing rename source inode".into()));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Lists direct children of `rel_path` (empty string for workspace root) using a read-only connection.
     pub fn list_dir_readonly(
         dir: impl AsRef<Path>,
@@ -1790,7 +1872,7 @@ impl DedupStore {
                     CASE WHEN d.kind = ?3 THEN EXISTS (
                         SELECT 1 FROM dentries v WHERE v.ws_id = d.ws_id AND v.parent_id = d.child_id
                         AND v.folded_name IN (CAST('.GIT' AS BLOB), CAST('.SVN' AS BLOB))
-                    ) ELSE 0 END
+                    ) ELSE 0 END, d.child_id
              FROM dentries d
              LEFT JOIN inodes i ON i.ws_id = d.ws_id AND i.inode_id = d.child_id
              WHERE d.ws_id = ?1 AND d.parent_id = ?2",
@@ -1808,6 +1890,7 @@ impl DedupStore {
                 format!("{prefix}/{name}")
             };
             Ok(StoreDirEntry {
+                inode: r.get::<_, i64>(6)?.to_string(),
                 vcs_candidate: r.get(5)?,
                 name,
                 rel_path: entry_rel,

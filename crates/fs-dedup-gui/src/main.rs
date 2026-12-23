@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod rename;
 mod startup;
 mod state;
 mod update;
@@ -195,6 +196,7 @@ fn main() {
             commands::check_store_path,
             commands::copy_store_path,
             commands::delete_store_path,
+            commands::rename_store_path,
             commands::list_vcs_branches,
             commands::switch_vcs_branch,
             commands::manage_cache,

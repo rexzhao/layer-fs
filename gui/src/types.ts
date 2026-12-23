@@ -167,6 +167,7 @@ export interface StoreSettingsMeta {
 }
 
 export interface StoreDirEntry {
+  inode: string;
   vcs_candidate: boolean;
   name: string;
   rel_path: string;
