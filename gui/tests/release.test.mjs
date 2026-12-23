@@ -4,7 +4,8 @@ import { checkForUpdate, tagVersion } from "../src/release.ts";
 
 function release(tag_name, overrides = {}) {
   return { tag_name, draft: false, prerelease: false,
-    assets: [{ name: "dedupfs-gui.exe", state: "uploaded" }], ...overrides };
+    assets: ["dedupfs-gui.exe", "release.json", "release.json.sig"].map((name) => ({ name, state: "uploaded" })),
+    ...overrides };
 }
 
 function check(t, current, data) {
@@ -22,7 +23,7 @@ test("select the highest newer stable Windows GUI regardless of publication orde
   const update = await check(t, "1.9.9", [
     release("v1.10.0"), release("v1.9.0"), release("v1.10.1"), release("2.0.0-rc.1"),
     release("v3.0.0", { draft: true }), release("v4.0.0", { prerelease: true }),
-    release("v5.0.0", { assets: [] }), release("nightly"),
+    release("v5.0.0", { assets: [{ name: "dedupfs-gui.exe", state: "uploaded" }] }), release("nightly"),
   ]);
   assert.deepEqual(update, {
     version: "1.10.1",

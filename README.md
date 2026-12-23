@@ -45,20 +45,31 @@ cargo build --release -p fs-dedup
 Only pushing a new tag runs Windows CI. Branch pushes and pull requests skip it.
 Use a version tag such as `v1.2.3` for a stable release or `v1.2.3-rc.1` for
 a prerelease. Non-version tags also produce a prerelease, with the fallback
-binary version `0.0.0-tag.<run number>`. After testing, CI publishes the
-Windows x64 `dedupfs-gui.exe`, `dedupfs.exe` and `SHA256SUMS.txt` on
+binary version `0.0.0-tag.<run number>`. After testing, CI signs a Windows x64
+manifest and publishes `dedupfs-gui.exe`, `dedupfs.exe`, `release.json`,
+`release.json.sig` and the legacy `SHA256SUMS.txt` on
 [GitHub Releases](https://github.com/rexzhao/layer-fs/releases).
 
-The GUI checks public releases at startup and every 12 hours. Use the sidebar
-to check manually. If GitHub rate-limits the REST API, the GUI checks the
-latest release redirect with Windows curl. When a newer stable release is
-available, "下载并更新" downloads `dedupfs-gui.exe`, verifies its SHA-256 against
-the release's `SHA256SUMS.txt`, renames the running executable aside (keeping
-existing mount daemons alive on the old binary), places the new executable in
-its place and restarts the GUI. Existing mounts continue running on the old
-version and the new GUI shows a notice to unmount and remount them; new mounts
-use the updated executable. The release page link remains available for manual
-downloads.
+The GUI embeds trusted Ed25519 public keys from
+`crates/fs-dedup-gui/release-keys.json` (JWK `x` values, base64url without
+padding). GitHub Actions holds the matching PKCS#8 PEM in the
+`release-signing` environment secret `DEDUPFS_SIGNING_KEY`. Only the
+signing step receives it. A missing key or a key outside the trust list
+blocks publication. Keep the environment restricted to protected tags.
+Only tag reviewed commits, including the workflow and the signing script.
+
+For rotation, first ship a build trusting both public keys, signed with
+the previous key. Allow clients to upgrade before switching signers.
+Clients without the new pin need a trusted manual upgrade after rotation.
+
+The GUI checks at startup, every 12 hours and on manual request. It uses
+the latest release redirect if GitHub rate-limits the REST API. Installation
+requires a newer stable version and an Ed25519 signature over the exact
+manifest bytes. The signed repository, platform, tag, version, GUI size
+and SHA-256 must match. Older clients still rely on `SHA256SUMS.txt` for the
+first upgrade. Verify the first trusted build independently.
+After replacement, the helper checks startup for up to 60 seconds and rolls
+back on failure. Existing mounts keep their original binary until remounted.
 
 ### Start and mount at Windows sign-in
 

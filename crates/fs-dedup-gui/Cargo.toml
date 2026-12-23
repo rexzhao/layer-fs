@@ -17,6 +17,8 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
+base64 = "0.23"
 fs-dedup = { path = "../fs-dedup" }
 rusqlite.workspace = true
 serde.workspace = true

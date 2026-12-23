@@ -50,7 +50,8 @@ export async function checkForUpdate(
     if (release.draft || release.prerelease) continue;
     const version = updateVersion(release.tag_name);
     if (!version || !semver.gt(version, latest?.version ?? current)) continue;
-    if (!release.assets.some((a) => a.name === "dedupfs-gui.exe" && a.state === "uploaded")) continue;
+    if (!["dedupfs-gui.exe", "release.json", "release.json.sig"].every((name) =>
+      release.assets.some((a) => a.name === name && a.state === "uploaded"))) continue;
     latest = {
       version,
       tag: release.tag_name,

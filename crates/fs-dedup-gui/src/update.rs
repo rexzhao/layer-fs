@@ -12,7 +12,7 @@ use std::os::windows::process::CommandExt;
 
 const REPO: &str = "rexzhao/layer-fs";
 const GUI_ASSET: &str = "dedupfs-gui.exe";
-const SUMS_ASSET: &str = "SHA256SUMS.txt";
+const RELEASE_KEYS: &str = include_str!("../release-keys.json");
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
@@ -60,25 +60,74 @@ fn newer_version(tag: &str, current: &semver::Version) -> Result<String, String>
         .ok_or_else(|| "仅允许更新到更高的正式版本".into())
 }
 
-fn parse_checksum(sums: &str, asset: &str) -> Option<String> {
-    let mut result = None;
-    for line in sums.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(hash) = parts.next() else { continue };
-        let Some(name) = parts.next() else { continue };
-        if name.strip_prefix('*').unwrap_or(name) != asset {
-            continue;
-        }
-        if result.is_some()
-            || parts.next().is_some()
-            || hash.len() != 64
-            || !hash.bytes().all(|c| c.is_ascii_hexdigit())
-        {
-            return None;
-        }
-        result = Some(hash.to_ascii_lowercase());
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    schema: u32,
+    repo: String,
+    platform: String,
+    tag: String,
+    version: String,
+    files: ReleaseFiles,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseFiles {
+    #[serde(rename = "dedupfs-gui.exe")]
+    gui: Asset,
+    #[serde(rename = "dedupfs.exe")]
+    cli: Asset,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Asset {
+    size: u64,
+    sha256: String,
+}
+
+fn verify_release(
+    keys: &str,
+    body: &[u8],
+    signature: &[u8],
+    tag: &str,
+    version: &str,
+) -> Result<Asset, String> {
+    use base64::prelude::*;
+    use ed25519_dalek::{Signature, VerifyingKey};
+
+    let keys: Vec<String> = serde_json::from_str(keys).map_err(|_| "无效的内置公钥配置")?;
+    let signature = Signature::from_slice(signature).map_err(|_| "发布签名格式错误")?;
+    if !keys.iter().any(|key| {
+        let Ok(bytes) = BASE64_URL_SAFE_NO_PAD.decode(key) else {
+            return false;
+        };
+        let Ok(raw) = bytes.try_into() else {
+            return false;
+        };
+        VerifyingKey::from_bytes(&raw).is_ok_and(|k| k.verify_strict(body, &signature).is_ok())
+    }) {
+        return Err("未找到匹配的受信任签名，已取消更新".into());
     }
-    result
+    let release: Release = serde_json::from_slice(body).map_err(|_| "无效的发布清单")?;
+    if release.schema != 1
+        || release.repo != REPO
+        || release.platform != "windows-x64"
+        || release.tag != tag
+        || release.version != version
+    {
+        return Err("发布清单与请求的版本或平台不匹配".into());
+    }
+    for file in [&release.files.gui, &release.files.cli] {
+        if file.size == 0
+            || file.sha256.len() != 64
+            || !file.sha256.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err("发布文件信息无效".into());
+        }
+    }
+    Ok(release.files.gui)
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -99,7 +148,7 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(out.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn run_download(url: &str, dst: &Path) -> Result<(), String> {
+fn run_download(url: &str, dst: &Path, limit: u64) -> Result<(), String> {
     if let Err(e) = fs::remove_file(dst) {
         if e.kind() != std::io::ErrorKind::NotFound {
             return Err(format!("无法清理下载目标: {e}"));
@@ -122,8 +171,10 @@ fn run_download(url: &str, dst: &Path) -> Result<(), String> {
         "15",
         "--max-time",
         "600",
-        "--output",
+        "--max-filesize",
     ])
+    .arg(limit.to_string())
+    .arg("--output")
     .arg(dst)
     .arg(url);
     #[cfg(windows)]
@@ -139,8 +190,8 @@ fn run_download(url: &str, dst: &Path) -> Result<(), String> {
             format!("下载更新失败：{stderr}")
         });
     }
-    if !dst.is_file() {
-        return Err("下载更新失败：未生成目标文件".into());
+    if !dst.is_file() || dst.metadata().map_err(|e| e.to_string())?.len() > limit {
+        return Err("下载更新失败：文件缺失或过大".into());
     }
     Ok(())
 }
@@ -168,24 +219,44 @@ fn download_update_blocking(tag: &str, current: &semver::Version) -> Result<(), 
         return Err("更新目录不能重定向".into());
     }
 
-    let sums_path = dir.join(SUMS_ASSET);
-    run_download(
-        &format!("https://github.com/{REPO}/releases/download/{tag}/{SUMS_ASSET}"),
-        &sums_path,
-    )?;
-    let sums = fs::read_to_string(&sums_path)
-        .map_err(|e| format!("读取 {} 失败: {e}", sums_path.display()))?;
-    let expected = parse_checksum(&sums, GUI_ASSET)
-        .ok_or_else(|| format!("{SUMS_ASSET} 中缺少 {GUI_ASSET} 的 SHA-256 校验值"))?;
+    let fetch = |name: &str, limit| -> Result<Vec<u8>, String> {
+        let path = dir.join(name);
+        run_download(
+            &format!("https://github.com/{REPO}/releases/download/{tag}/{name}"),
+            &path,
+            limit,
+        )?;
+        let mut data = Vec::new();
+        fs::File::open(path)
+            .map_err(|e| e.to_string())?
+            .take(limit + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| e.to_string())?;
+        if data.len() as u64 > limit {
+            return Err("发布元数据过大".into());
+        }
+        Ok(data)
+    };
+    let body = fetch("release.json", 16 * 1024)?;
+    let signature = fetch("release.json.sig", 64)?;
+    let asset = verify_release(RELEASE_KEYS, &body, &signature, tag, &version)?;
+    let expected = asset.sha256;
 
     let exe_path = dir.join(GUI_ASSET);
-    if !exe_path.is_file() || sha256_file(&exe_path).as_deref() != Ok(expected.as_str()) {
+    if !exe_path
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == asset.size)
+        || sha256_file(&exe_path).as_deref() != Ok(expected.as_str())
+    {
         let part = dir.join(format!("{GUI_ASSET}.part"));
         run_download(
             &format!("https://github.com/{REPO}/releases/download/{tag}/{GUI_ASSET}"),
             &part,
+            asset.size,
         )?;
-        if sha256_file(&part)? != expected {
+        if fs::metadata(&part).map_err(|e| e.to_string())?.len() != asset.size
+            || sha256_file(&part)? != expected
+        {
             let _ = fs::remove_file(&part);
             return Err(format!("下载的 {GUI_ASSET} 校验失败"));
         }
@@ -373,15 +444,36 @@ mod tests {
     }
 
     #[test]
-    fn checksum_parser_selects_the_gui_asset() {
-        let sums = "\
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  dedupfs.exe\n\
-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB  *dedupfs-gui.exe\n";
-        assert_eq!(
-            parse_checksum(sums, GUI_ASSET).as_deref(),
-            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-        );
-        assert_eq!(parse_checksum(sums, "missing.exe"), None);
-        assert_eq!(parse_checksum(&sums.repeat(2), GUI_ASSET), None);
+    fn signed_release_binds_bytes_source_platform_tag_version_and_key() {
+        use base64::prelude::*;
+        use ed25519_dalek::{Signer, SigningKey};
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let other = SigningKey::from_bytes(&[43; 32]);
+        let public = |k: &SigningKey| BASE64_URL_SAFE_NO_PAD.encode(k.verifying_key().as_bytes());
+        let keys = serde_json::json!([public(&other), public(&key)]).to_string();
+        let asset = serde_json::json!({"size":1,"sha256":"f".repeat(64)});
+        let data = serde_json::json!({"schema":1,"repo":REPO,"platform":"windows-x64",
+            "tag":"v1.2.3","version":"1.2.3","files":{"dedupfs.exe":asset,"dedupfs-gui.exe":asset}});
+        let body = serde_json::to_vec(&data).unwrap();
+        let sign = |msg: &[u8]| key.sign(msg).to_bytes();
+        let sig = sign(&body);
+        let verify = |k: &str, b: &[u8], s: &[u8]| verify_release(k, b, s, "v1.2.3", "1.2.3");
+        assert_eq!(verify(&keys, &body, &sig).unwrap().size, 1);
+        assert!(verify("[]", &body, &sig).is_err());
+        assert!(verify(
+            &serde_json::json!([public(&other)]).to_string(),
+            &body,
+            &sig
+        )
+        .is_err());
+        assert!(verify(&keys, &body, &sig[..63]).is_err());
+        assert!(verify(&keys, &body, &[0; 64]).is_err());
+        assert!(verify(&keys, &[body.as_slice(), b" "].concat(), &sig).is_err());
+        for field in ["repo", "platform", "tag", "version"] {
+            let mut bad = data.clone();
+            bad[field] = "wrong".into();
+            let bytes = serde_json::to_vec(&bad).unwrap();
+            assert!(verify(&keys, &bytes, &sign(&bytes)).is_err());
+        }
     }
 }

@@ -10,5 +10,5 @@ appendFileSync(process.env.GITHUB_ENV, [
   "DEDUPFS_VERSION=" + version,
   "",
 ].join("\n"));
-appendFileSync(process.env.GITHUB_OUTPUT, "prerelease=" + prerelease + "\n");
+appendFileSync(process.env.GITHUB_OUTPUT, "prerelease=" + prerelease + "\nversion=" + version + "\n");
 console.log("Windows x64 build", tag, version, { prerelease });

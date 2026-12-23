@@ -16,6 +16,7 @@ jobs:
     if: github.event.created && !github.event.deleted
     outputs:
       prerelease: ${{ steps.version.outputs.prerelease }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -85,14 +86,11 @@ jobs:
       - name: Test Windows GUI
         run: cargo test --locked --release -p fs-dedup-gui --features custom-protocol
 
-      - name: Check versions and generate SHA-256 checksums
+      - name: Check Windows versions
         working-directory: target/release
         run: |
           if ((.\dedupfs.exe --version) -cne "dedupfs $env:DEDUPFS_VERSION") { throw 'CLI version mismatch' }
           if ((Get-Item dedupfs-gui.exe).VersionInfo.ProductVersion -cne $env:DEDUPFS_VERSION) { throw 'GUI version mismatch' }
-          Get-FileHash dedupfs.exe,dedupfs-gui.exe -Algorithm SHA256 |
-            ForEach-Object { $_.Hash.ToLowerInvariant() + '  ' + (Split-Path $_.Path -Leaf) } |
-            Set-Content SHA256SUMS.txt -Encoding ascii
 
       - uses: actions/upload-artifact@v7
         with:
@@ -101,22 +99,35 @@ jobs:
           path: |
             target/release/dedupfs.exe
             target/release/dedupfs-gui.exe
-            target/release/SHA256SUMS.txt
 
   publish:
     needs: windows-build-and-test
     runs-on: windows-latest
+    environment: release-signing
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
       - uses: actions/download-artifact@v8
         with:
           name: windows-x64
+          path: signed
+      - name: Sign Windows release manifest
+        env:
+          DEDUPFS_VERSION: ${{ needs.windows-build-and-test.outputs.version }}
+          DEDUPFS_SIGNING_KEY: ${{ secrets.DEDUPFS_SIGNING_KEY }}
+        run: node gui/scripts/sign-release.mjs signed
       - name: Publish GitHub Release
+        working-directory: signed
         env:
           GH_TOKEN: ${{ github.token }}
           PRERELEASE: ${{ needs.windows-build-and-test.outputs.prerelease }}
         run: |
           $flags = @('--verify-tag', '--generate-notes')
           if ($env:PRERELEASE -eq 'true') { $flags += '--prerelease' }
-          gh release create "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" @flags dedupfs-gui.exe dedupfs.exe SHA256SUMS.txt
+          gh release create "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" @flags dedupfs-gui.exe dedupfs.exe SHA256SUMS.txt release.json release.json.sig
