@@ -68,8 +68,10 @@ requires a newer stable version and an Ed25519 signature over the exact
 manifest bytes. The signed repository, platform, tag, version, GUI size
 and SHA-256 must match. Older clients still rely on `SHA256SUMS.txt` for the
 first upgrade. Verify the first trusted build independently.
-After replacement, the helper checks startup for up to 60 seconds and rolls
-back on failure. Existing mounts keep their original binary until remounted.
+The running GUI waits up to 60 seconds for the new GUI to confirm startup
+before exiting. On failure it attempts to restore the previous executable
+and reports the error. A backup in use can remain beside the executable.
+Existing mounts keep their original binary until remounted.
 
 ### Start and mount at Windows sign-in
 

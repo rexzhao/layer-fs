@@ -172,6 +172,13 @@ fn main() {
     }
 
     tauri::Builder::default()
+        .on_window_event(|_, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if update::installing() {
+                    api.prevent_close();
+                }
+            }
+        })
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::load())
         .manage(commands::Imports::default())

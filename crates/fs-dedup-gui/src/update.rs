@@ -4,7 +4,8 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
 
 #[cfg(windows)]
@@ -15,8 +16,6 @@ const GUI_ASSET: &str = "dedupfs-gui.exe";
 const RELEASE_KEYS: &str = include_str!("../release-keys.json");
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-#[cfg(windows)]
-const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -204,6 +203,14 @@ struct Download {
 
 // Only the process that checked the release can install it. Never take a path or hash from IPC.
 static DOWNLOAD: std::sync::Mutex<Option<Download>> = std::sync::Mutex::new(None);
+static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn installing() -> bool {
+    matches!(
+        INSTALLING.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    )
+}
 
 fn download_update_blocking(tag: &str, current: &semver::Version) -> Result<(), String> {
     let version = newer_version(tag, current)?;
@@ -299,6 +306,7 @@ fn verified_copy(download: &Download, version: &str, replacement: &Path) -> Resu
 }
 
 fn apply_update_blocking(version: &str) -> Result<(), String> {
+    let _installing = INSTALLING.try_lock().map_err(|_| "正在安装更新")?;
     let mut pending = DOWNLOAD.try_lock().map_err(|_| "更新任务正在运行")?;
     let download = pending.take().ok_or("请先下载并验证更新")?;
     let root = updates_root()?;
@@ -319,53 +327,200 @@ fn apply_update_blocking(version: &str) -> Result<(), String> {
         ));
     }
 
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let replacement =
-        target.with_file_name(format!("{GUI_ASSET}.new-{}-{nanos}", std::process::id()));
-    let backup = target.with_file_name(format!("{GUI_ASSET}.old-{}-{nanos}", std::process::id()));
-    let mounts: Vec<String> = list_active_mounts()
-        .into_iter()
-        .map(|m| m.mount_point)
-        .collect();
-    let notice_path = root.join("update-notice.json");
     let notice = UpdateNotice {
         version: version.to_owned(),
-        mounts,
+        mounts: list_active_mounts()
+            .into_iter()
+            .map(|m| m.mount_point)
+            .collect(),
     };
-    let notice_json = serde_json::to_string(&notice).map_err(|e| e.to_string())?;
-    verified_copy(&download, version, &replacement)?;
-    let mut cmd = Command::new(system32_tool(r"WindowsPowerShell\v1.0\powershell.exe"));
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-        include_str!("apply-update.ps1"),
-    ])
-    .env("DEDUPFS_UPDATE_PARENT", std::process::id().to_string())
-    .env("DEDUPFS_UPDATE_TARGET", &target)
-    .env("DEDUPFS_UPDATE_REPLACEMENT", &replacement)
-    .env("DEDUPFS_UPDATE_BACKUP", &backup)
-    .env("DEDUPFS_UPDATE_HASH", &download.digest)
-    .env("DEDUPFS_UPDATE_VERSION", version)
-    .env("DEDUPFS_UPDATE_NOTICE", &notice_path)
-    .env("DEDUPFS_UPDATE_JSON", notice_json)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    let result = install(&download, &target, &root, &notice);
+    if let Err(error) = &result {
+        log_update(&root, &format!("Update {version} failed: {error}"));
+    } else {
+        log_update(&root, &format!("Started {version}"));
+        let _ = fs::remove_file(&download.path);
+    }
+    result
+}
 
-    cmd.spawn().map_err(|e| {
+fn log_update(root: &Path, message: &str) {
+    use std::io::Write;
+    if let Ok(mut log) = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(root.join("update.log"))
+    {
+        let _ = writeln!(log, "[{:?}] {message}", std::time::SystemTime::now());
+    }
+}
+
+#[cfg(windows)]
+fn wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+// Never overwrite an unexpected file at the installation or rollback path.
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+        // SAFETY: both paths are terminated and live for the synchronous call.
+        if unsafe { MoveFileW(wide(from).as_ptr(), wide(to).as_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        if to.try_exists()? {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        fs::rename(from, to)
+    }
+}
+
+#[cfg(windows)]
+fn product_version(path: &Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+    };
+    let path = wide(path);
+    // SAFETY: the version buffer has the size returned for this file. The
+    // root query borrows it, and we copy the fixed fields before it drops.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(path.as_ptr(), std::ptr::null_mut());
+        let mut data = vec![0u8; size as usize];
+        if size == 0 || GetFileVersionInfoW(path.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0;
+        if VerQueryValueW(
+            data.as_ptr().cast(),
+            windows_sys::w!("\\"),
+            &mut ptr,
+            &mut len,
+        ) == 0
+            || ptr.is_null()
+            || (len as usize) < size_of::<VS_FIXEDFILEINFO>()
+        {
+            return None;
+        }
+        let v = ptr.cast::<VS_FIXEDFILEINFO>().read_unaligned();
+        let (hi, lo) = (v.dwProductVersionMS, v.dwProductVersionLS);
+        (lo & 0xffff == 0).then(|| format!("{}.{}.{}", hi >> 16, hi & 0xffff, lo >> 16))
+    }
+}
+
+fn install(
+    download: &Download,
+    target: &Path,
+    root: &Path,
+    notice: &UpdateNotice,
+) -> Result<(), String> {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let replacement = target.with_file_name(format!("{GUI_ASSET}.new-{id}"));
+    let backup = target.with_file_name(format!("{GUI_ASSET}.old-{id}"));
+    let notice_path = root.join("update-notice.json");
+    let json = serde_json::to_vec(notice).map_err(|e| e.to_string())?;
+    verified_copy(download, &notice.version, &replacement)?;
+    // Query the staged name. Windows can resolve version resources at our
+    // original executable path from the still-loaded old image after rename.
+    #[cfg(windows)]
+    if product_version(&replacement).as_deref() != Some(&notice.version) {
         let _ = fs::remove_file(&replacement);
-        format!("无法启动更新辅助程序: {e}")
-    })?;
-    let _ = fs::remove_file(download.path);
+        return Err("安装文件版本不匹配".into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match move_new(target, &backup) {
+            Ok(()) => break,
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&replacement);
+                return Err(format!("无法备份原程序: {e}"));
+            }
+        }
+    }
+
+    // Keep this GUI alive until the new WebView has bootstrapped. Starting
+    // a subprocess alone does not mean the update can safely commit.
+    let mut installed = false;
+    let result = (|| {
+        move_new(&replacement, target).map_err(|e| format!("无法替换程序: {e}"))?;
+        installed = true;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+        }
+        let guard = options.open(target).map_err(|e| e.to_string())?;
+        if sha256_file(target)? != download.digest {
+            return Err("安装文件校验失败".into());
+        }
+        fs::write(&notice_path, json).map_err(|e| e.to_string())?;
+        let mut child = Command::new(target)
+            .args(["--update-health", &id])
+            .spawn()
+            .map_err(|e| format!("启动新版失败: {e}"))?;
+        drop(guard);
+        let ready = root.join(format!("{id}.ready"));
+        let check = wait_for_startup(&mut child, &ready, &notice.version, Duration::from_secs(60));
+        if check.is_err() && child.kill().is_ok() {
+            let _ = child.wait();
+        }
+        let _ = fs::remove_file(ready);
+        check
+    })();
+    if let Err(error) = result {
+        let rollback = |e| format!("{error}；回滚失败: {e}。旧版位于 {}", backup.display());
+        if installed {
+            let _ = fs::remove_file(&notice_path);
+            move_new(target, &replacement).map_err(rollback)?;
+        }
+        move_new(&backup, target).map_err(rollback)?;
+        let _ = fs::remove_file(&replacement);
+        return Err(format!("{error}，已恢复旧版"));
+    }
+    if fs::remove_file(&backup).is_err() {
+        log_update(
+            root,
+            &format!("Retained in-use backup {}", backup.display()),
+        );
+    }
     Ok(())
+}
+
+fn wait_for_startup(
+    child: &mut Child,
+    ready: &Path,
+    version: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let expected = format!("{} {version}", child.id());
+    loop {
+        let confirmation = fs::read_to_string(ready);
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!("新版提前退出: {status}"));
+        }
+        match confirmation {
+            Ok(value) if value == expected => return Ok(()),
+            Ok(_) => return Err("新版启动确认不匹配".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("无法读取启动确认: {e}")),
+        }
+        if Instant::now() >= deadline {
+            return Err("新版启动超时".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 #[tauri::command]
@@ -400,6 +555,62 @@ pub fn confirm_update(app: AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_requires_a_live_child_and_matching_confirmation() {
+        // Use this test binary as a GUI stand-in without opening a WebView.
+        if std::env::var_os("DEDUPFS_TEST_WAIT_FOR_HEALTH").is_some() {
+            std::thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        let ready = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("DEDUPFS_TEST_WAIT_FOR_HEALTH", "1")
+            .spawn()
+            .unwrap();
+        let id = child.id();
+        let check = |c: &mut Child| wait_for_startup(c, &ready, "1.2.3", Duration::ZERO);
+        assert!(check(&mut child).is_err());
+        for wrong in ["0 1.2.3".to_string(), format!("{id} 1.2.2")] {
+            fs::write(&ready, wrong).unwrap();
+            assert!(check(&mut child).is_err());
+        }
+        fs::write(&ready, format!("{id} 1.2.3")).unwrap();
+        check(&mut child).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(check(&mut child).is_err());
+        fs::remove_file(ready).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_staged_program_preserves_original_and_download() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join(GUI_ASSET);
+        let path = dir.join("download");
+        fs::write(&target, b"original").unwrap();
+        fs::write(&path, b"no version resource").unwrap();
+        let download = Download {
+            version: "1.2.3".into(),
+            digest: sha256_file(&path).unwrap(),
+            path: fs::canonicalize(&path).unwrap(),
+        };
+        let notice = UpdateNotice {
+            version: download.version.clone(),
+            mounts: Vec::new(),
+        };
+        assert!(install(&download, &target, &dir, &notice)
+            .unwrap_err()
+            .contains("版本不匹配"));
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        assert_eq!(fs::read(&path).unwrap(), b"no version resource");
+        fs::remove_file(target).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn only_newer_stable_releases_are_accepted() {
