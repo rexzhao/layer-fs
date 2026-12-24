@@ -1,0 +1,12 @@
+{"mode":"v2","round":0,"pack_read":582.996,"read":122.369,"write_sync":132.242,"small_sync":848.078,"enumerate":46.513,"open_read":470.876,"delete_sync":795.397}
+{"mode":"p16","round":0,"open_fork_ms":8.812199999999999,"pack_read":569.684,"read":156.48,"write_sync":153.819,"small_sync":614.926,"enumerate":46.475,"open_read":365.739,"delete_sync":599.883,"retire_ms":1.7465}
+{"mode":"p16","round":1,"open_fork_ms":8.7914,"pack_read":585.283,"read":133.666,"write_sync":119.057,"small_sync":619.484,"enumerate":44.01,"open_read":430.615,"delete_sync":610.722,"retire_ms":1.8897}
+{"mode":"v2","round":1,"pack_read":649.414,"read":120.269,"write_sync":180.469,"small_sync":924.837,"enumerate":52.426,"open_read":409.758,"delete_sync":841.098}
+{"mode":"v2","round":2,"pack_read":580.08,"read":126.19,"write_sync":124.485,"small_sync":777.268,"enumerate":44.99,"open_read":386.015,"delete_sync":856.615}
+{"mode":"p16","round":2,"open_fork_ms":9.8808,"pack_read":644.6,"read":187.862,"write_sync":160.322,"small_sync":719.388,"enumerate":46.108,"open_read":384.745,"delete_sync":613.656,"retire_ms":1.9505}
+{"mode":"p16","round":3,"open_fork_ms":8.6158,"pack_read":578.706,"read":126.418,"write_sync":126.051,"small_sync":618.595,"enumerate":54.176,"open_read":408.754,"delete_sync":623.972,"retire_ms":1.9141}
+{"mode":"v2","round":3,"pack_read":563.143,"read":128.886,"write_sync":126.656,"small_sync":853.148,"enumerate":51.97,"open_read":369.478,"delete_sync":767.435}
+{"mode":"v2","round":4,"pack_read":566.473,"read":144.778,"write_sync":128.077,"small_sync":842.288,"enumerate":50.044,"open_read":423.435,"delete_sync":783.919}
+{"mode":"p16","round":4,"open_fork_ms":8.6905,"pack_read":599.157,"read":115.585,"write_sync":134.787,"small_sync":629.547,"enumerate":47.039,"open_read":362.391,"delete_sync":631.105,"retire_ms":1.6401000000000001}
+{"mode":"p16","round":5,"open_fork_ms":9.219899999999999,"pack_read":590.486,"read":124.795,"write_sync":123.006,"small_sync":639.928,"enumerate":60.077,"open_read":381.817,"delete_sync":662.504,"retire_ms":1.9262000000000001}
+{"mode":"v2","round":5,"pack_read":551.069,"read":140.056,"write_sync":127.803,"small_sync":998.207,"enumerate":54.606,"open_read":410.281,"delete_sync":871.809}

@@ -1,0 +1,4 @@
+{"bytes":0,"copy_ms":4.1053,"delete_ms":1.9751,"files":1000000,"gc_ms":0.0015999999999999999,"mode":"p16","name":"Dir_00000001","round":0,"synced_ms":4.1067}
+{"bytes":0,"copy_ms":2.0103,"delete_ms":1.853,"files":1000000,"gc_ms":0.0003,"mode":"p16","name":"Dir_00000001","round":1,"synced_ms":2.0113000000000003}
+{"bytes":0,"copy_ms":2.0660000000000003,"delete_ms":2.1343,"files":1000000,"gc_ms":0.0006,"mode":"p16","name":"Dir_00000001","round":2,"synced_ms":2.0688999999999997}
+{"bytes":0,"copy_ms":33499.488999999994,"delete_ms":8855.3189,"files":1000000,"gc_ms":0.0,"mode":"v2","name":"Dir_00000001","round":0,"synced_ms":33611.3596}
