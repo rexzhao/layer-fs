@@ -515,10 +515,22 @@ impl OverlayStore {
         dst_ws: u64,
         dst_inode: u64,
     ) -> Result<Option<u64>> {
+        self.copy_file_reporting(src_ws, src_inode, dst_ws, dst_inode, |_| {})
+    }
+
+    pub(crate) fn copy_file_reporting(
+        &self,
+        src_ws: u64,
+        src_inode: u64,
+        dst_ws: u64,
+        dst_inode: u64,
+        mut written: impl FnMut(u64),
+    ) -> Result<Option<u64>> {
         if let Some(bytes) = self.slab(src_ws)?.read_all(src_inode)? {
             self.create_empty(dst_ws, dst_inode)?;
             if !bytes.is_empty() {
                 self.write_at_fast(dst_ws, dst_inode, 0, &bytes)?;
+                written(bytes.len() as u64);
             }
             return Ok(Some(bytes.len() as u64));
         }
@@ -535,6 +547,7 @@ impl OverlayStore {
             self.create_empty(dst_ws, dst_inode)?;
             if !buf.is_empty() {
                 self.write_at_fast(dst_ws, dst_inode, 0, &buf)?;
+                written(buf.len() as u64);
             }
             return Ok(Some(buf.len() as u64));
         }
@@ -549,6 +562,7 @@ impl OverlayStore {
                 break;
             }
             dst_file.write_all_at(offset, &buf[..n])?;
+            written(n as u64);
             offset += n as u64;
         }
         self.pending_loose.lock().unwrap().insert((dst_ws, dst_inode));

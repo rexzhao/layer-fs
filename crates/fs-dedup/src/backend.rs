@@ -14,6 +14,7 @@
 //!   background cold-file deduplication.
 
 use crate::chunker::Hash32;
+use crate::copy::{CopyCounters, CopyProgress, Paths};
 use crate::error::Error;
 use crate::io_profile as io;
 use crate::meta::{
@@ -3487,7 +3488,19 @@ impl DedupWorkspaceBackend {
         dst: &str,
         opts: crate::copy::CopyOptions,
     ) -> crate::Result<crate::copy::CopySummary> {
-        self.copy_dispatch(Paths::Text { src, dst }, opts)
+        let paths = Paths::Text { src, dst, default_ws: Some(&self.ws_name) };
+        self.copy_dispatch(paths, opts, None)
+    }
+
+    pub fn copy_tree_with_progress(
+        &self,
+        src: &str,
+        dst: &str,
+        opts: crate::copy::CopyOptions,
+        report: impl FnMut(CopyProgress) + Send,
+    ) -> crate::Result<crate::copy::CopySummary> {
+        let paths = Paths::Text { src, dst, default_ws: Some(&self.ws_name) };
+        CopyCounters::run(|c| self.copy_dispatch(paths, opts, Some(c)), report)
     }
 
     /// [`Self::copy_tree`] for byte paths, as the WinFsp callbacks and the mount control channel
@@ -3499,13 +3512,27 @@ impl DedupWorkspaceBackend {
         dst: &[u8],
         opts: crate::copy::CopyOptions,
     ) -> crate::Result<crate::copy::CopySummary> {
-        self.copy_dispatch(Paths::Bytes { src, dst }, opts)
+        self.copy_dispatch(Paths::Bytes { src, dst, ws_id: self.ws_id }, opts, None)
+    }
+
+    pub(crate) fn copy_bytes_with_progress(
+        &self,
+        src: &[u8],
+        dst: &[u8],
+        opts: crate::copy::CopyOptions,
+        report: impl FnMut(CopyProgress) + Send,
+    ) -> OpsResult<CopyOutcome> {
+        let paths = Paths::Bytes { src, dst, ws_id: self.ws_id };
+        CopyCounters::run(|c| self.copy_dispatch(paths, opts, Some(c)), report)
+            .map(CopyOutcome::from)
+            .map_err(map_err)
     }
 
     fn copy_dispatch(
         &self,
         paths: Paths<'_>,
         opts: crate::copy::CopyOptions,
+        counters: Option<&CopyCounters>,
     ) -> crate::Result<crate::copy::CopySummary> {
         // Buffered overlay sizes live only in RAM while this backend serves writes, so a source read
         // through `load_inode` would report a stale `size`. Flush first: `flush_all_dirty` takes
@@ -3522,26 +3549,8 @@ impl DedupWorkspaceBackend {
                 crate::copy::sql_alloc(tx, ws_id)
             }
         };
-        let (summary, inv) = match paths {
-            Paths::Text { src, dst } => crate::copy::copy(
-                &self.store,
-                &tx,
-                src,
-                dst,
-                Some(self.ws_name.as_str()),
-                opts,
-                &mut alloc,
-            )?,
-            Paths::Bytes { src, dst } => crate::copy::copy_relative(
-                &self.store,
-                &tx,
-                self.ws_id,
-                src,
-                dst,
-                opts,
-                &mut alloc,
-            )?,
-        };
+        let (summary, inv) =
+            crate::copy::copy_reporting(&self.store, &tx, paths, opts, &mut alloc, counters)?;
         tx.commit()?;
         if inv.dst_ws_id == self.ws_id {
             for &(dir_id, ts) in &inv.touched_dirs {
@@ -3802,10 +3811,4 @@ pub struct RemoveSummary {
     pub overlay_files: u64,
     pub overlay_bytes: u64,
     pub released_chunks: u64,
-}
-
-/// Which flavour of path a copy was called with.
-enum Paths<'a> {
-    Text { src: &'a str, dst: &'a str },
-    Bytes { src: &'a [u8], dst: &'a [u8] },
 }

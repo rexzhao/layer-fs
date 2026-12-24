@@ -3177,6 +3177,39 @@ fn slab_crash_recovery_truncates_torn_tail_and_reconciles_sizes() {
 }
 
 #[test]
+fn copy_progress_counts_only_overlay_payload_and_preserves_independent_writes() {
+    let tmp = TempDir::new("copy_progress");
+    let src = tmp.0.join("seed");
+    std::fs::create_dir_all(src.join("project")).unwrap();
+    std::fs::write(src.join("project/packed"), vec![2; 300_000]).unwrap();
+    let store = DedupStore::init(tmp.0.join("store"), StoreConfig::default()).unwrap();
+    store.import_dir(&src, "main", 1, None).unwrap();
+    let backend = DedupWorkspaceBackend::open(store, "main").unwrap();
+    let loose = vec![4; 2 * 1024 * 1024 + 7];
+    for (path, data) in [("/project/small", &b"abc"[..]), ("/project/large", &loose[..])] {
+        let file = backend.create_or_open(&OpsPath::new(path.as_bytes()), Disposition::Create).unwrap();
+        backend.write(file.file_id, 0, data).unwrap();
+    }
+    let mut events = vec![];
+    let result = backend.copy_tree_with_progress("project", "snapshot", Default::default(), |p| {
+        events.push(p);
+    }).unwrap();
+    assert_eq!(result.chunk_files, 1);
+    assert_eq!(result.overlay_bytes, loose.len() as u64 + 3);
+    assert_eq!(events.first(), Some(&Default::default()));
+    assert!(events.windows(2).all(|p| p[0].overlay_bytes <= p[1].overlay_bytes && p[0].files <= p[1].files));
+    let last = events.last().unwrap();
+    assert_eq!((last.files, last.overlay_bytes), (3, result.overlay_bytes));
+    let id = |name: &[u8]| backend.lookup_info(&OpsPath::new(name)).unwrap().file_id;
+    let copy = id(b"/snapshot/large");
+    assert_eq!(backend.read(copy, 0, loose.len()).unwrap(), loose);
+    backend.write(copy, 0, b"x").unwrap();
+    assert_eq!(backend.read(id(b"/project/large"), 0, 1).unwrap(), [4]);
+    assert_eq!(backend.read(id(b"/snapshot/small"), 0, 3).unwrap(), b"abc");
+    assert!(backend.copy_tree_with_progress("project", "snapshot/small", Default::default(), |_| {}).is_err());
+}
+
+#[test]
 fn slab_compaction_clone_and_copy_preserve_all_files() {
     let tmp = TempDir::new("slab_compact_clone_copy");
     let store = DedupStore::init(&tmp.0, StoreConfig::default()).unwrap();

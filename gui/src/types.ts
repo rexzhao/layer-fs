@@ -192,6 +192,11 @@ export interface SubtreeSummary {
   overlay_bytes: number;
 }
 
+export interface CopyProgress {
+  files: number;
+  overlay_bytes: number;
+}
+
 export interface CopyResult {
   mode: "live" | "offline" | string;
   elapsedSecs: number;

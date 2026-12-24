@@ -2,6 +2,7 @@
 //! clean remote `umount [--force]` / `dedup` control via Windows named pipe.
 
 use crate::backend::DedupWorkspaceBackend;
+use crate::copy::CopyProgress;
 use crate::resident::{MetaMode, ResidentStats};
 use crate::error::{Error, Result};
 use crate::store::DedupStore;
@@ -602,11 +603,24 @@ pub fn live_cp(
     dst: &str,
     opts: crate::copy::CopyOptions,
 ) -> Result<(String, Vec<String>)> {
+    live_cp_with_progress(pipe_name, src, dst, opts, None)
+}
+
+/// Older daemons ignore 'p' and return the ordinary final reply. Never retry a copy.
+#[cfg(windows)]
+pub fn live_cp_with_progress(
+    pipe_name: &str,
+    src: &str,
+    dst: &str,
+    opts: crate::copy::CopyOptions,
+    progress: Option<&mut dyn FnMut(CopyProgress)>,
+) -> Result<(String, Vec<String>)> {
+    let flag = if progress.is_some() { "p" } else { "" };
     let request = format!(
-        "cp\t{}\t{src}\t{dst}",
+        "cp\t{}{flag}\t{src}\t{dst}",
         crate::copy::flags_of(opts)
     );
-    let reply = win_pipe::send_all_command(pipe_name, &request)?;
+    let reply = win_pipe::send_all_command(pipe_name, &request, progress)?;
     let mut lines = reply.lines();
     let head = lines.next().unwrap_or("");
     if let Some(err) = head.strip_prefix("ERR ") {
@@ -630,6 +644,17 @@ pub fn live_cp(
     _opts: crate::copy::CopyOptions,
 ) -> Result<(String, Vec<String>)> {
     Err(Error::Other("mount control pipe is Windows-only".into()))
+}
+
+#[cfg(not(windows))]
+pub fn live_cp_with_progress(
+    pipe_name: &str,
+    src: &str,
+    dst: &str,
+    opts: crate::copy::CopyOptions,
+    _progress: Option<&mut dyn FnMut(CopyProgress)>,
+) -> Result<(String, Vec<String>)> {
+    live_cp(pipe_name, src, dst, opts)
 }
 
 /// Runs a store-internal fast recursive remove **inside** a live mount's process so open handles
@@ -1836,10 +1861,11 @@ pub(crate) mod win_pipe {
             if cmd.starts_with("cp\t") {
                 let req = cmd.to_owned();
                 let c_adapter = Arc::clone(adapter);
+                let backend = rm_backend.clone();
                 let c_lock = Arc::clone(&cp_lock);
                 cp_handles.push(std::thread::spawn(move || {
                     let _guard = c_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let response = cp_via_pipe(&c_adapter, &req);
+                    let response = cp_via_pipe(&c_adapter, &req, backend.as_deref(), &mut pipe_file);
                     reply_and_disconnect(&mut pipe_file, &response);
                 }));
                 continue;
@@ -1946,7 +1972,12 @@ pub(crate) mod win_pipe {
     /// The copy runs in the mount process because that process owns the workspace's caches and its
     /// batch-reserved inode window. The reply is an `OK`/`ERR` line, one `detail` line per failed
     /// entry, and an explicit `end` terminator.
-    fn cp_via_pipe(adapter: &Arc<fs_winfsp::DynAdapter>, request: &str) -> String {
+    fn cp_via_pipe(
+        adapter: &Arc<fs_winfsp::DynAdapter>,
+        request: &str,
+        backend: Option<&DedupWorkspaceBackend>,
+        pipe: &mut (impl Write + Send),
+    ) -> String {
         let mut fields = request.splitn(4, '\t').skip(1);
         let flags = fields.next().unwrap_or("");
         let src = fields.next().unwrap_or("");
@@ -1954,14 +1985,19 @@ pub(crate) mod win_pipe {
         if src.is_empty() || dst.is_empty() {
             return "ERR cp needs a source and a destination\nend\n".to_owned();
         }
-        let policy = fs_winfsp::ops::CopyPolicy::from(crate::copy::options_from_flags(flags));
-        let outcome = adapter
-            .backend()
-            .copy_in_place(
+        let opts = crate::copy::options_from_flags(flags);
+        let outcome = if let Some(backend) = backend.filter(|_| flags.contains('p')) {
+            backend.copy_bytes_with_progress(src.as_bytes(), dst.as_bytes(), opts, |p| {
+                // A disconnected viewer must not change transaction semantics.
+                let _ = writeln!(pipe, "progress {} {}", p.files, p.overlay_bytes);
+            })
+        } else {
+            adapter.backend().copy_in_place(
                 &fs_winfsp::ops::Path::new(src.as_bytes()),
                 &fs_winfsp::ops::Path::new(dst.as_bytes()),
-                policy,
-            );
+                opts.into(),
+            )
+        };
         match outcome {
             Ok(outcome) => {
                 let mut out = format!("OK {}\n", crate::copy::outcome_line(&outcome));
@@ -2103,7 +2139,11 @@ pub(crate) mod win_pipe {
 
     /// Sends a request whose reply spans several lines and reads up to the server's `end`
     /// terminator, so a truncated reply can never be mistaken for a complete one.
-    pub fn send_all_command(pipe_name: &str, cmd: &str) -> Result<String> {
+    pub fn send_all_command(
+        pipe_name: &str,
+        cmd: &str,
+        mut progress: Option<&mut dyn FnMut(CopyProgress)>,
+    ) -> Result<String> {
         let mut pipe = open_pipe(pipe_name, PIPE_NOT_FOUND_RETRY)?;
         pipe.write_all(format!("{cmd}\n").as_bytes())?;
         pipe.flush()?;
@@ -2111,23 +2151,24 @@ pub(crate) mod win_pipe {
         let mut reader = BufReader::new(pipe);
         loop {
             let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    if line.trim_end() == "end" {
-                        break;
-                    }
-                    out.push_str(&line);
+            if reader.read_line(&mut line)? == 0 {
+                return Err(Error::Other("incomplete copy reply".into()));
+            }
+            let trimmed = line.trim_end();
+            if trimmed == "end" {
+                return Ok(out);
+            }
+            if let Some(msg) = trimmed.strip_prefix("progress ") {
+                if let Some(report) = progress.as_mut() {
+                    let (files, bytes) = msg.split_once(' ')
+                        .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+                        .ok_or_else(|| Error::Other("invalid copy progress".into()))?;
+                    report(CopyProgress { files, overlay_bytes: bytes });
                 }
-                Err(e) => {
-                    if out.is_empty() {
-                        return Err(Error::Other(format!("read mount pipe: {e}")));
-                    }
-                    break;
-                }
+            } else {
+                out.push_str(&line);
             }
         }
-        Ok(out)
     }
 
     #[cfg(test)]
@@ -2256,7 +2297,7 @@ pub(crate) mod win_pipe {
                     .unwrap(),
             )));
 
-            let reply = cp_via_pipe(&adapter, "cp\tk\tBig.bin\tBig.copy.bin");
+            let reply = cp_via_pipe(&adapter, "cp\tk\tBig.bin\tBig.copy.bin", None, &mut std::io::sink());
             let mut lines = reply.lines();
             let head = lines.next().unwrap_or("");
             let summary = head
@@ -2289,7 +2330,7 @@ pub(crate) mod win_pipe {
                 crate::DedupWorkspaceBackend::open(DedupStore::open(&store_dir).unwrap(), "ws")
                     .unwrap(),
             )));
-            let reply = cp_via_pipe(&adapter, "cp\t\tMissing.bin\tCopy.bin");
+            let reply = cp_via_pipe(&adapter, "cp\t\tMissing.bin\tCopy.bin", None, &mut std::io::sink());
             assert!(reply.starts_with("ERR "), "{reply:?}");
             assert!(reply.trim_end().ends_with("end"), "{reply:?}");
         }
@@ -2339,10 +2380,10 @@ pub(crate) mod win_pipe {
             static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
             let store_dir = temp_store("pipe_race");
             let store = DedupStore::open(&store_dir).unwrap();
-            let backend = crate::DedupWorkspaceBackend::open(Arc::clone(&store), "ws").unwrap();
+            let backend = Arc::new(crate::DedupWorkspaceBackend::open(Arc::clone(&store), "ws").unwrap());
             let ws_id = backend.ws_id();
             let adapter: Arc<fs_winfsp::DynAdapter> =
-                Arc::new(fs_winfsp::DynAdapter::new(Box::new(backend)));
+                Arc::new(fs_winfsp::DynAdapter::new(Box::new(backend.clone())));
             let stop_pair = Arc::new((Mutex::new(false), Condvar::new()));
             let stop_flag = Arc::new(AtomicBool::new(false));
             let dedup_in_progress = Arc::new(AtomicBool::new(false));
@@ -2366,7 +2407,7 @@ pub(crate) mod win_pipe {
                     "ws",
                     &s_store,
                     &s_adapter,
-                    None,
+                    Some(backend),
                     &s_stop_pair,
                     &s_stop_flag,
                     &s_dedup,
@@ -2390,6 +2431,18 @@ pub(crate) mod win_pipe {
                 assert!(summary.contains("files=1"), "copy #{i}: {summary}");
                 assert!(details.is_empty(), "copy #{i} details: {details:?}");
             }
+
+            let mut progress = Vec::new();
+            let (summary, details) = live_cp_with_progress(
+                &pipe_name,
+                "Big.bin",
+                "reported.bin",
+                Default::default(),
+                Some(&mut |p| progress.push(p)),
+            ).unwrap();
+            assert!(summary.contains("files=1") && details.is_empty());
+            assert_eq!(progress.first(), Some(&CopyProgress::default()));
+            assert_eq!(progress.last(), Some(&CopyProgress { files: 1, overlay_bytes: 0 }));
 
             // 2. Concurrent callers hitting `ping`, `status`, and `live_cp` simultaneously.
             let mut workers = Vec::new();
@@ -2476,8 +2529,17 @@ pub(crate) mod win_pipe {
 
             ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(send_command(&pipe_name, "ping").unwrap().trim(), "OK pong");
-            let reply = send_all_command(&pipe_name, "cp\t\ta\tb").unwrap();
-            assert_eq!(reply.trim(), "OK files=1");
+            // Legacy server ignores the progress flag and answers exactly once.
+            let (reply, details) = live_cp_with_progress(
+                &pipe_name,
+                "a",
+                "b",
+                Default::default(),
+                Some(&mut |_| panic!("unexpected legacy progress")),
+            )
+            .unwrap();
+            assert_eq!(reply, "files=1");
+            assert!(details.is_empty());
             server.join().unwrap();
         }
     }

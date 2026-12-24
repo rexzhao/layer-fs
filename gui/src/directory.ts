@@ -1,4 +1,13 @@
-import type { StoreDirEntry, VcsInfo } from "./types";
+import type { CopyProgress, StoreDirEntry, SubtreeSummary, VcsInfo } from "./types";
+
+// The source can change after the preview. Only a successful command confirms completion.
+export function copyPercent(summary: SubtreeSummary | null, progress: CopyProgress | null) {
+  if (!summary || !progress) return null;
+  const bytes = summary.overlay_bytes > 0 || progress.overlay_bytes > 0;
+  const total = bytes ? summary.overlay_bytes : summary.files;
+  const done = bytes ? progress.overlay_bytes : progress.files;
+  return total > 0 && done <= total ? Math.min(99, Math.floor(100 * done / total)) : null;
+}
 
 export function renameSelectionEnd(entry: Pick<StoreDirEntry, "name" | "is_dir">) {
   const dot = entry.name.lastIndexOf(".");

@@ -44,6 +44,62 @@ use crate::store::DedupStore;
 use fs_semantics::name::fold_bytes;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Work performed, not a commit acknowledgement. The final result is authoritative.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CopyProgress {
+    pub files: u64,
+    pub overlay_bytes: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct CopyCounters {
+    files: AtomicU64,
+    overlay_bytes: AtomicU64,
+}
+
+impl CopyCounters {
+    fn sample(&self) -> CopyProgress {
+        CopyProgress {
+            files: self.files.load(Relaxed),
+            overlay_bytes: self.overlay_bytes.load(Relaxed),
+        }
+    }
+
+    // Never write to IPC while holding the store's SQLite writer lock.
+    pub(crate) fn run<T>(
+        work: impl FnOnce(&Self) -> Result<T>,
+        mut report: impl FnMut(CopyProgress) + Send,
+    ) -> Result<T> {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+        let counters = Self::default();
+        std::thread::scope(|scope| {
+            let (done, wait) = channel::<()>();
+            let meter = &counters;
+            scope.spawn(move || {
+                let mut last = CopyProgress::default();
+                report(last);
+                loop {
+                    let finished = wait.recv_timeout(Duration::from_millis(100))
+                        != Err(RecvTimeoutError::Timeout);
+                    let current = meter.sample();
+                    if current != last {
+                        report(current);
+                        last = current;
+                    }
+                    if finished {
+                        break;
+                    }
+                }
+            });
+            let result = work(&counters);
+            drop(done);
+            result
+        })
+    }
+}
 
 /// What the caller asked to copy.
 #[derive(Clone, Copy, Debug, Default)]
@@ -424,6 +480,7 @@ fn add_counts(conn: &Connection, counts: HashMap<Hash32, u64>) -> Result<()> {
 
 /// Everything a recursive copy step shares, bundled so the signatures stay readable.
 struct Ctx<'a> {
+    counters: Option<&'a CopyCounters>,
     store: &'a DedupStore,
     conn: &'a Connection,
     opts: CopyOptions,
@@ -479,10 +536,17 @@ fn copy_file(
         // Overlay payload: copy the bytes (small payloads land directly in the destination slab).
         // `dirty_since_ns = now` keeps a background sweep from touching the destination while it
         // is still being written.
-        let written = match store
-            .overlay()
-            .copy_file(src_ws, src.inode_id, dst_ws, inode_id)?
-        {
+        let written = match store.overlay().copy_file_reporting(
+            src_ws,
+            src.inode_id,
+            dst_ws,
+            inode_id,
+            |n| {
+                if let Some(c) = ctx.counters {
+                    c.overlay_bytes.fetch_add(n, Relaxed);
+                }
+            },
+        )? {
             Some(n) => n,
             None => {
                 store.overlay().create_empty_new(dst_ws, inode_id)?;
@@ -524,6 +588,9 @@ fn copy_file(
         ],
     )?;
     ctx.summary.files += 1;
+    if let Some(c) = ctx.counters {
+        c.files.store(ctx.summary.files, Relaxed);
+    }
     ctx.summary.bytes += src.size;
     ctx.inv.dentries.push((parent_id, fold_bytes(display)));
     ctx.inv.inodes.push(inode_id);
@@ -587,6 +654,9 @@ fn copy_entry(
             ctx.summary.dirs += 1;
         } else {
             ctx.summary.files += 1;
+            if let Some(c) = ctx.counters {
+                c.files.store(ctx.summary.files, Relaxed);
+            }
         }
         ctx.inv.dentries.push((parent_id, fold_bytes(display)));
         ctx.inv.inodes.push(id);
@@ -648,9 +718,7 @@ pub fn copy(
     opts: CopyOptions,
     alloc: &mut AllocFn<'_>,
 ) -> Result<(CopySummary, CopyInvalidations)> {
-    let src_path = parse(store, tx, src, default_ws, "source")?;
-    let dst_path = parse(store, tx, dst, default_ws, "destination")?;
-    copy_resolved(store, tx, src_path, dst_path, opts, alloc)
+    copy_reporting(store, tx, Paths::Text { src, dst, default_ws }, opts, alloc, None)
 }
 
 /// The same copy, for a caller that already knows the workspace (the mount control channel).
@@ -666,9 +734,7 @@ pub fn copy_relative(
     opts: CopyOptions,
     alloc: &mut AllocFn<'_>,
 ) -> Result<(CopySummary, CopyInvalidations)> {
-    let src_path = from_bytes(ws_id, src)?;
-    let dst_path = from_bytes(ws_id, dst)?;
-    copy_resolved(store, tx, src_path, dst_path, opts, alloc)
+    copy_reporting(store, tx, Paths::Bytes { src, dst, ws_id }, opts, alloc, None)
 }
 
 fn from_bytes(ws_id: u64, raw: &[u8]) -> Result<StorePath> {
@@ -708,16 +774,29 @@ fn describe(path: &StorePath) -> String {
     out
 }
 
+pub(crate) enum Paths<'a> {
+    Text { src: &'a str, dst: &'a str, default_ws: Option<&'a str> },
+    Bytes { src: &'a [u8], dst: &'a [u8], ws_id: u64 },
+}
+
 #[allow(clippy::too_many_lines)]
-fn copy_resolved(
+pub(crate) fn copy_reporting(
     store: &DedupStore,
     tx: &Transaction<'_>,
-    src_path: StorePath,
-    dst_path: StorePath,
+    paths: Paths<'_>,
     opts: CopyOptions,
     alloc: &mut AllocFn<'_>,
+    counters: Option<&CopyCounters>,
 ) -> Result<(CopySummary, CopyInvalidations)> {
+    let (src_path, dst_path) = match paths {
+        Paths::Text { src, dst, default_ws } => (
+            parse(store, tx, src, default_ws, "source")?,
+            parse(store, tx, dst, default_ws, "destination")?,
+        ),
+        Paths::Bytes { src, dst, ws_id } => (from_bytes(ws_id, src)?, from_bytes(ws_id, dst)?),
+    };
     let mut ctx = Ctx {
+        counters,
         store,
         conn: tx,
         opts,

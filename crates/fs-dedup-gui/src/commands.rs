@@ -599,6 +599,7 @@ pub async fn copy_store_path(
     dst: String,
     into: bool,
     keep_going: bool,
+    on_progress: Channel<fs_dedup::copy::CopyProgress>,
 ) -> Result<CopyResult, String> {
     let entry = state.get_store(&store_id)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -610,11 +611,15 @@ pub async fn copy_store_path(
         let t0 = Instant::now();
         let store_path = PathBuf::from(&entry.path);
         let active_mount = find_active_mount_for_entry(&entry);
+        let mut report = move |p| {
+            let _ = on_progress.send(p);
+        };
 
         if let Some(m) = active_mount {
-            let (summary_text, details) =
-                fs_dedup::mount::live_cp(&m.pipe_name, src.trim(), dst.trim(), opts)
-                    .map_err(|e| e.to_string())?;
+            let (summary_text, details) = fs_dedup::mount::live_cp_with_progress(
+                &m.pipe_name, src.trim(), dst.trim(), opts, Some(&mut report),
+            )
+            .map_err(|e| e.to_string())?;
             let dst_rel = compute_result_rel_path(src.trim(), dst.trim(), into);
             let dst_os = join_mounted_path(&m.mount_point, &dst_rel);
             let vcs_info = vcs::detect_vcs(&dst_os);
@@ -632,7 +637,7 @@ pub async fn copy_store_path(
         let backend =
             DedupWorkspaceBackend::open(store, &entry.active_workspace).map_err(|e| e.to_string())?;
         let sum = backend
-            .copy_tree(src.trim(), dst.trim(), opts)
+            .copy_tree_with_progress(src.trim(), dst.trim(), opts, report)
             .map_err(|e| e.to_string())?;
         let summary_text = format!(
             "{} 文件, {} 目录, 共享 {} 个块, Overlay 写入 {} B",

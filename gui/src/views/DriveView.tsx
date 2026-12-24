@@ -609,7 +609,7 @@ export function DriveView({
                       <button
                         onClick={() => setCopySrc(e.rel_path)}
                         className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-medium"
-                        title="零拷贝复制此目录"
+                        title="复制此目录，共享 Pack 并独立复制 Overlay"
                       >
                         <Copy className="w-3.5 h-3.5" />
                         复制目录

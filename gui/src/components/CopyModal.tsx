@@ -9,7 +9,8 @@ import {
   X,
 } from "lucide-react";
 import { api, errorMessage, fmtBytes, fmtNum } from "../api";
-import type { CopyResult, SubtreeSummary } from "../types";
+import { copyPercent } from "../directory";
+import type { CopyProgress, CopyResult, SubtreeSummary } from "../types";
 
 interface Props {
   storeId: string;
@@ -48,6 +49,7 @@ export function CopyModal({ storeId, mountPoint, initialSrc, onClose, onCopied }
   const [dstExists, setDstExists] = useState<boolean | null>(null);
 
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<CopyProgress | null>(null);
   const [deduping, setDeduping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<CopyResult | null>(null);
@@ -56,8 +58,9 @@ export function CopyModal({ storeId, mountPoint, initialSrc, onClose, onCopied }
   const normalizedDst = useMemo(() => stripMountPrefix(dst, mountPoint), [dst, mountPoint]);
 
   useEffect(() => {
+    setSummary(null);
     if (!normalizedSrc) {
-      setSummary(null);
+      setLoadingSummary(false);
       return;
     }
     let cancelled = false;
@@ -136,6 +139,7 @@ export function CopyModal({ storeId, mountPoint, initialSrc, onClose, onCopied }
       setError(conflictError);
       return;
     }
+    setProgress(null);
     setBusy(true);
     setError(null);
     try {
@@ -145,7 +149,7 @@ export function CopyModal({ storeId, mountPoint, initialSrc, onClose, onCopied }
         dst: normalizedDst,
         into,
         keepGoing,
-      });
+      }, setProgress);
       setResult(res);
       onCopied();
     } catch (e) {
@@ -155,6 +159,8 @@ export function CopyModal({ storeId, mountPoint, initialSrc, onClose, onCopied }
     }
   };
 
+  const percent = copyPercent(summary, progress);
+  const showBytes = Boolean(summary?.overlay_bytes || progress?.overlay_bytes);
   const overlayRatio =
     summary && summary.logical_bytes > 0
       ? (summary.overlay_bytes / summary.logical_bytes) * 100
@@ -162,17 +168,18 @@ export function CopyModal({ storeId, mountPoint, initialSrc, onClose, onCopied }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-[1px] p-4">
-      <div className="w-full max-w-xl rounded-xl bg-white shadow-xl border border-slate-200 overflow-hidden">
+      <div className="w-full max-w-xl max-h-full rounded-xl bg-white shadow-xl border border-slate-200 overflow-y-auto">
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200">
           <div className="flex items-center gap-2 font-semibold text-slate-900">
             <Copy className="w-4 h-4 text-blue-600" />
-            零拷贝复制目录
+            复制目录
             <span className="text-[11px] font-normal px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
               {mountPoint ? `在线管道 · ${mountPoint}` : "离线直接复制"}
             </span>
           </div>
           <button
             onClick={onClose}
+            disabled={busy}
             className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100"
           >
             <X className="w-4 h-4" />
@@ -181,7 +188,7 @@ export function CopyModal({ storeId, mountPoint, initialSrc, onClose, onCopied }
 
         {!result ? (
           <>
-            <div className="p-5 space-y-4">
+            <fieldset disabled={busy || deduping} className="min-w-0 p-5 space-y-4">
               <div className="space-y-1.5">
                 <label className="block text-xs font-medium text-slate-700">
                   源路径{" "}
@@ -258,7 +265,7 @@ export function CopyModal({ storeId, mountPoint, initialSrc, onClose, onCopied }
                       </div>
                     ) : (
                       <div className="text-emerald-700">
-                        全部文件已在共享 Pack 中，本次复制 0 字节磁盘写入。
+                        预计无需复制 Overlay 数据，仍需写入目录和文件信息。
                       </div>
                     )}
                   </>
@@ -267,7 +274,7 @@ export function CopyModal({ storeId, mountPoint, initialSrc, onClose, onCopied }
                 )}
               </div>
 
-              <div>
+              <div hidden={busy}>
                 <button
                   type="button"
                   onClick={() => setShowAdvanced((v) => !v)}
@@ -297,12 +304,33 @@ export function CopyModal({ storeId, mountPoint, initialSrc, onClose, onCopied }
                 )}
               </div>
 
+              {busy && (
+                <div className="space-y-2 rounded-lg border border-blue-100 bg-blue-50 px-3.5 py-3 text-xs">
+                  <div className="flex justify-between gap-2 font-medium text-blue-900">
+                    <span>{!progress ? "等待复制进度…" : showBytes ? "Overlay 复制进度" : "文件复制进度"}</span>
+                    <span className="tabular-nums">{percent === null ? "处理中" : `约 ${percent}%`}</span>
+                  </div>
+                  <div role="progressbar" aria-label="复制进度" aria-valuenow={percent ?? undefined}
+                    className="h-2 overflow-hidden rounded-full bg-blue-100">
+                    <div className={`h-full rounded-full bg-blue-600 ${percent === null ? "mx-auto animate-pulse" : "transition-all"}`}
+                      style={{ width: percent === null ? "30%" : `${percent}%` }} />
+                  </div>
+                  <div className="flex flex-wrap justify-between gap-1 text-slate-600 tabular-nums">
+                    {progress && showBytes && <span>已写入 {fmtBytes(progress.overlay_bytes)}
+                      {summary && summary.overlay_bytes >= progress.overlay_bytes && summary.overlay_bytes > 0
+                        ? ` / 预计 ${fmtBytes(summary.overlay_bytes)}` : ""}</span>}
+                    {progress ? <span>已复制 {fmtNum(progress.files)} 个文件</span>
+                      : <span>{mountPoint ? "旧版挂载服务仅在复制结束后返回结果。" : "正在准备复制…"}</span>}
+                  </div>
+                </div>
+              )}
+
               {error && (
                 <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700 whitespace-pre-wrap">
                   {error}
                 </div>
               )}
-            </div>
+            </fieldset>
 
             <div className="flex justify-end gap-2 px-5 py-3 bg-slate-50 border-t border-slate-200">
               <button
@@ -316,11 +344,11 @@ export function CopyModal({ storeId, mountPoint, initialSrc, onClose, onCopied }
               <button
                 type="button"
                 onClick={handleCopy}
-                disabled={busy || Boolean(conflictError) || !normalizedSrc || !normalizedDst}
+                disabled={busy || deduping || Boolean(conflictError) || !normalizedSrc || !normalizedDst}
                 className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 disabled:opacity-50"
               >
                 {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Copy className="w-3.5 h-3.5" />}
-                {busy ? "正在零拷贝..." : "开始零拷贝复制"}
+                {busy ? "正在复制..." : "开始复制"}
               </button>
             </div>
           </>
@@ -330,7 +358,7 @@ export function CopyModal({ storeId, mountPoint, initialSrc, onClose, onCopied }
               <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-3.5 space-y-1">
                 <div className="flex items-center gap-2 text-emerald-800 font-semibold text-sm">
                   <CheckCircle2 className="w-4 h-4" />
-                  复制完成（耗时 {result.elapsedSecs.toFixed(2)}s）
+                  {result.details.length ? "复制结束，部分条目已跳过" : "复制完成"}（耗时 {result.elapsedSecs.toFixed(2)}s）
                 </div>
                 <div className="text-xs text-emerald-700 font-mono">{result.summaryText}</div>
                 {result.dstMountedPath && (

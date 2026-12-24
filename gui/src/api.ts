@@ -6,6 +6,7 @@ import type {
   BootstrapPayload,
   CacheAction,
   RuntimeStats,
+  CopyProgress,
   CopyResult,
   DedupResult,
   DeleteResult,
@@ -99,7 +100,12 @@ export const api = {
     dst: string;
     into: boolean;
     keepGoing: boolean;
-  }) => invoke<CopyResult>("copy_store_path", params),
+  }, onProgress: (p: CopyProgress) => void) => {
+    const channel = new Channel<CopyProgress>();
+    channel.onmessage = onProgress;
+    return invoke<CopyResult>("copy_store_path", { ...params, onProgress: channel })
+      .finally(() => { channel.onmessage = () => {}; });
+  },
   renameStorePath: (storeId: string, workspace: string, pid: number | null, entry: StoreDirEntry, newName: string) =>
     invoke<void>("rename_store_path", { storeId, workspace, pid, relPath: entry.rel_path, inode: entry.inode, newName }),
   deleteStorePath: (storeId: string, relPath: string) =>

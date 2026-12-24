@@ -1,6 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { renameSelectionEnd, filterEntries, probeBranches, probePaths, rowHeight, visibleRange } from "../src/directory.ts";
+import { copyPercent, renameSelectionEnd, filterEntries, probeBranches, probePaths, rowHeight, visibleRange } from "../src/directory.ts";
+
+test("copy progress uses overlay bytes, falls back to file count and waits for commit", () => {
+  const mixed = { files: 100, overlay_bytes: 1024 };
+  const current = { files: 1, overlay_bytes: 512 };
+  assert.equal(copyPercent(mixed, current), 50);
+  assert.equal(copyPercent(mixed, mixed), 99);
+  assert.equal(copyPercent(mixed, null), null);
+  assert.equal(copyPercent(null, current), null);
+  assert.equal(copyPercent(mixed, { ...current, overlay_bytes: 1025 }), null);
+  const packed = { files: 100, overlay_bytes: 0 };
+  assert.equal(copyPercent(packed, current), null);
+  assert.equal(copyPercent(packed, { files: 30, overlay_bytes: 0 }), 30);
+  assert.equal(copyPercent({ ...packed, files: 0 }, packed), null);
+});
 
 test("rename selects the stem of files and the full name of folders and dotfiles", () => {
   for (const [name, is_dir, selected] of [
