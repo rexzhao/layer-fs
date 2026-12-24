@@ -3196,9 +3196,13 @@ fn copy_progress_counts_only_overlay_payload_and_preserves_independent_writes() 
     }).unwrap();
     assert_eq!(result.chunk_files, 1);
     assert_eq!(result.overlay_bytes, loose.len() as u64 + 3);
-    assert_eq!(events.first(), Some(&Default::default()));
-    assert!(events.windows(2).all(|p| p[0].overlay_bytes <= p[1].overlay_bytes && p[0].files <= p[1].files));
+    let first = events.first().unwrap();
+    assert_eq!((first.files, first.dirs, first.overlay_bytes, first.finalizing), (0, Some(0), 0, false));
+    assert!(events.windows(2).all(|p| p[0].overlay_bytes <= p[1].overlay_bytes
+        && p[0].files <= p[1].files && p[0].dirs <= p[1].dirs));
     let last = events.last().unwrap();
+    assert!(last.finalizing);
+    assert_eq!(last.dirs, Some(1));
     assert_eq!((last.files, last.overlay_bytes), (3, result.overlay_bytes));
     let id = |name: &[u8]| backend.lookup_info(&OpsPath::new(name)).unwrap().file_id;
     let copy = id(b"/snapshot/large");
@@ -3207,6 +3211,30 @@ fn copy_progress_counts_only_overlay_payload_and_preserves_independent_writes() 
     assert_eq!(backend.read(id(b"/project/large"), 0, 1).unwrap(), [4]);
     assert_eq!(backend.read(id(b"/snapshot/small"), 0, 3).unwrap(), b"abc");
     assert!(backend.copy_tree_with_progress("project", "snapshot/small", Default::default(), |_| {}).is_err());
+}
+
+#[test]
+fn copy_node_progress_includes_source_root_but_not_destination_parents() {
+    let tmp = TempDir::new("copy_nodes");
+    let dir = tmp.0.join("store");
+    let store = DedupStore::init(&dir, StoreConfig::default()).unwrap();
+    store.create_workspace("main").unwrap();
+    let backend = DedupWorkspaceBackend::open(store, "main").unwrap();
+    for path in ["/project", "/project/child", "/project/child/empty"] {
+        backend.mkdir(&OpsPath::new(path.as_bytes())).unwrap();
+    }
+    backend.flush().unwrap();
+    let preview = DedupStore::subtree_summary_readonly(&dir, "main", "project").unwrap();
+    assert!(preview.root_is_dir);
+    assert_eq!((preview.files, preview.dirs), (0, 2));
+    let mut last = None;
+    let result = backend.copy_tree_with_progress(
+        "project", "new/parents/snapshot", Default::default(), |p| last = Some(p),
+    ).unwrap();
+    let progress = last.unwrap();
+    assert_eq!(result.dirs, 5);
+    assert_eq!((progress.files, progress.dirs), (0, Some(preview.dirs + 1)));
+    assert!(progress.finalizing);
 }
 
 #[test]

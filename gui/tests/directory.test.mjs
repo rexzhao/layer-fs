@@ -1,19 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { copyPercent, renameSelectionEnd, filterEntries, probeBranches, probePaths, rowHeight, visibleRange } from "../src/directory.ts";
+import { copyMeters, renameSelectionEnd, filterEntries, probeBranches, probePaths, rowHeight, visibleRange } from "../src/directory.ts";
 
-test("copy progress uses overlay bytes, falls back to file count and waits for commit", () => {
-  const mixed = { files: 100, overlay_bytes: 1024 };
-  const current = { files: 1, overlay_bytes: 512 };
-  assert.equal(copyPercent(mixed, current), 50);
-  assert.equal(copyPercent(mixed, mixed), 99);
-  assert.equal(copyPercent(mixed, null), null);
-  assert.equal(copyPercent(null, current), null);
-  assert.equal(copyPercent(mixed, { ...current, overlay_bytes: 1025 }), null);
-  const packed = { files: 100, overlay_bytes: 0 };
-  assert.equal(copyPercent(packed, current), null);
-  assert.equal(copyPercent(packed, { files: 30, overlay_bytes: 0 }), 30);
-  assert.equal(copyPercent({ ...packed, files: 0 }, packed), null);
+test("node and overlay progress advance independently and wait for commit", () => {
+  const mixed = { files: 90, dirs: 9, root_is_dir: true, overlay_bytes: 1024 };
+  const current = { files: 23, dirs: 2, overlay_bytes: 512 };
+  const bars = copyMeters(mixed, current);
+  assert.deepEqual(bars.nodes, { done: 25, total: 100, percent: 25 });
+  assert.equal(bars.overlay.percent, 50);
+  const end = copyMeters(mixed, { files: 90, dirs: 10, overlay_bytes: 1024 });
+  assert.equal(end.nodes.percent, 99);
+  assert.equal(end.overlay.percent, 99);
+  assert.equal(copyMeters(null, current).nodes.total, null);
+  assert.equal(copyMeters(mixed, { ...current, overlay_bytes: 1025 }).overlay.percent, null);
+  assert.equal(copyMeters(mixed, { ...current, files: 99 }).nodes.percent, null);
+});
+
+test("count directory nodes, single files and old file-only daemons correctly", () => {
+  const tree = { files: 0, dirs: 3, root_is_dir: true, overlay_bytes: 0 };
+  const dirs = copyMeters(tree, { files: 0, dirs: 2, overlay_bytes: 0 });
+  assert.equal(dirs.nodes.percent, 50);
+  assert.equal(dirs.overlay, null);
+  const file = { files: 1, dirs: 0, root_is_dir: false, overlay_bytes: 0 };
+  assert.equal(copyMeters(file, file).nodes.total, 1);
+  const old = copyMeters({ ...tree, files: 10 }, { files: 3, dirs: null, overlay_bytes: 0 });
+  assert.equal(old.nodes.percent, 30);
 });
 
 test("rename selects the stem of files and the full name of folders and dotfiles", () => {

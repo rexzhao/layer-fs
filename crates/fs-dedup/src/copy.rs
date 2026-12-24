@@ -44,25 +44,36 @@ use crate::store::DedupStore;
 use fs_semantics::name::fold_bytes;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 /// Work performed, not a commit acknowledgement. The final result is authoritative.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CopyProgress {
     pub files: u64,
+    /// Includes the source directory itself, never auto-created destination ancestors.
+    /// Older mounted servers only provide file and byte counts.
+    pub dirs: Option<u64>,
     pub overlay_bytes: u64,
+    pub finalizing: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct CopyCounters {
     files: AtomicU64,
+    dirs: AtomicU64,
     overlay_bytes: AtomicU64,
+    finalizing: AtomicBool,
 }
 
 impl CopyCounters {
     fn sample(&self) -> CopyProgress {
         CopyProgress {
+            finalizing: self.finalizing.load(Acquire),
             files: self.files.load(Relaxed),
+            dirs: Some(self.dirs.load(Relaxed)),
             overlay_bytes: self.overlay_bytes.load(Relaxed),
         }
     }
@@ -79,7 +90,7 @@ impl CopyCounters {
             let (done, wait) = channel::<()>();
             let meter = &counters;
             scope.spawn(move || {
-                let mut last = CopyProgress::default();
+                let mut last = CopyProgress { dirs: Some(0), ..Default::default() };
                 report(last);
                 loop {
                     let finished = wait.recv_timeout(Duration::from_millis(100))
@@ -652,6 +663,9 @@ fn copy_entry(
         crate::reparse::put(conn, dst_ws, id, &data)?;
         if row.kind == KIND_DIR {
             ctx.summary.dirs += 1;
+            if let Some(c) = ctx.counters {
+                c.dirs.fetch_add(1, Relaxed);
+            }
         } else {
             ctx.summary.files += 1;
             if let Some(c) = ctx.counters {
@@ -669,6 +683,9 @@ fn copy_entry(
         KIND_DIR => {
             let new_dir = create_dir(conn, dst_ws, parent_id, display, ctx.alloc, &mut ctx.inv)?;
             ctx.summary.dirs += 1;
+            if let Some(c) = ctx.counters {
+                c.dirs.fetch_add(1, Relaxed);
+            }
             copy_children(ctx, src_ws, src_id, dst_ws, new_dir)?;
         }
         other => {
@@ -882,6 +899,9 @@ pub(crate) fn copy_reporting(
     };
 
     copy_entry(&mut ctx, src_path.ws_id, src_id, dst_path.ws_id, parent_id, &target_display)?;
+    if let Some(c) = counters {
+        c.finalizing.store(true, Release);
+    }
 
     if !ctx.inv.dentries.is_empty() {
         let touch_ts = now_ns();

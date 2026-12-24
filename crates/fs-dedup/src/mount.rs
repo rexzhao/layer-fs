@@ -606,7 +606,8 @@ pub fn live_cp(
     live_cp_with_progress(pipe_name, src, dst, opts, None)
 }
 
-/// Older daemons ignore 'p' and return the ordinary final reply. Never retry a copy.
+/// 'p' requests file/byte counts and 'n' adds node counts. Older daemons
+/// ignore unknown flags. Never retry an already issued copy.
 #[cfg(windows)]
 pub fn live_cp_with_progress(
     pipe_name: &str,
@@ -615,7 +616,7 @@ pub fn live_cp_with_progress(
     opts: crate::copy::CopyOptions,
     progress: Option<&mut dyn FnMut(CopyProgress)>,
 ) -> Result<(String, Vec<String>)> {
-    let flag = if progress.is_some() { "p" } else { "" };
+    let flag = if progress.is_some() { "pn" } else { "" };
     let request = format!(
         "cp\t{}{flag}\t{src}\t{dst}",
         crate::copy::flags_of(opts)
@@ -1989,7 +1990,11 @@ pub(crate) mod win_pipe {
         let outcome = if let Some(backend) = backend.filter(|_| flags.contains('p')) {
             backend.copy_bytes_with_progress(src.as_bytes(), dst.as_bytes(), opts, |p| {
                 // A disconnected viewer must not change transaction semantics.
-                let _ = writeln!(pipe, "progress {} {}", p.files, p.overlay_bytes);
+                if flags.contains('n') {
+                    let _ = writeln!(pipe, "nodes {}", serde_json::json!(p));
+                } else {
+                    let _ = writeln!(pipe, "progress {} {}", p.files, p.overlay_bytes);
+                }
             })
         } else {
             adapter.backend().copy_in_place(
@@ -2158,12 +2163,17 @@ pub(crate) mod win_pipe {
             if trimmed == "end" {
                 return Ok(out);
             }
-            if let Some(msg) = trimmed.strip_prefix("progress ") {
+            if let Some(msg) = trimmed.strip_prefix("nodes ") {
+                if let Some(report) = progress.as_mut() {
+                    report(serde_json::from_str(msg)
+                        .map_err(|_| Error::Other("invalid node progress".into()))?);
+                }
+            } else if let Some(msg) = trimmed.strip_prefix("progress ") {
                 if let Some(report) = progress.as_mut() {
                     let (files, bytes) = msg.split_once(' ')
                         .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
                         .ok_or_else(|| Error::Other("invalid copy progress".into()))?;
-                    report(CopyProgress { files, overlay_bytes: bytes });
+                    report(CopyProgress { files, overlay_bytes: bytes, ..Default::default() });
                 }
             } else {
                 out.push_str(&line);
@@ -2441,8 +2451,10 @@ pub(crate) mod win_pipe {
                 Some(&mut |p| progress.push(p)),
             ).unwrap();
             assert!(summary.contains("files=1") && details.is_empty());
-            assert_eq!(progress.first(), Some(&CopyProgress::default()));
-            assert_eq!(progress.last(), Some(&CopyProgress { files: 1, overlay_bytes: 0 }));
+            assert_eq!(progress.first().unwrap().dirs, Some(0));
+            assert_eq!(progress.last(), Some(&CopyProgress {
+                files: 1, dirs: Some(0), overlay_bytes: 0, finalizing: true,
+            }));
 
             // 2. Concurrent callers hitting `ping`, `status`, and `live_cp` simultaneously.
             let mut workers = Vec::new();

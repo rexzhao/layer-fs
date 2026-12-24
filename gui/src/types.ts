@@ -185,6 +185,7 @@ export interface VcsInfo {
 }
 
 export interface SubtreeSummary {
+  root_is_dir: boolean;
   files: number;
   dirs: number;
   logical_bytes: number;
@@ -194,7 +195,9 @@ export interface SubtreeSummary {
 
 export interface CopyProgress {
   files: number;
+  dirs: number | null;
   overlay_bytes: number;
+  finalizing: boolean;
 }
 
 export interface CopyResult {

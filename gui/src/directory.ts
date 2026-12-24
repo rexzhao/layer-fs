@@ -1,12 +1,21 @@
 import type { CopyProgress, StoreDirEntry, SubtreeSummary, VcsInfo } from "./types";
 
 // The source can change after the preview. Only a successful command confirms completion.
-export function copyPercent(summary: SubtreeSummary | null, progress: CopyProgress | null) {
-  if (!summary || !progress) return null;
-  const bytes = summary.overlay_bytes > 0 || progress.overlay_bytes > 0;
-  const total = bytes ? summary.overlay_bytes : summary.files;
-  const done = bytes ? progress.overlay_bytes : progress.files;
-  return total > 0 && done <= total ? Math.min(99, Math.floor(100 * done / total)) : null;
+export function copyMeters(summary: SubtreeSummary | null, progress: CopyProgress) {
+  function meter(done: number, estimate?: number) {
+    const total = estimate && done <= estimate ? estimate : null;
+    const percent = total ? Math.min(99, Math.floor(100 * done / total)) : null;
+    return { done, total, percent };
+  }
+  // Older services send only the file count. Never compare that to a node total.
+  const nodes = progress.dirs == null
+    ? meter(progress.files, summary?.files)
+    : meter(progress.files + progress.dirs,
+        summary ? summary.files + summary.dirs + Number(summary.root_is_dir) : undefined);
+  const overlay = summary?.overlay_bytes || progress.overlay_bytes
+    ? meter(progress.overlay_bytes, summary?.overlay_bytes)
+    : null;
+  return { nodes, overlay };
 }
 
 export function renameSelectionEnd(entry: Pick<StoreDirEntry, "name" | "is_dir">) {

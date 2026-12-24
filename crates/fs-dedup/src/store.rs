@@ -216,6 +216,8 @@ pub struct StoreDirEntry {
 /// Aggregate file/directory/byte summary for one subtree inside a workspace.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct SubtreeSummary {
+    /// The directory count below excludes the selected root.
+    pub root_is_dir: bool,
     pub files: u64,
     pub dirs: u64,
     pub logical_bytes: u64,
@@ -1928,6 +1930,7 @@ impl DedupStore {
             let sz = size.max(0) as u64;
             let is_ov = storage_mode as u8 == STORAGE_OVERLAY;
             return Ok(SubtreeSummary {
+                root_is_dir: false,
                 files: 1,
                 dirs: 0,
                 logical_bytes: sz,
@@ -1955,6 +1958,7 @@ impl DedupStore {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         Ok(SubtreeSummary {
+            root_is_dir: true,
             files: files.max(0) as u64,
             dirs: dirs.max(0) as u64,
             logical_bytes: logical.max(0) as u64,
