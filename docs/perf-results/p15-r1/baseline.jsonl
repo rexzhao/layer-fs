@@ -1,0 +1,14 @@
+{"copy_ms":3052.5212,"delete_ms":633.6800999999999,"files":100000,"round":0,"scan_ms":67.4144,"v2":"Dir_00000001"}
+{"copy_ms":3080.6415,"delete_ms":636.4526000000001,"files":100000,"round":1,"scan_ms":65.1255,"v2":"Dir_00000001"}
+{"copy_ms":3111.9901,"delete_ms":621.4768,"files":100000,"round":2,"scan_ms":69.15899999999999,"v2":"Dir_00000001"}
+{"copy_ms":3139.3124000000003,"delete_ms":661.1419,"files":100000,"round":0,"scan_ms":72.15950000000001,"v2":"project"}
+{"copy_ms":3284.0528,"delete_ms":659.0327,"files":100000,"round":1,"scan_ms":74.0539,"v2":"project"}
+{"copy_ms":3301.8794,"delete_ms":666.6495,"files":100000,"round":2,"scan_ms":77.57730000000001,"v2":"project"}
+{"checked":100000}
+{"copy_ms":32086.090900000003,"delete_ms":7672.9483,"files":1000000,"round":0,"scan_ms":654.4351,"v2":"Dir_00000001"}
+{"copy_ms":35740.3076,"delete_ms":7928.8832999999995,"files":1000000,"round":1,"scan_ms":1074.4494,"v2":"Dir_00000001"}
+{"copy_ms":43154.1932,"delete_ms":8447.7964,"files":1000000,"round":2,"scan_ms":1360.9994000000002,"v2":"Dir_00000001"}
+{"copy_ms":45595.288199999995,"delete_ms":8770.8946,"files":1000000,"round":0,"scan_ms":1680.4529000000002,"v2":"project"}
+{"copy_ms":49696.2021,"delete_ms":9918.5303,"files":1000000,"round":1,"scan_ms":1970.3412999999998,"v2":"project"}
+{"copy_ms":55866.5601,"delete_ms":9806.763200000001,"files":1000000,"round":2,"scan_ms":2460.1061,"v2":"project"}
+{"checked":1000000}

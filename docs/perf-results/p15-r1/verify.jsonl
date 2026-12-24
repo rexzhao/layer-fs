@@ -1,0 +1,16 @@
+{"checked":true,"kib":16,"method":"btree","n":100000,"pair_bytes":24563712,"shape":"project"}
+{"checked":true,"kib":4,"method":"btree","n":100000,"pair_bytes":24469504,"shape":"project"}
+{"checked":true,"kib":8,"method":"btree","n":100000,"pair_bytes":24563712,"shape":"project"}
+{"checked":true,"kib":16,"method":"prolly","n":100000,"pair_bytes":24563712,"shape":"project"}
+{"checked":true,"kib":4,"method":"prolly","n":100000,"pair_bytes":26226688,"shape":"project"}
+{"checked":true,"kib":8,"method":"prolly","n":100000,"pair_bytes":24752128,"shape":"project"}
+{"checked":true,"kib":16,"method":"btree","n":100000,"pair_bytes":27643904,"shape":"wide"}
+{"checked":true,"kib":4,"method":"btree","n":100000,"pair_bytes":28905472,"shape":"wide"}
+{"checked":true,"kib":8,"method":"btree","n":100000,"pair_bytes":28090368,"shape":"wide"}
+{"checked":true,"kib":16,"method":"prolly","n":100000,"pair_bytes":23216128,"shape":"wide"}
+{"checked":true,"kib":4,"method":"prolly","n":100000,"pair_bytes":24301568,"shape":"wide"}
+{"checked":true,"kib":8,"method":"prolly","n":100000,"pair_bytes":23023616,"shape":"wide"}
+{"checked":true,"kib":8,"method":"btree","n":1000000,"pair_bytes":245510144,"shape":"project"}
+{"checked":true,"kib":8,"method":"prolly","n":1000000,"pair_bytes":247455744,"shape":"project"}
+{"checked":true,"kib":8,"method":"btree","n":1000000,"pair_bytes":280227840,"shape":"wide"}
+{"checked":true,"kib":8,"method":"prolly","n":1000000,"pair_bytes":230268928,"shape":"wide"}
