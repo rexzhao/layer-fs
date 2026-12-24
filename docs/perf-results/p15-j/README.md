@@ -1,5 +1,7 @@
 # P15-J · 任意子目录 CoW 与受限内容缓存验证
 
+**P15 后续开发已冻结。** [同机复测](../p15-j-recheck/README.md)确认频繁同步的并发写入仍有明显回退。保留实验成果，暂停 P15-K～M，生产环境继续使用 v2。
+
 基线为第二轮实验 [4e4d056](https://github.com/rexzhao/layer-fs/commit/4e4d056a87b50464ded924db0535ce7a82f5fc8d)。改动仅在 [Rust example](../../../crates/fs-dedup/examples/p15_live/main.rs) 和[挂载脚本](../../../scripts/bench_p15.py)。测试程序只接受新的绝对路径，每次生成独立测试库和本地目录挂载点。v2 仍由原有 resident 后端提供对照。没有修改生产代码、现有库格式或 GUI。
 
 ## J1 子目录边界
