@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { api, errorMessage, fmtBytes, fmtNum } from "../api";
 import { copyMeters } from "../directory";
+import { OperationProgress } from "./OperationProgress";
 import type { CopyProgress, CopyResult, SubtreeSummary } from "../types";
 
 interface Props {
@@ -35,31 +36,6 @@ function defaultDstFor(src: string): string {
   const clean = src.replace(/^[/\\]+|[/\\]+$/g, "").replace(/\\/g, "/");
   if (!clean) return "";
   return `${clean}_copy`;
-}
-
-function CopyBar({ label, meter, format, color }: {
-  label: string;
-  meter: ReturnType<typeof copyMeters>["nodes"];
-  format: (n: number) => string;
-  color: string;
-}) {
-  const { done, total, percent } = meter;
-  return (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="font-medium text-slate-800">{label}</span>
-        <span className="tabular-nums text-slate-600">
-          {format(done)}{total !== null && ` / ${format(total)}`}
-          {percent !== null && <b className="ml-2 text-slate-800">约 {percent}%</b>}
-        </span>
-      </div>
-      <div role="progressbar" aria-label={label} aria-valuenow={percent ?? undefined}
-        className="h-2 overflow-hidden rounded-full bg-slate-200">
-        <div className={`h-full rounded-full ${color} ${percent === null ? "mx-auto animate-pulse" : "transition-all"}`}
-          style={{ width: percent === null ? "30%" : `${percent}%` }} />
-      </div>
-    </div>
-  );
 }
 
 export function CopyModal({ storeId, mountPoint, initialSrc, onClose, onCopied }: Props) {
@@ -185,6 +161,7 @@ export function CopyModal({ storeId, mountPoint, initialSrc, onClose, onCopied }
   };
 
   const meters = progress && copyMeters(summary, progress);
+  const overlay = meters?.overlay;
   const overlayRatio =
     summary && summary.logical_bytes > 0
       ? (summary.overlay_bytes / summary.logical_bytes) * 100
@@ -329,26 +306,24 @@ export function CopyModal({ storeId, mountPoint, initialSrc, onClose, onCopied }
               </div>
 
               {busy && (
-                <div className="space-y-3 rounded-lg border border-blue-100 bg-blue-50 px-3.5 py-3 text-xs">
-                  {progress && meters ? (
-                    <>
-                      <CopyBar label={progress.dirs == null ? "文件复制进度" : "节点复制进度"}
-                        meter={meters.nodes} format={fmtNum} color="bg-blue-600" />
-                      {meters.overlay && (
-                        <CopyBar label="Overlay 写入进度" meter={meters.overlay} format={fmtBytes} color="bg-teal-600" />
-                      )}
-                      <div className="flex flex-wrap justify-between gap-1 text-slate-600">
-                        <span>已复制 {fmtNum(progress.files)} 个文件
-                          {progress.dirs != null && `、${fmtNum(progress.dirs)} 个目录`}</span>
-                        {progress.finalizing && <span role="status">正在提交并刷新缓存…</span>}
-                      </div>
-                    </>
-                  ) : (
-                    <div role="status" className="text-slate-600">
-                      正在准备复制…{mountPoint && " 旧版挂载服务可能只返回最终结果。"}
+                <OperationProgress
+                  label={!progress ? "正在准备复制…" : progress.dirs == null ? "文件复制进度" : "节点复制进度"}
+                  unit={!progress || progress.finalizing ? null : progress.dirs == null ? "文件" : "节点"}
+                  meter={meters?.nodes ?? null}
+                >
+                  {progress && <div>已复制 {fmtNum(progress.files)} 个文件
+                    {progress.dirs != null && `、${fmtNum(progress.dirs)} 个目录`}</div>}
+                  {overlay && (
+                    <div className="flex justify-between gap-2">
+                      <span>Overlay 已写入</span>
+                      <span>{fmtBytes(overlay.done)}{overlay.total !== null && ` / ${fmtBytes(overlay.total)}`}
+                        {overlay.total !== null && overlay.done < overlay.total && fmtBytes(overlay.done) === fmtBytes(overlay.total)
+                          && `（剩余 ${fmtBytes(overlay.total - overlay.done)}）`}</span>
                     </div>
                   )}
-                </div>
+                  {progress?.finalizing && <div role="status">正在提交并刷新缓存…</div>}
+                  {!progress && mountPoint && <div role="status">旧版挂载服务可能只返回最终结果。</div>}
+                </OperationProgress>
               )}
 
               {error && (

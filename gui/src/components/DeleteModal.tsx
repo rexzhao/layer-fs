@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, Loader2, Trash2, X } from "lucide-react";
 import { api, errorMessage, fmtBytes, fmtNum } from "../api";
-import type { DeleteResult, StoreDirEntry, SubtreeSummary } from "../types";
+import { deleteMeter } from "../directory";
+import type { DeleteProgress, DeleteResult, StoreDirEntry, SubtreeSummary } from "../types";
+import { OperationProgress } from "./OperationProgress";
 
 interface Props {
   storeId: string;
@@ -15,6 +17,7 @@ export function DeleteModal({ storeId, mountPoint, entry, onClose, onDeleted }: 
   const [summary, setSummary] = useState<SubtreeSummary | null>(null);
   const [loadingSummary, setLoadingSummary] = useState(entry.is_dir);
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<DeleteProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -38,10 +41,11 @@ export function DeleteModal({ storeId, mountPoint, entry, onClose, onDeleted }: 
   }, [storeId, entry.rel_path, entry.is_dir]);
 
   const handleConfirm = async () => {
+    setProgress(null);
     setBusy(true);
     setError(null);
     try {
-      const res = await api.deleteStorePath(storeId, entry.rel_path);
+      const res = await api.deleteStorePath(storeId, entry.rel_path, setProgress);
       onDeleted(res);
       onClose();
     } catch (e) {
@@ -57,7 +61,7 @@ export function DeleteModal({ storeId, mountPoint, entry, onClose, onDeleted }: 
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-[1px] p-4">
-      <div className="w-full max-w-md rounded-xl bg-white shadow-xl border border-slate-200 overflow-hidden">
+      <div className="w-full max-w-md max-h-full rounded-xl bg-white shadow-xl border border-slate-200 overflow-y-auto">
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200">
           <div className="flex items-center gap-2 font-semibold text-slate-900">
             <Trash2 className="w-4 h-4 text-red-600" />
@@ -107,6 +111,8 @@ export function DeleteModal({ storeId, mountPoint, entry, onClose, onDeleted }: 
               <div className="text-slate-600 font-mono">文件大小：{fmtBytes(entry.size)}</div>
             )}
           </div>
+
+          {busy && <OperationProgress deleting {...deleteMeter(summary, progress)} />}
 
           {error && (
             <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700 whitespace-pre-wrap">

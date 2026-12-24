@@ -3587,6 +3587,39 @@ impl DedupWorkspaceBackend {
         rel_path: &str,
         is_open: impl Fn(u64) -> bool,
     ) -> crate::Result<RemoveSummary> {
+        self.remove_tree_inner(rel_path, is_open, |_, _, _| {})
+    }
+
+    pub fn remove_tree_with_progress(
+        &self,
+        rel_path: &str,
+        is_open: impl Fn(u64) -> bool,
+        mut report: impl FnMut(RemoveProgress) + Send,
+    ) -> crate::Result<RemoveSummary> {
+        // Never perform pipe or GUI I/O on the thread holding the SQLite writer lock.
+        std::thread::scope(|scope| {
+            let (send, recv) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                for sample in recv {
+                    report(sample);
+                }
+            });
+            let mut last = std::time::Instant::now();
+            self.remove_tree_inner(rel_path, is_open, move |phase, done, total| {
+                if done == 0 || done == total || (done % 256 == 0 && last.elapsed().as_millis() >= 100) {
+                    let _ = send.send(RemoveProgress { phase, done, total });
+                    last = std::time::Instant::now();
+                }
+            })
+        })
+    }
+
+    fn remove_tree_inner(
+        &self,
+        rel_path: &str,
+        is_open: impl Fn(u64) -> bool,
+        mut progress: impl FnMut(RemovePhase, usize, usize),
+    ) -> crate::Result<RemoveSummary> {
         let trimmed = rel_path.trim();
         let bytes = trimmed.as_bytes();
         let looks_like_os = matches!(bytes.first(), Some(b'/') | Some(b'\\'))
@@ -3662,6 +3695,7 @@ impl DedupWorkspaceBackend {
             manifest: Vec<u8>,
         }
 
+        progress(RemovePhase::Scan, 0, 0);
         let mut nodes: Vec<NodeToDelete> = Vec::new();
         if target_kind == KIND_DIR {
             let mut stmt = tx.prepare(
@@ -3688,6 +3722,7 @@ impl DedupWorkspaceBackend {
             })?;
             for row in rows {
                 nodes.push(row?);
+                progress(RemovePhase::Scan, nodes.len(), 0);
             }
         } else {
             let (size, storage_mode, manifest): (i64, i64, Vec<u8>) = tx.query_row(
@@ -3704,6 +3739,7 @@ impl DedupWorkspaceBackend {
             });
         }
 
+        progress(RemovePhase::Scan, nodes.len(), nodes.len());
         let open_count = nodes.iter().filter(|n| is_open(n.inode_id)).count();
         if open_count > 0 {
             return Err(Error::Other(format!(
@@ -3713,16 +3749,19 @@ impl DedupWorkspaceBackend {
 
         let dir_inodes: Vec<_> = nodes.iter().filter(|n| n.kind == KIND_DIR)
             .map(|n| n.inode_id).collect();
+        progress(RemovePhase::Directories, 0, dir_inodes.len() + 1);
         tx.execute(
             "DELETE FROM dentries WHERE ws_id = ?1 AND parent_id = ?2 AND folded_name = ?3",
             params![self.ws_id as i64, parent_id as i64, target_folded.as_slice()],
         )?;
+        progress(RemovePhase::Directories, 1, dir_inodes.len() + 1);
 
         {
             let mut del_dentry_stmt =
                 tx.prepare_cached("DELETE FROM dentries WHERE ws_id = ?1 AND parent_id = ?2")?;
-            for &dir_id in &dir_inodes {
+            for (index, &dir_id) in dir_inodes.iter().enumerate() {
                 del_dentry_stmt.execute(params![self.ws_id as i64, dir_id as i64])?;
+                progress(RemovePhase::Directories, index + 2, dir_inodes.len() + 1);
             }
         }
 
@@ -3732,7 +3771,8 @@ impl DedupWorkspaceBackend {
         let mut overlay_inodes: Vec<u64> = Vec::new();
         let mut all_inodes: Vec<u64> = Vec::with_capacity(nodes.len());
 
-        for n in &nodes {
+        progress(RemovePhase::References, 0, nodes.len());
+        for (index, n) in nodes.iter().enumerate() {
             if n.kind == KIND_DIR {
                 summary.dirs += 1;
                 all_inodes.push(n.inode_id);
@@ -3741,6 +3781,7 @@ impl DedupWorkspaceBackend {
                 summary.bytes = summary.bytes.saturating_add(n.size);
                 if self.store.link_format && (!seen.insert(n.inode_id)
                     || crate::links::linked(&tx, self.ws_id, n.inode_id)?) {
+                    progress(RemovePhase::References, index + 1, nodes.len());
                     continue;
                 }
                 all_inodes.push(n.inode_id);
@@ -3757,21 +3798,26 @@ impl DedupWorkspaceBackend {
                     }
                 }
             }
+            progress(RemovePhase::References, index + 1, nodes.len());
         }
 
         let mut deleted_chunks: Vec<i64> = Vec::new();
-        for (hash, dec) in &chunk_decs {
+        progress(RemovePhase::Chunks, 0, chunk_decs.len());
+        for (index, (hash, dec)) in chunk_decs.iter().enumerate() {
             if let Some(id) = decrement_chunk_refs(&tx, hash, *dec)? {
                 deleted_chunks.push(id);
             }
+            progress(RemovePhase::Chunks, index + 1, chunk_decs.len());
         }
         summary.released_chunks = deleted_chunks.len() as u64;
 
         {
             let mut del_inode_stmt =
                 tx.prepare_cached("DELETE FROM inodes WHERE ws_id = ?1 AND inode_id = ?2")?;
-            for &inode_id in &all_inodes {
+            progress(RemovePhase::Inodes, 0, all_inodes.len());
+            for (index, &inode_id) in all_inodes.iter().enumerate() {
                 del_inode_stmt.execute(params![self.ws_id as i64, inode_id as i64])?;
+                progress(RemovePhase::Inodes, index + 1, all_inodes.len());
             }
         }
 
@@ -3781,25 +3827,45 @@ impl DedupWorkspaceBackend {
             params![ts, self.ws_id as i64, parent_id as i64],
         )?;
 
+        progress(RemovePhase::Commit, 0, 0);
         tx.commit()?;
         drop(conn);
 
+        let cleanup = dir_inodes.len() + all_inodes.len() + overlay_inodes.len();
+        progress(RemovePhase::Cleanup, 0, cleanup);
         self.touch_dir_cache(parent_id, ts);
         self.store.invalidate_chunk_locs(&deleted_chunks);
         self.invalidate_dentry(parent_id, &target_folded);
-        for &dir_id in &dir_inodes {
+        for (index, &dir_id) in dir_inodes.iter().enumerate() {
             self.evict_dir_cache(dir_id);
+            progress(RemovePhase::Cleanup, index + 1, cleanup);
         }
-        for &inode_id in &all_inodes {
+        for (index, &inode_id) in all_inodes.iter().enumerate() {
             self.clear_dirty(inode_id);
             self.store.invalidate_inode(self.ws_id, inode_id);
+            progress(RemovePhase::Cleanup, dir_inodes.len() + index + 1, cleanup);
         }
-        for inode_id in overlay_inodes {
+        for (index, inode_id) in overlay_inodes.into_iter().enumerate() {
             let _ = self.store.overlay().remove_file(self.ws_id, inode_id);
+            progress(RemovePhase::Cleanup, dir_inodes.len() + all_inodes.len() + index + 1, cleanup);
         }
 
         Ok(summary)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovePhase {
+    Scan, Directories, References, Chunks, Inodes, Commit, Cleanup, Legacy,
+}
+
+/// Each phase counts its own work. Zero total means no denominator is available.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct RemoveProgress {
+    pub phase: RemovePhase,
+    pub done: usize,
+    pub total: usize,
 }
 
 /// Summary of one store-internal recursive remove (`remove_tree`).

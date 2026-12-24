@@ -699,14 +699,18 @@ pub async fn delete_store_path(
     state: State<'_, AppState>,
     store_id: String,
     rel_path: String,
+    on_progress: Channel<fs_dedup::backend::RemoveProgress>,
 ) -> Result<DeleteResult, String> {
     let entry = state.get_store(&store_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let t0 = Instant::now();
         let target = rel_path.trim();
+        let report = move |p| {
+            let _ = on_progress.send(p);
+        };
         if let Some(m) = find_active_mount_for_entry(&entry) {
-            let summary_text =
-                fs_dedup::live_rm(&m.pipe_name, target).map_err(|e| e.to_string())?;
+            let summary_text = fs_dedup::mount::live_rm_with_progress(&m.pipe_name, target, report)
+                .map_err(|e| e.to_string())?;
             return Ok(DeleteResult {
                 mode: "live".to_owned(),
                 elapsed_secs: t0.elapsed().as_secs_f64(),
@@ -718,7 +722,7 @@ pub async fn delete_store_path(
         let backend =
             DedupWorkspaceBackend::open(store, &entry.active_workspace).map_err(|e| e.to_string())?;
         let s = backend
-            .remove_tree(target, |_| false)
+            .remove_tree_with_progress(target, |_| false, report)
             .map_err(|e| e.to_string())?;
         let summary_text = format!(
             "files={} dirs={} bytes={} overlay_bytes={} released_chunks={}",

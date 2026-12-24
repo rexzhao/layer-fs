@@ -1,21 +1,62 @@
-import type { CopyProgress, StoreDirEntry, SubtreeSummary, VcsInfo } from "./types";
+import type { CopyProgress, DeleteProgress, StoreDirEntry, SubtreeSummary, VcsInfo } from "./types";
 
-// The source can change after the preview. Only a successful command confirms completion.
 export function copyMeters(summary: SubtreeSummary | null, progress: CopyProgress) {
-  function meter(done: number, estimate?: number) {
-    const total = estimate && done <= estimate ? estimate : null;
-    const percent = total ? Math.min(99, Math.floor(100 * done / total)) : null;
-    return { done, total, percent };
-  }
   // Older services send only the file count. Never compare that to a node total.
-  const nodes = progress.dirs == null
-    ? meter(progress.files, summary?.files)
-    : meter(progress.files + progress.dirs,
-        summary ? summary.files + summary.dirs + Number(summary.root_is_dir) : undefined);
-  const overlay = summary?.overlay_bytes || progress.overlay_bytes
-    ? meter(progress.overlay_bytes, summary?.overlay_bytes)
+  const done = progress.files + (progress.dirs ?? 0);
+  const estimate = progress.dirs == null ? summary?.files
+    : summary && summary.files + summary.dirs + Number(summary.root_is_dir);
+  const total = estimate && done <= estimate ? estimate : null;
+  // Only the command result confirms completion.
+  const percent = total ? Math.min(99, Math.floor(100 * done / total)) : null;
+  const bytes = progress.overlay_bytes;
+  const expected = summary?.overlay_bytes;
+  const overlay = expected || bytes
+    ? { done: bytes, total: expected && bytes <= expected ? expected : null }
     : null;
-  return { nodes, overlay };
+  return { nodes: { done, total, percent }, overlay };
+}
+
+const deleteStages = {
+  scan: ["1/7 扫描节点并检查占用", "节点"],
+  directories: ["2/7 清理目录项", "批"],
+  references: ["3/7 统计数据块引用", "节点"],
+  chunks: ["4/7 更新数据块引用", "块"],
+  inodes: ["5/7 删除节点记录", "节点"],
+  commit: ["6/7 提交删除事务", null],
+  cleanup: ["7/7 清理缓存和 Overlay", "项"],
+  legacy: ["正在删除，旧版挂载服务不提供实时进度", null],
+} as const;
+
+export function deleteMeter(summary: SubtreeSummary | null, progress: DeleteProgress | null) {
+  if (!progress) return { label: "正在准备删除…", unit: null, meter: null };
+  const { phase, done } = progress;
+  const [label, unit] = deleteStages[phase];
+  const estimate = progress.total || (phase === "scan" && summary
+    ? summary.files + summary.dirs + Number(summary.root_is_dir) : 0);
+  const total = estimate && done <= estimate ? estimate : null;
+  const percent = total ? Math.floor(100 * done / total) : null;
+  return { label, unit, meter: unit ? { done, total, percent } : null };
+}
+
+export function remainingSeconds(done: number, total: number | null, rate: number) {
+  return total && done < total && rate > 0 ? Math.ceil((total - done) / rate) : null;
+}
+
+// Keep sampling through idle intervals so a stalled operation drops to zero.
+export function operationSpeedometer() {
+  const samples = [{ elapsed: 0, done: 0 }];
+  return (elapsed: number, done: number) => {
+    samples.push({ elapsed, done });
+    while (samples[1].elapsed <= elapsed - 5) samples.shift();
+    const first = samples[0];
+    return elapsed > first.elapsed ? (done - first.done) / (elapsed - first.elapsed) : 0;
+  };
+}
+
+export function formatDuration(seconds: number) {
+  const whole = Math.floor(seconds);
+  return [Math.floor(whole / 3600), Math.floor(whole / 60) % 60, whole % 60]
+    .map(n => String(n).padStart(2, "0")).join(":");
 }
 
 export function renameSelectionEnd(entry: Pick<StoreDirEntry, "name" | "is_dir">) {

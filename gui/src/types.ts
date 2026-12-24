@@ -209,6 +209,12 @@ export interface CopyResult {
   vcs: VcsInfo | null;
 }
 
+export interface DeleteProgress {
+  phase: "scan" | "directories" | "references" | "chunks" | "inodes" | "commit" | "cleanup" | "legacy";
+  done: number;
+  total: number;
+}
+
 export interface DeleteResult {
   mode: "live" | "offline" | string;
   elapsedSecs: number;

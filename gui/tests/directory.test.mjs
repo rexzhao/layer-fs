@@ -1,19 +1,67 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { copyMeters, renameSelectionEnd, filterEntries, probeBranches, probePaths, rowHeight, visibleRange } from "../src/directory.ts";
+import { formatDuration, copyMeters, deleteMeter, remainingSeconds, operationSpeedometer, renameSelectionEnd, filterEntries, probeBranches, probePaths, rowHeight, visibleRange } from "../src/directory.ts";
 
-test("node and overlay progress advance independently and wait for commit", () => {
+test("only nodes drive progress and wait for commit", () => {
   const mixed = { files: 90, dirs: 9, root_is_dir: true, overlay_bytes: 1024 };
   const current = { files: 23, dirs: 2, overlay_bytes: 512 };
-  const bars = copyMeters(mixed, current);
-  assert.deepEqual(bars.nodes, { done: 25, total: 100, percent: 25 });
-  assert.equal(bars.overlay.percent, 50);
+  const meters = copyMeters(mixed, current);
+  assert.deepEqual(meters.nodes, { done: 25, total: 100, percent: 25 });
+  assert.deepEqual(meters.overlay, { done: 512, total: 1024 });
   const end = copyMeters(mixed, { files: 90, dirs: 10, overlay_bytes: 1024 });
   assert.equal(end.nodes.percent, 99);
-  assert.equal(end.overlay.percent, 99);
+  assert.equal(end.overlay.done, 1024);
   assert.equal(copyMeters(null, current).nodes.total, null);
-  assert.equal(copyMeters(mixed, { ...current, overlay_bytes: 1025 }).overlay.percent, null);
+  assert.deepEqual(copyMeters(mixed, { ...current, overlay_bytes: 1025 }).overlay, { done: 1025, total: null });
   assert.equal(copyMeters(mixed, { ...current, files: 99 }).nodes.percent, null);
+});
+
+test("overlay can reach its byte estimate while node counts keep advancing", () => {
+  const big = 384 * 1024 * 1024;
+  const summary = { files: 10003, dirs: 100, root_is_dir: true, overlay_bytes: big };
+  const progress = { files: 2000, dirs: 21, overlay_bytes: big };
+  const first = copyMeters(summary, progress);
+  const later = copyMeters(summary, { ...progress, files: 9000 });
+  assert.ok(first.nodes.percent < later.nodes.percent);
+  assert.deepEqual(first.overlay, { done: big, total: big });
+  assert.deepEqual(later.overlay, first.overlay);
+  const pending = copyMeters({ ...summary, overlay_bytes: big + 4 }, progress);
+  assert.equal(pending.overlay.total - pending.overlay.done, 4);
+});
+
+test("copy rate follows recent node counts, including idle seconds", () => {
+  const rate = operationSpeedometer();
+  assert.equal(rate(1, 100), 100);
+  assert.equal(rate(3, 120), 40);
+  assert.equal(rate(6, 150), 10);
+  assert.equal(rate(11, 150), 0);
+  assert.equal(operationSpeedometer()(1.5, 30), 20);
+  assert.equal(formatDuration(3661.9), "01:01:01");
+  assert.equal(formatDuration(0), "00:00:00");
+});
+
+test("ETA rounds up and hides missing or stale estimates", () => {
+  assert.equal(remainingSeconds(25, 100, 10), 8);
+  assert.equal(remainingSeconds(25, null, 10), null);
+  assert.equal(remainingSeconds(25, 100, 0), null);
+  assert.equal(remainingSeconds(100, 100, 10), null);
+  assert.equal(remainingSeconds(101, 100, 10), null);
+});
+
+test("delete counts only the current phase and never invents legacy progress", () => {
+  const summary = { files: 90, dirs: 9, root_is_dir: true };
+  const scan = { phase: "scan", done: 25, total: 0 };
+  assert.equal(deleteMeter(summary, null).meter, null);
+  assert.equal(deleteMeter(summary, scan).meter.percent, 25);
+  assert.equal(deleteMeter(null, scan).meter.percent, null);
+  assert.equal(deleteMeter(summary, { ...scan, done: 101 }).meter.percent, null);
+  assert.equal(deleteMeter(summary, { ...scan, total: 50 }).meter.percent, 50);
+  const chunks = deleteMeter(summary, { phase: "chunks", done: 1, total: 4 });
+  assert.equal(chunks.unit, "块");
+  assert.deepEqual(chunks.meter, { done: 1, total: 4, percent: 25 });
+  for (const phase of ["commit", "legacy"]) {
+    assert.equal(deleteMeter(summary, { phase, done: 0, total: 0 }).meter, null);
+  }
 });
 
 test("count directory nodes, single files and old file-only daemons correctly", () => {

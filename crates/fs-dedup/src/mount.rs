@@ -1,7 +1,7 @@
 //! Live Windows WinFsp mount with background periodic cold-file deduplication and
 //! clean remote `umount [--force]` / `dedup` control via Windows named pipe.
 
-use crate::backend::DedupWorkspaceBackend;
+use crate::backend::{DedupWorkspaceBackend, RemoveProgress};
 use crate::copy::CopyProgress;
 use crate::resident::{MetaMode, ResidentStats};
 use crate::error::{Error, Result};
@@ -664,6 +664,11 @@ pub fn live_cp_with_progress(
 pub fn live_rm(pipe_name: &str, rel_path: &str) -> Result<String> {
     let request = format!("rm\t{rel_path}");
     let reply = win_pipe::send_command(pipe_name, &request)?;
+    rm_result(&reply)
+}
+
+#[cfg(windows)]
+fn rm_result(reply: &str) -> Result<String> {
     if let Some(err) = reply.strip_prefix("ERR ") {
         return Err(Error::Other(err.trim().to_owned()));
     }
@@ -677,6 +682,32 @@ pub fn live_rm(pipe_name: &str, rel_path: &str) -> Result<String> {
 #[cfg(not(windows))]
 pub fn live_rm(_pipe_name: &str, _rel_path: &str) -> Result<String> {
     Err(Error::Other("mount control pipe is Windows-only".into()))
+}
+
+#[cfg(windows)]
+pub fn live_rm_with_progress(
+    pipe_name: &str,
+    rel_path: &str,
+    mut report: impl FnMut(RemoveProgress),
+) -> Result<String> {
+    if rel_path.contains(['\r', '\n']) {
+        return Err(Error::InvalidInput("invalid remove path".into()));
+    }
+    let request = format!("rm-progress\t{rel_path}");
+    if let Some(result) = win_pipe::send_remove(pipe_name, &request, &mut report)? {
+        return Ok(result);
+    }
+    report(RemoveProgress { phase: crate::backend::RemovePhase::Legacy, done: 0, total: 0 });
+    live_rm(pipe_name, rel_path)
+}
+
+#[cfg(not(windows))]
+pub fn live_rm_with_progress(
+    pipe_name: &str,
+    rel_path: &str,
+    _report: impl FnMut(RemoveProgress),
+) -> Result<String> {
+    live_rm(pipe_name, rel_path)
 }
 
 fn volume_info(total_size: u64) -> VolumeInfo {
@@ -1872,22 +1903,29 @@ pub(crate) mod win_pipe {
                 continue;
             }
 
-            if let Some(rel) = cmd.strip_prefix("rm\t") {
+            let reporting = cmd.strip_prefix("rm-progress\t");
+            if let Some(rel) = reporting.or_else(|| cmd.strip_prefix("rm\t")) {
                 let rel_owned = rel.to_owned();
+                let with_progress = reporting.is_some();
                 let c_adapter = Arc::clone(adapter);
                 let c_backend = rm_backend.clone();
                 let c_lock = Arc::clone(&cp_lock);
                 cp_handles.push(std::thread::spawn(move || {
                     let _guard = c_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let response = match c_backend {
-                        Some(ref b) => match b.remove_tree(&rel_owned, |inode| c_adapter.has_open_handles(inode)) {
-                            Ok(s) => format!(
-                                "OK files={} dirs={} bytes={} overlay_bytes={} released_chunks={}\n",
-                                s.files, s.dirs, s.bytes, s.overlay_bytes, s.released_chunks
-                            ),
-                            Err(e) => format!("ERR {e}\n"),
-                        },
-                        None => "ERR fast rm is not supported by this mount backend\n".to_owned(),
+                    let is_open = |inode| c_adapter.has_open_handles(inode);
+                    let result = match c_backend {
+                        Some(ref b) if with_progress => b.remove_tree_with_progress(&rel_owned, is_open, |p| {
+                            let _ = writeln!(pipe_file, "remove {}", serde_json::json!(p));
+                        }),
+                        Some(ref b) => b.remove_tree(&rel_owned, is_open),
+                        None => return reply_and_disconnect(&mut pipe_file, "ERR fast rm is not supported by this mount backend\n"),
+                    };
+                    let response = match result {
+                        Ok(s) => format!(
+                            "OK files={} dirs={} bytes={} overlay_bytes={} released_chunks={}\n",
+                            s.files, s.dirs, s.bytes, s.overlay_bytes, s.released_chunks
+                        ),
+                        Err(e) => format!("ERR {e}\n"),
                     };
                     reply_and_disconnect(&mut pipe_file, &response);
                 }));
@@ -2075,6 +2113,43 @@ pub(crate) mod win_pipe {
                     }
                 },
             }
+        }
+    }
+
+    pub(super) fn send_remove(
+        pipe_name: &str,
+        request: &str,
+        report: impl FnMut(RemoveProgress),
+    ) -> Result<Option<String>> {
+        let mut pipe = open_pipe(pipe_name, PIPE_NOT_FOUND_RETRY)?;
+        writeln!(pipe, "{request}")?;
+        read_remove(BufReader::new(pipe), request, report)
+    }
+
+    fn read_remove(
+        mut reader: impl BufRead,
+        request: &str,
+        mut report: impl FnMut(RemoveProgress),
+    ) -> Result<Option<String>> {
+        let mut started = false;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            if !line.ends_with('\n') {
+                return Err(Error::Other("incomplete remove reply".into()));
+            }
+            if let Some(data) = line.strip_prefix("remove ") {
+                started = true;
+                report(serde_json::from_str(data)
+                    .map_err(|_| Error::Other("invalid remove progress".into()))?);
+                continue;
+            }
+            // Only a legacy daemon's explicit rejection is safe to retry. A lost
+            // response may mean deletion already committed.
+            if !started && line.trim_end() == format!("ERR unknown command {request:?}") {
+                return Ok(None);
+            }
+            return rm_result(&line).map(Some);
         }
     }
 
@@ -2382,6 +2457,19 @@ pub(crate) mod win_pipe {
             assert_eq!(kept.size, 300_000);
         }
 
+        #[test]
+        fn remove_fallback_requires_explicit_rejection_before_any_progress() {
+            let req = "rm-progress\t目录/a";
+            let legacy = format!("ERR unknown command {req:?}\n");
+            let read = |s: &str| read_remove(s.as_bytes(), req, |_| {});
+            assert!(read(&legacy).unwrap().is_none());
+            let sample = "remove {\"phase\":\"commit\",\"done\":0,\"total\":0}\n";
+            for reply in ["", "OK files=2", "ERR busy\n", "remove bad\n", sample, &format!("{sample}{legacy}")] {
+                assert!(read(reply).is_err());
+            }
+            assert_eq!(read(&format!("{sample}OK files=2\n")).unwrap().unwrap(), "files=2");
+        }
+
         /// Reproduces the back-to-back `ping` -> `cp` sequence from `dedupfs cp` in a tight loop
         /// and under concurrency to verify the pipe never drops to zero instances (os error 2) or
         /// fails with busy (os error 231).
@@ -2455,6 +2543,16 @@ pub(crate) mod win_pipe {
             assert_eq!(progress.last(), Some(&CopyProgress {
                 files: 1, dirs: Some(0), overlay_bytes: 0, finalizing: true,
             }));
+
+            let mut removed = Vec::new();
+            let summary = live_rm_with_progress(&pipe_name, "reported.bin", |p| removed.push(p)).unwrap();
+            assert!(summary.contains("files=1"));
+            use crate::backend::RemovePhase;
+            assert_eq!(removed.first().unwrap().phase, RemovePhase::Scan);
+            assert!(removed.iter().any(|p| p.phase == RemovePhase::Chunks && p.done == p.total && p.total > 0));
+            assert_eq!(removed.last().unwrap().phase, RemovePhase::Cleanup);
+            assert!(live_rm_with_progress(&pipe_name, "reported.bin", |_| {}).is_err());
+            assert!(live_rm(&pipe_name, "Copy-0.bin").unwrap().contains("files=1"));
 
             // 2. Concurrent callers hitting `ping`, `status`, and `live_cp` simultaneously.
             let mut workers = Vec::new();

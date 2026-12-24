@@ -9,6 +9,7 @@ import type {
   CopyProgress,
   CopyResult,
   DedupResult,
+  DeleteProgress,
   DeleteResult,
   StoreDirEntry,
   FilterTestResult,
@@ -108,8 +109,12 @@ export const api = {
   },
   renameStorePath: (storeId: string, workspace: string, pid: number | null, entry: StoreDirEntry, newName: string) =>
     invoke<void>("rename_store_path", { storeId, workspace, pid, relPath: entry.rel_path, inode: entry.inode, newName }),
-  deleteStorePath: (storeId: string, relPath: string) =>
-    invoke<DeleteResult>("delete_store_path", { storeId, relPath }),
+  deleteStorePath: (storeId: string, relPath: string, onProgress: (p: DeleteProgress) => void) => {
+    const channel = new Channel<DeleteProgress>();
+    channel.onmessage = onProgress;
+    return invoke<DeleteResult>("delete_store_path", { storeId, relPath, onProgress: channel })
+      .finally(() => { channel.onmessage = () => {}; });
+  },
 
   listVcsBranches: (osPath: string, kind: string) =>
     invoke<string[]>("list_vcs_branches", { osPath, kind }),
