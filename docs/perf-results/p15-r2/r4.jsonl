@@ -1,0 +1,18 @@
+{"mode": "8", "round": 0, "open_fork_ms": 0.5035999999999999, "pack_read": 64.341, "read": 101.964, "write_sync": 117.813, "small_sync": 674.302, "enumerate": 44.043, "open_read": 420.583, "delete_sync": 714.345}
+{"mode": "v2", "round": 0, "pack_read": 57.64, "read": 132.485, "write_sync": 138.493, "small_sync": 987.394, "enumerate": 55.097, "open_read": 436.749, "delete_sync": 870.789}
+{"mode": "4", "round": 0, "open_fork_ms": 0.503, "pack_read": 65.53, "read": 98.123, "write_sync": 139.067, "small_sync": 729.759, "enumerate": 55.616, "open_read": 411.049, "delete_sync": 670.74}
+{"mode": "4", "round": 1, "open_fork_ms": 0.6587000000000001, "pack_read": 60.727, "read": 105.212, "write_sync": 156.447, "small_sync": 735.394, "enumerate": 47.131, "open_read": 409.132, "delete_sync": 665.419}
+{"mode": "8", "round": 1, "open_fork_ms": 0.6865, "pack_read": 63.747, "read": 99.882, "write_sync": 118.03, "small_sync": 639.148, "enumerate": 45.369, "open_read": 409.127, "delete_sync": 632.197}
+{"mode": "v2", "round": 1, "pack_read": 52.196, "read": 183.57, "write_sync": 161.313, "small_sync": 876.367, "enumerate": 54.06, "open_read": 423.069, "delete_sync": 864.482}
+{"mode": "v2", "round": 2, "pack_read": 71.719, "read": 137.174, "write_sync": 121.746, "small_sync": 993.84, "enumerate": 53.345, "open_read": 400.764, "delete_sync": 853.992}
+{"mode": "4", "round": 2, "open_fork_ms": 0.4868, "pack_read": 60.29, "read": 121.383, "write_sync": 134.16, "small_sync": 743.653, "enumerate": 67.548, "open_read": 508.456, "delete_sync": 705.746}
+{"mode": "8", "round": 2, "open_fork_ms": 0.6578, "pack_read": 60.87, "read": 113.171, "write_sync": 147.783, "small_sync": 699.907, "enumerate": 51.623, "open_read": 404.208, "delete_sync": 728.309}
+{"mode": "4", "round": 3, "open_fork_ms": 0.5035000000000001, "pack_read": 76.361, "read": 128.915, "write_sync": 123.724, "small_sync": 698.513, "enumerate": 50.551, "open_read": 370.732, "delete_sync": 704.028}
+{"mode": "v2", "round": 3, "pack_read": 69.431, "read": 132.208, "write_sync": 123.591, "small_sync": 927.726, "enumerate": 45.903, "open_read": 400.47, "delete_sync": 841.077}
+{"mode": "8", "round": 3, "open_fork_ms": 0.49200000000000005, "pack_read": 66.587, "read": 103.049, "write_sync": 130.415, "small_sync": 649.302, "enumerate": 43.114, "open_read": 361.223, "delete_sync": 646.831}
+{"mode": "v2", "round": 4, "pack_read": 59.471, "read": 158.578, "write_sync": 133.557, "small_sync": 920.774, "enumerate": 59.578, "open_read": 407.23, "delete_sync": 858.884}
+{"mode": "8", "round": 4, "open_fork_ms": 0.6313, "pack_read": 77.676, "read": 98.912, "write_sync": 112.083, "small_sync": 628.965, "enumerate": 46.977, "open_read": 373.02, "delete_sync": 668.856}
+{"mode": "4", "round": 4, "open_fork_ms": 0.5301, "pack_read": 56.897, "read": 114.05, "write_sync": 131.686, "small_sync": 657.189, "enumerate": 46.412, "open_read": 415.46, "delete_sync": 699.225}
+{"mode": "8", "round": 5, "open_fork_ms": 0.5002, "pack_read": 82.992, "read": 113.614, "write_sync": 107.256, "small_sync": 630.563, "enumerate": 45.629, "open_read": 412.181, "delete_sync": 692.641}
+{"mode": "4", "round": 5, "open_fork_ms": 0.49010000000000004, "pack_read": 58.604, "read": 91.589, "write_sync": 116.874, "small_sync": 660.798, "enumerate": 43.222, "open_read": 352.08, "delete_sync": 685.111}
+{"mode": "v2", "round": 5, "pack_read": 57.51, "read": 130.406, "write_sync": 136.101, "small_sync": 852.946, "enumerate": 53.299, "open_read": 407.573, "delete_sync": 793.29}
