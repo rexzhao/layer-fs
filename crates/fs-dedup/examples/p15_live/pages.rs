@@ -1,6 +1,30 @@
 //! Resident B+Tree with mutable private pages. The dirty set is a bounded write-back
 //! delta, not a chain of parent snapshots. Parent entries store inclusive high keys.
+use crate::files::branch;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Mutex;
+const FIRST_SCOPE: u32 = 1 << 31;
+#[derive(Default)]
+pub struct Scopes {
+    ids: HashMap<u64, u32>,
+    pub parents: Vec<u64>,
+    pub saved: usize,
+    pub offset: usize,
+}
+impl Scopes {
+    pub fn id(&mut self, p: u64) -> u32 {
+        *self.ids.entry(p).or_insert_with(|| {
+            let id = FIRST_SCOPE.checked_add(self.parents.len() as u32).unwrap();
+            self.parents.push(p);
+            id
+        })
+    }
+}
+pub fn directory(id: u64) -> [u8; 5] {
+    let mut key = [4; 5];
+    key[1..].copy_from_slice(&(id as u32).to_be_bytes());
+    key
+}
 pub type Row = (Vec<u8>, Vec<u8>);
 pub fn number(b: &[u8]) -> u64 {
     u64::from_be_bytes(b.try_into().unwrap())
@@ -32,7 +56,7 @@ impl Page {
     pub fn children(&self) -> impl Iterator<Item = u64> + '_ {
         self.rows
             .iter()
-            .take(if self.level == 0 { 0 } else { self.rows.len() })
+            .filter(|(k, _)| self.level != 0 || (k.len() == 5 && k[0] == 4))
             .map(|r| number(&r.1))
     }
     fn max(&self) -> Vec<u8> {
@@ -50,6 +74,12 @@ pub struct Head {
 
 #[derive(Default)]
 pub struct Tree {
+    pub refs: HashMap<u64, usize>,
+    pub retired: Vec<u64>,
+    pub staged: crate::blocks::Blocks,
+    pub flying: crate::blocks::Blocks,
+    pub payloads: std::sync::Arc<crate::blocks::Payloads>,
+    pub scopes: Mutex<Scopes>,
     pub base: Option<std::sync::Arc<fs_dedup::DedupWorkspaceBackend>>,
     pub pages: HashMap<u64, Page>,
     pub heads: BTreeMap<u32, Head>,
@@ -73,7 +103,7 @@ impl Tree {
         t.add(b"main", h);
         t
     }
-    fn alloc(&mut self, p: Page) -> u64 {
+    pub fn alloc(&mut self, p: Page) -> u64 {
         self.last_page += 1;
         self.pages.insert(self.last_page, p);
         self.dirty.insert(self.last_page);
@@ -82,6 +112,7 @@ impl Tree {
     fn add(&mut self, name: &[u8], root: u64) -> u32 {
         assert!(!name.is_empty() && self.named(name).is_none());
         self.last_branch += 1;
+        assert!(self.last_branch < FIRST_SCOPE);
         let id = self.last_branch;
         self.heads.insert(
             id,
@@ -99,13 +130,13 @@ impl Tree {
             .find(|(_, h)| h.name.eq_ignore_ascii_case(name))
             .map(|(&id, _)| id)
     }
-    fn inc(&mut self, id: u64) {
+    pub fn inc(&mut self, id: u64) {
         let p = self.pages.get_mut(&id).unwrap();
         assert!(p.refs > 0);
         p.refs += 1;
         self.counts.insert(id);
     }
-    fn dec(&mut self, id: u64) {
+    pub fn dec(&mut self, id: u64) {
         let p = self.pages.get_mut(&id).unwrap();
         p.refs = p.refs.checked_sub(1).unwrap();
         if p.refs == 0 {
@@ -131,6 +162,9 @@ impl Tree {
                 break;
             };
             let p = self.pages.remove(&id).unwrap();
+            for slot in p.slots() {
+                self.release(slot);
+            }
             assert_eq!(p.refs, 0);
             for child in p.children() {
                 self.dec(child);
@@ -140,8 +174,79 @@ impl Tree {
         }
         n
     }
+    // One physical B+Tree per directory. Only traversed logical directories need
+    // a scope. A path of pointers, not the shared page ID, determines identity.
+    pub fn owner(&self, p: u64) -> u32 {
+        if p as u32 == 0 {
+            branch(p)
+        } else {
+            self.scopes.lock().unwrap().id(p)
+        }
+    }
+    pub fn parent_of(&self, b: u32) -> Option<u64> {
+        let i = b.checked_sub(FIRST_SCOPE)?;
+        self.scopes.lock().unwrap().parents.get(i as usize).copied()
+    }
+    fn path(&self, mut b: u32) -> (u32, smallvec::SmallVec<[u64; 8]>) {
+        let mut path = smallvec::SmallVec::new();
+        while let Some(p) = self.parent_of(b) {
+            path.push(p);
+            b = branch(p);
+        }
+        (b, path)
+    }
+    pub fn root(&self, b: u32) -> Option<u64> {
+        let (head, path) = self.path(b);
+        let mut id = self.heads.get(&head)?.root;
+        for p in path.into_iter().rev() {
+            id = number(self.lookup(id, &directory(p))?);
+        }
+        Some(id)
+    }
+    fn private_root(&mut self, b: u32) -> u64 {
+        let (head, path) = self.path(b);
+        let old = self.heads[&head].root;
+        let mut id = self.private(old);
+        if old != id {
+            self.set_root(head, id);
+        }
+        for p in path.into_iter().rev() {
+            let key = directory(p);
+            loop {
+                let page = &self.pages[&id];
+                let leaf = page.level == 0;
+                let i = page.index(&key);
+                if leaf {
+                    assert_eq!(page.rows[i].0, key);
+                }
+                let old = number(&page.rows[i].1);
+                let next = self.private(old);
+                if next != old {
+                    self.pages.get_mut(&id).unwrap().rows[i]
+                        .1
+                        .copy_from_slice(&next.to_be_bytes());
+                    self.dirty.insert(id);
+                }
+                id = next;
+                if leaf {
+                    break;
+                }
+            }
+        }
+        id
+    }
+    fn set_root(&mut self, b: u32, root: u64) {
+        if let Some(p) = self.parent_of(b) {
+            assert!(self.overwrite(branch(p), &directory(p), &root.to_be_bytes()));
+        } else {
+            self.heads.get_mut(&b).unwrap().root = root;
+            self.changed.insert(b);
+        }
+    }
     pub fn get(&self, b: u32, key: &[u8]) -> Option<&[u8]> {
-        let mut id = self.heads.get(&b)?.root;
+        self.lookup(self.root(b)?, key)
+    }
+    fn lookup(&self, mut id: u64, key: &[u8]) -> Option<&[u8]> {
         loop {
             let p = &self.pages[&id];
             let (k, v) = p.rows.get(p.index(key))?;
@@ -152,7 +257,7 @@ impl Tree {
         }
     }
     pub fn scan(&self, b: u32, prefix: &[u8], mut visit: impl FnMut(&[u8], &[u8])) {
-        self.range(self.heads[&b].root, prefix, &mut visit);
+        self.range(self.root(b).unwrap(), prefix, &mut visit);
     }
     fn range(&self, id: u64, prefix: &[u8], visit: &mut impl FnMut(&[u8], &[u8])) -> bool {
         let p = &self.pages[&id];
@@ -180,11 +285,14 @@ impl Tree {
         for child in p.children() {
             self.inc(child);
         }
+        for slot in p.slots() {
+            *self.refs.get_mut(&slot).unwrap() += 1;
+        }
         self.alloc(p)
     }
     // Replace a fixed-length value without copying keys or touching parent separators.
     pub fn overwrite(&mut self, b: u32, k: &[u8], v: &[u8]) -> bool {
-        let mut id = self.heads[&b].root;
+        let mut id = self.private_root(b);
         loop {
             let p = &self.pages[&id];
             if p.refs != 1 {
@@ -208,8 +316,8 @@ impl Tree {
         }
     }
     pub fn put(&mut self, b: u32, key: Vec<u8>, value: Option<Vec<u8>>) {
-        let old = self.heads[&b].root;
-        let mut root = self.private(old);
+        let old = self.private_root(b);
+        let mut root = old;
         let split = self.edit(root, key, value);
         if let Some(right) = split {
             let left = &self.pages[&root];
@@ -226,8 +334,7 @@ impl Tree {
             root = child;
         }
         if old != root {
-            self.heads.get_mut(&b).unwrap().root = root;
-            self.changed.insert(b);
+            self.set_root(b, root);
         }
     }
     fn edit(&mut self, id: u64, key: Vec<u8>, value: Option<Vec<u8>>) -> Option<u64> {
@@ -293,7 +400,8 @@ impl Tree {
             p.size = p.rows.iter().map(bytes).sum();
         }
         let p = self.pages.get_mut(&id).unwrap();
-        if p.size <= self.target || p.rows.len() < 2 {
+        // Leave room for the SQLite record header, key and hash in a single cell.
+        if p.size <= self.target - 128 || p.rows.len() < 2 {
             return None;
         }
         let mut left = 0;
@@ -328,6 +436,9 @@ impl Tree {
         for c in combined.children() {
             self.inc(c);
         }
+        for slot in combined.slots() {
+            *self.refs.get_mut(&slot).unwrap() += 1;
+        }
         let link = edge(combined.max(), self.alloc(combined));
         self.pages
             .get_mut(&id)
@@ -345,10 +456,14 @@ impl Tree {
         for p in self.pages.values() {
             assert!(p.rows.windows(2).all(|w| w[0].0 < w[1].0));
             assert_eq!(p.size, p.rows.iter().map(bytes).sum::<usize>());
-            for ((k, _), child) in p.rows.iter().zip(p.children()) {
-                let c = &self.pages[&child];
-                assert_eq!(c.level + 1, p.level);
-                assert_eq!(k, &c.max());
+            if p.level != 0 {
+                for ((k, _), child) in p.rows.iter().zip(p.children()) {
+                    let c = &self.pages[&child];
+                    assert_eq!(c.level + 1, p.level);
+                    assert_eq!(k, &c.max());
+                }
+            }
+            for child in p.children() {
                 *refs.entry(child).or_default() += 1;
             }
         }
@@ -357,6 +472,11 @@ impl Tree {
             assert_eq!(p.refs == 0, self.pending.contains(&id));
         }
         assert!(refs.is_empty());
+        let mut slots = HashMap::new();
+        for s in self.pages.values().flat_map(Page::slots) {
+            *slots.entry(s).or_insert(0) += 1;
+        }
+        assert_eq!(slots, self.refs);
     }
 }
 

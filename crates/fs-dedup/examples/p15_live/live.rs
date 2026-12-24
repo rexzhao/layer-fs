@@ -1,12 +1,21 @@
-use crate::{files::branch, pages::Tree};
+use crate::pages::Tree;
 use fs_semantics::disposition::{Action, Disposition};
 use fs_winfsp::ops::*;
-use std::sync::RwLock;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex, RwLock, RwLockReadGuard,
+};
+type Worker = std::thread::JoinHandle<rusqlite::Result<()>>;
+type Database = Arc<Mutex<rusqlite::Connection>>;
 
 pub struct Live {
     pub tree: RwLock<Tree>,
     listing: std::sync::Mutex<Option<(u64, DirListingUtf16)>>,
-    pub db: std::sync::Mutex<rusqlite::Connection>,
+    pub db: Database,
+    writer: Mutex<Option<Worker>>,
+    flushing: Mutex<u64>,
+    requested: AtomicU64,
+    failed: Arc<AtomicBool>,
 }
 fn resolve(t: &Tree, path: &Path<'_>) -> OpsResult<(u64, Vec<u8>, u64)> {
     let (mut parent, mut name, mut id) = (0, vec![], 0);
@@ -53,12 +62,68 @@ impl Live {
         Ok(Self {
             tree: RwLock::new(tree),
             listing: Default::default(),
-            db: std::sync::Mutex::new(db),
+            db: Arc::new(Mutex::new(db)),
+            writer: Default::default(),
+            flushing: Default::default(),
+            requested: Default::default(),
+            failed: Default::default(),
         })
     }
+    fn healthy(&self) -> OpsResult<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(OpsError::Other("commit failed, reopen required".into()));
+        }
+        Ok(())
+    }
+    fn view(&self) -> OpsResult<RwLockReadGuard<'_, Tree>> {
+        let t = self.tree.read().unwrap();
+        self.healthy()?;
+        Ok(t)
+    }
+    fn wait(&self) -> OpsResult<std::sync::MutexGuard<'_, Option<Worker>>> {
+        let mut slot = self.writer.lock().unwrap();
+        if let Some(job) = slot.take() {
+            match job.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(OpsError::Other(e.to_string())),
+                Err(_) => {
+                    self.failed.store(true, Ordering::Release);
+                    return Err(OpsError::Other("writer stopped".into()));
+                }
+            }
+        }
+        self.healthy()?;
+        Ok(slot)
+    }
+    fn commit(db: &Database, t: &mut Tree, failed: &AtomicBool) -> rusqlite::Result<()> {
+        let result = crate::disk::save(&mut db.lock().unwrap(), t);
+        if result.is_err() {
+            failed.store(true, Ordering::Release);
+        }
+        result
+    }
     pub fn persist(&self, t: &mut Tree) -> OpsResult<()> {
-        crate::disk::save(&mut self.db.lock().unwrap(), t)
-            .map_err(|e| OpsError::Other(e.to_string()))
+        let _slot = self.wait()?;
+        t.flying.clear();
+        Self::commit(&self.db, t, &self.failed).map_err(|e| OpsError::Other(e.to_string()))
+    }
+    fn schedule(&self, t: &mut Tree) -> OpsResult<()> {
+        let mut slot = self.wait()?;
+        let mut batch = crate::disk::detach(t);
+        let (db, failed) = (self.db.clone(), self.failed.clone());
+        *slot = Some(std::thread::spawn(move || {
+            Self::commit(&db, &mut batch, &failed)
+        }));
+        Ok(())
+    }
+    pub fn clone_subtree(&self) -> OpsResult<()> {
+        let mut t = self.tree.write().unwrap();
+        self.healthy()?;
+        let src = resolve(&t, &Path::new(b"/main/assets"))?.2;
+        let dest = resolve(&t, &Path::new(b"/main/snapshots"))?.2;
+        self.listing.lock().unwrap().take();
+        t.clone_dir(src, dest, b"snapshot")?;
+        self.persist(&mut t)
     }
     pub fn fork(&self, src: u32, name: &[u8]) -> OpsResult<u32> {
         let mut t = self.tree.write().unwrap();
@@ -76,12 +141,17 @@ impl Live {
         }
         Ok(b)
     }
-    // Only for quiescent, single-client experiments, never invoked by normal file operations.
-    pub fn retire_copy(&self) -> OpsResult<()> {
+    // The caller holds the adapter's admission guard through publication.
+    pub fn retire_copy(&self, subtree: bool) -> OpsResult<()> {
         let mut t = self.tree.write().unwrap();
-        let b = t.named(b"copy").ok_or(OpsError::NotFound)?;
         self.listing.lock().unwrap().take();
-        t.unlink(b);
+        if subtree {
+            let (p, name, id) = resolve(&t, &Path::new(b"/main/snapshots/snapshot"))?;
+            t.remove(p, &name, id, true)?;
+        } else {
+            let b = t.named(b"copy").ok_or(OpsError::NotFound)?;
+            t.unlink(b);
+        }
         self.persist(&mut t)
     }
     pub fn gc_batch(&self) -> OpsResult<usize> {
@@ -92,13 +162,21 @@ impl Live {
     }
     fn update<R>(&self, op: impl FnOnce(&mut Tree) -> OpsResult<R>) -> OpsResult<R> {
         let mut t = self.tree.write().unwrap();
+        self.healthy()?;
         self.listing.lock().unwrap().take();
         let result = op(&mut t)?;
         t.collect(8);
-        if t.dirty.len() + t.counts.len() >= 2048 {
-            self.persist(&mut t)?;
+        if t.dirty.len() + t.counts.len() >= 2048 || t.staged.len() >= crate::blocks::WATERMARK {
+            self.schedule(&mut t)?;
         }
         Ok(result)
+    }
+}
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Some(worker) = self.writer.get_mut().unwrap().take() {
+            let _ = worker.join();
+        }
     }
 }
 impl WorkspaceOps for Live {
@@ -117,7 +195,7 @@ impl WorkspaceOps for Live {
             _ => Ok(()),
         };
         if d == Disposition::Open {
-            let t = self.tree.read().unwrap();
+            let t = self.view()?;
             let (p, name, id) = resolve(&t, path)?;
             let n = t.info(id)?;
             check(&n)?;
@@ -153,11 +231,11 @@ impl WorkspaceOps for Live {
         })
     }
     fn lookup_info(&self, path: &Path<'_>) -> OpsResult<NodeInfo> {
-        let t = self.tree.read().unwrap();
+        let t = self.view()?;
         t.info(resolve(&t, path)?.2)
     }
     fn lookup_child_info(&self, p: u64, name: &[u8]) -> OpsResult<(Vec<u8>, NodeInfo)> {
-        let t = self.tree.read().unwrap();
+        let t = self.view()?;
         let (id, stored) = t.child(p, name)?;
         Ok((stored, t.info(id)?))
     }
@@ -172,14 +250,14 @@ impl WorkspaceOps for Live {
             .file_id)
     }
     fn dir_binding(&self, path: &Path<'_>) -> Option<DirOutcome> {
-        let (p, name, id) = resolve(&self.tree.read().unwrap(), path).ok()?;
+        let (p, name, id) = resolve(&*self.view().ok()?, path).ok()?;
         (id != 0).then_some(DirOutcome {
             id,
             binding: (p, name),
         })
     }
     fn get_info(&self, id: u64) -> OpsResult<NodeInfo> {
-        self.tree.read().unwrap().info(id)
+        self.view()?.info(id)
     }
     fn read(&self, id: u64, offset: u64, len: usize) -> OpsResult<Vec<u8>> {
         let mut buf = vec![0; len];
@@ -188,7 +266,29 @@ impl WorkspaceOps for Live {
         Ok(buf)
     }
     fn read_into(&self, id: u64, offset: u64, dst: &mut [u8]) -> OpsResult<usize> {
-        let t = self.tree.read().unwrap();
+        let t = self.view()?;
+        // An entire private block needs neither size clipping nor a Pack read.
+        // Pin slot reuse across a cache miss, not the namespace lock.
+        if dst.len() == 4096 && offset % 4096 == 0 {
+            if let Some(edge) = t.get(
+                crate::files::branch(id),
+                &crate::files::data_key(id, offset / 4096),
+            ) {
+                if edge[8..10] == 4096u16.to_be_bytes() {
+                    let slot = crate::pages::number(&edge[..8]);
+                    if let Some(bytes) = t.staged.get(&slot).or_else(|| t.flying.get(&slot)) {
+                        dst.copy_from_slice(bytes);
+                    } else {
+                        let store = t.payloads.clone();
+                        let _pin = store.reuse.read().unwrap();
+                        let descriptor: [u8; 42] = edge.try_into().unwrap();
+                        drop(t);
+                        dst.copy_from_slice(&store.load(slot, &descriptor)?);
+                    }
+                    return Ok(4096);
+                }
+            }
+        }
         if let Some((source, file)) = t.pack_range(id, offset, dst.len()) {
             drop(t);
             let n = source.read_file(file, offset, dst)?;
@@ -226,10 +326,10 @@ impl WorkspaceOps for Live {
             .collect())
     }
     fn read_dir_with_info(&self, id: u64) -> OpsResult<Vec<(Vec<u8>, NodeInfo)>> {
-        self.tree.read().unwrap().list(id)
+        self.view()?.list(id)
     }
     fn read_dir_utf16_cached(&self, id: u64) -> OpsResult<DirListingUtf16> {
-        let tree = self.tree.read().unwrap();
+        let tree = self.view()?;
         let mut slot = self.listing.lock().unwrap();
         if let Some((cached, v)) = &*slot {
             if *cached == id {
@@ -291,11 +391,7 @@ impl WorkspaceOps for Live {
         self.update(|t| {
             let (p, old, id) = resolve(t, from)?;
             let (dest, name) = parent(t, to)?;
-            if p == 0
-                || dest == 0
-                || branch(p) != branch(dest)
-                || t.info(id)?.kind == Kind::Directory && p != dest
-            {
+            if p == 0 || p != dest {
                 return Err(OpsError::AccessDenied);
             }
             let mut replaced = None;
@@ -324,7 +420,22 @@ impl WorkspaceOps for Live {
         self.update(|t| t.remove_file(parent, name, id))
     }
     fn flush(&self) -> OpsResult<()> {
-        self.persist(&mut self.tree.write().unwrap())
+        // A flush arriving before the previous cut is covered by that commit.
+        let ticket = self.requested.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut durable = self.flushing.lock().unwrap();
+        self.healthy()?;
+        if *durable >= ticket {
+            return Ok(());
+        }
+        let mut t = self.tree.write().unwrap();
+        let _slot = self.wait()?;
+        let covered = self.requested.load(Ordering::Acquire);
+        let mut batch = crate::disk::detach(&mut t);
+        drop(t);
+        Self::commit(&self.db, &mut batch, &self.failed)
+            .map_err(|e| OpsError::Other(e.to_string()))?;
+        *durable = covered;
+        Ok(())
     }
     fn flush_file(&self, _id: u64) -> OpsResult<()> {
         self.flush()
@@ -333,6 +444,102 @@ impl WorkspaceOps for Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrent_nested_copies_flush_and_slot_reuse() {
+        use std::sync::Barrier;
+        let file = std::env::temp_dir().join(format!("p15-race-{}.db", std::process::id()));
+        let fs = Live::new(&file, 4096).unwrap();
+        fs.mkdir(&Path::new(b"/main/assets")).unwrap();
+        fs.mkdir(&Path::new(b"/main/snapshots")).unwrap();
+        let id = fs
+            .create_or_open(&Path::new(b"/main/assets/v"), Disposition::Create)
+            .unwrap()
+            .file_id;
+        fs.write(id, 0, &[0; 16384]).unwrap();
+        let start = Barrier::new(4);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 1..=64 {
+                    start.wait();
+                    for _ in 0..32 {
+                        fs.write(id, 0, &[i; 16384]).unwrap();
+                    }
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..64 {
+                    start.wait();
+                    for _ in 0..128 {
+                        let v = fs.read(id, 4096, 4096).unwrap();
+                        assert_eq!(v.len(), 4096);
+                        assert!(v.iter().all(|&x| x == v[0]));
+                    }
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..64 {
+                    start.wait();
+                    fs.flush().unwrap();
+                }
+            });
+            for _ in 0..64 {
+                start.wait();
+                fs.clone_subtree().unwrap();
+                let copy = fs
+                    .lookup_info(&Path::new(b"/main/snapshots/snapshot/v"))
+                    .unwrap()
+                    .file_id;
+                let v = fs.read(copy, 0, 16384).unwrap();
+                assert_eq!(v.len(), 16384);
+                assert!(v.iter().all(|&x| x == v[0]));
+                fs.retire_copy(true).unwrap();
+                fs.gc_batch().unwrap();
+            }
+        });
+        fs.flush().unwrap();
+        drop(fs);
+        let (c, t) = crate::disk::recover(&file).unwrap();
+        let mut buf = [0; 16384];
+        t.read_at(id, 0, &mut buf).unwrap();
+        assert_eq!(buf, [64; 16384]);
+        t.check_files();
+        drop((c, t));
+        std::fs::remove_file(file.with_extension("blocks")).unwrap();
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn reads_during_blocked_commit_and_failed_flush() {
+        let path = std::env::temp_dir().join(format!("p15-sync-{}.db", std::process::id()));
+        let fs = Live::new(&path, 8192).unwrap();
+        let id = fs
+            .create_or_open(&Path::new(b"/main/f"), Disposition::Create)
+            .unwrap()
+            .file_id;
+        let db = fs.db.lock().unwrap();
+        for i in 0..crate::blocks::WATERMARK as u64 {
+            fs.write(id, i * 4096, &[15; 4096]).unwrap();
+        }
+        assert!(fs.writer.lock().unwrap().is_some());
+        assert_eq!(fs.read(id, 0, 4).unwrap(), [15; 4]);
+        fs.write(id, 0, b"next").unwrap();
+        assert_eq!(fs.read(id, 0, 4).unwrap(), b"next");
+        drop(db);
+        fs.flush().unwrap();
+        fs.db.lock().unwrap().execute_batch("CREATE TRIGGER fail BEFORE UPDATE ON state BEGIN SELECT RAISE(ABORT,'inject');END;").unwrap();
+        fs.write(id, 0, b"fail").unwrap();
+        assert!(fs.flush().is_err());
+        assert!(fs.read(id, 0, 4).is_err());
+        assert!(fs.write(id, 0, b"more").is_err());
+        drop(fs);
+        let (c, t) = crate::disk::recover(&path).unwrap();
+        let mut v = [0; 4];
+        t.read_at(id, 0, &mut v).unwrap();
+        assert_eq!(&v, b"next");
+        drop((t, c));
+        std::fs::remove_file(path.with_extension("blocks")).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn stable_ids_and_directory_snapshot() {
         let path = std::env::temp_dir().join(format!("p15-live-{}.db", std::process::id()));
@@ -369,7 +576,9 @@ mod tests {
         drop(fs);
         let (c, t) = crate::disk::recover(&path).unwrap();
         assert_eq!(t.child(dir, b"new.txt").unwrap().0, h);
+        drop(t);
         drop(c);
+        std::fs::remove_file(path.with_extension("blocks")).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 }

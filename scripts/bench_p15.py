@@ -14,8 +14,145 @@ exe = Path(sys.argv[1]).resolve(strict=True)
 base = Path(sys.argv[2]).resolve()
 base.mkdir()
 long_pack = "--pack-check" in sys.argv[3:] or "--long" in sys.argv[3:]
+pressure_enabled = "--stress" in sys.argv or "--soak" in sys.argv
+if pressure_enabled and "--lifecycle" not in sys.argv:
+    raise ValueError("--stress requires --lifecycle")
 quick = "--quick" in sys.argv[3:] or "--pack-check" in sys.argv[3:]
 clock = time.perf_counter
+
+
+def nested(main, command):
+    import threading
+    target = main / "snapshots"
+    target.mkdir()
+    frozen = target / "snapshot"
+    probe = Path("sub", "probe")
+    source = main / "assets"
+    (source / "sub").mkdir()
+    h = source / probe
+    h.write_bytes(b"A" * 8192)
+    with h.open("r+b", buffering=0) as writer:
+        command("clone-dir")
+        assert h.stat().st_ino != (frozen / probe).stat().st_ino
+        writer.seek(4094)
+        writer.write(b"abcd")
+        assert (frozen / probe).read_bytes() == b"A" * 8192
+    with (frozen / probe).open("rb", buffering=0) as reader:
+        assert command("retire-dir") == -1
+        assert reader.read() == b"A" * 8192
+
+    def retire():
+        for _ in range(200):
+            if command("retire-dir") >= 0:
+                return
+            time.sleep(.005)
+        raise TimeoutError("open handles")
+
+    retire()
+    for _ in range(20):
+        command("clone-dir")
+        race = threading.Barrier(2, timeout=10)
+        release = threading.Event()
+        opened = []
+
+        def contender():
+            race.wait()
+            try:
+                with (frozen / probe).open("rb", buffering=0) as f:
+                    release.wait(timeout=10)
+                    f.seek(4094)
+                    opened.append(f.read(4))
+            except FileNotFoundError:
+                opened.append(None)
+
+        th = threading.Thread(target=contender)
+        th.start()
+        race.wait()
+        try:
+            latency = command("retire-dir")
+        finally:
+            release.set()
+            th.join(timeout=15)
+        assert not th.is_alive() and opened == ([b"abcd"] if latency < 0 else [None]), opened
+        if latency < 0:
+            retire()
+    command("collect")
+    assert not frozen.exists()
+    h.unlink()
+    (source / "sub").rmdir()
+
+
+def pressure(main, mode, command, result):
+    """Four random streams, unbuffered Python I/O, byte oracle and repeated flushes."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    import statistics
+
+    folder = main / "assets"
+    paths = [folder / f"stream{i}" for i in range(4)]
+    blocks = 4096
+    barrier = Barrier(4, timeout=90)
+    phase = []
+
+    def stream(i):
+        rng = random.Random(867 + i)
+        model = [rng.randbytes(4096) for _ in range(blocks)]
+        with paths[i].open("xb", buffering=0) as f:
+            for value in model:
+                assert f.write(value) == len(value)
+            os.fsync(f.fileno())
+        barrier.wait()
+        with paths[i].open("r+b", buffering=0) as f:
+            if i == 0:
+                phase.append(clock())
+            barrier.wait()
+            for n in range(blocks):
+                j = (n * 811 + i) % blocks
+                f.seek(j * 4096)
+                assert f.read(4096) == model[j]
+            barrier.wait()
+            if i == 0:
+                phase.append(clock())
+            barrier.wait()
+            flush = []
+            for n in range(262144 if "--soak" in sys.argv else 16384):
+                j = rng.randrange(blocks)
+                f.seek(j * 4096)
+                if n % 2:
+                    assert f.read(4096) == model[j]
+                else:
+                    model[j] = rng.randbytes(4096)
+                    assert f.write(model[j]) == 4096
+                if n % 512 == 511:
+                    start = clock()
+                    os.fsync(f.fileno())
+                    flush.append((clock() - start) * 1000)
+            barrier.wait()
+            if i == 0:
+                phase.append(clock())
+            barrier.wait()
+        with paths[i].open("rb", buffering=0) as f:
+            for value in model:
+                assert f.read(4096) == value
+        return flush
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        flush = sorted(v for times in pool.map(stream, range(4)) for v in times)
+    result.update(sweep_ms=round((phase[1]-phase[0])*1000, 3),
+                  mixed_ms=round((phase[2]-phase[1])*1000, 3),
+                  fsync_p50=round(statistics.median(flush), 3),
+                  fsync_p99=round(flush[(len(flush)*99 - 1)//100], 3))
+    if mode != "v2":
+        command("clone-dir")
+        for path in paths:
+            copy = main / "snapshots/snapshot" / path.name
+            assert copy.read_bytes() == path.read_bytes()
+        assert command("retire-dir") >= 0
+    for path in paths:
+        path.unlink()
+    command("flush")
+    if mode != "v2":
+        command("collect")
 
 
 def trial(mode, index):
@@ -137,6 +274,7 @@ def trial(mode, index):
         result["delete_sync"] = elapsed(start)
         assert not os.listdir(work)
         if mode != "v2" and "--lifecycle" in sys.argv:
+            nested(main, command)
             old = (mount / "copy/packed.asset").stat().st_ino
             for attempt in range(100):
                 latency = command("retire")
@@ -149,6 +287,8 @@ def trial(mode, index):
             command("collect")
             new = mount / "copy/packed.asset"
             assert new.stat().st_ino != old and new.read_bytes() == packed.read_bytes()
+        if pressure_enabled:
+            pressure(main, mode, command, result)
     finally:
         out, _ = p.communicate("quit\n", timeout=60)
         if p.returncode or "verified" not in out or os.path.lexists(mount):

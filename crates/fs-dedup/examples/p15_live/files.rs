@@ -1,6 +1,6 @@
 //! Namespace, attributes and sparse 4 KiB overlay blocks have independent key ranges.
-//! Branch ID in the high half is never recycled, even when a branch name is reused.
-use crate::pages::Tree;
+//! Directory scope in the high half is never recycled, even when a branch name is reused.
+use crate::pages::{directory, Page, Tree};
 
 use fs_winfsp::ops::{Attributes, Kind, NodeInfo, OpsError, OpsResult, Times, WorkspaceOps};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,7 +30,7 @@ fn name_key(p: u64, name: &[u8]) -> smallvec::SmallVec<[u8; 64]> {
     k.extend(name.iter().map(u8::to_ascii_uppercase));
     k
 }
-fn data_key(id: u64, index: u64) -> [u8; 13] {
+pub fn data_key(id: u64, index: u64) -> [u8; 13] {
     let mut k = [0; 13];
     k[..5].copy_from_slice(&prefix(2, id));
     k[5..].copy_from_slice(&index.to_be_bytes());
@@ -57,8 +57,9 @@ impl Tree {
         for (&b, head) in &self.heads {
             assert_eq!(self.named(&head.name), Some(b));
             let mut queue = vec![identity(b, 0)];
-            let mut seen = std::collections::HashSet::new();
             while let Some(p) = queue.pop() {
+                let b = self.owner(p);
+                let mut seen = std::collections::HashSet::new();
                 for (name, n) in self.list(p).unwrap() {
                     assert!(seen.insert(n.file_id));
                     assert_eq!(self.child(p, &name).unwrap().0, n.file_id);
@@ -66,37 +67,40 @@ impl Tree {
                         queue.push(n.file_id);
                     }
                 }
-            }
-            let mut nodes = 0;
-            self.scan(b, &[], |k, v| {
-                let id = identity(b, number(&k[1..5]));
-                match k[0] {
-                    0 => {
-                        assert_eq!(v.len(), 45);
-                        nodes += 1;
-                        assert!(seen.contains(&id));
-                    }
-                    1 => {
-                        assert_eq!(self.info(id).unwrap().kind, Kind::Directory);
-                        assert_eq!(k, &*name_key(id, &v[4..]));
-                    }
-                    2 | 3 => {
-                        let n = self.info(id).unwrap();
-                        assert_eq!(n.kind, Kind::File);
-                        if k[0] == 2 {
-                            assert!(v.len() <= BLOCK as usize);
-                            assert!(
-                                crate::pages::number(&k[5..]) * BLOCK + v.len() as u64 <= n.size
-                            );
-                        } else {
-                            assert!(matches!(v.len(), 16 | 17));
-                            assert!(crate::pages::number(&v[8..16]) <= n.size);
+                let mut nodes = 0;
+                self.scan(b, &[], |k, v| {
+                    let id = identity(b, number(&k[1..5]));
+                    match k[0] {
+                        0 => {
+                            assert_eq!(v.len(), 45);
+                            nodes += 1;
+                            assert!(seen.contains(&id));
                         }
+                        1 => {
+                            assert_eq!(id as u32, 0);
+                            assert_eq!(k, &*name_key(id, &v[4..]));
+                        }
+                        2 | 3 => {
+                            let n = self.info(id).unwrap();
+                            assert_eq!(n.kind, Kind::File);
+                            if k[0] == 2 {
+                                let v = self.block(v).unwrap();
+                                assert!(v.len() <= BLOCK as usize);
+                                assert!(
+                                    crate::pages::number(&k[5..]) * BLOCK + v.len() as u64
+                                        <= n.size
+                                );
+                            } else {
+                                assert!(matches!(v.len(), 16 | 17));
+                                assert!(crate::pages::number(&v[8..16]) <= n.size);
+                            }
+                        }
+                        4 => assert_eq!(self.info(id).unwrap().kind, Kind::Directory),
+                        _ => panic!("unknown record type"),
                     }
-                    _ => panic!("unknown record type"),
-                }
-            });
-            assert_eq!(nodes, seen.len());
+                });
+                assert_eq!(nodes, seen.len());
+            }
         }
     }
     pub fn info(&self, id: u64) -> OpsResult<NodeInfo> {
@@ -156,8 +160,8 @@ impl Tree {
             let b = self.named(name).ok_or(OpsError::NotFound)?;
             return Ok((identity(b, 0), self.heads[&b].name.clone()));
         }
-        let b = branch(p);
-        let v = self.get(b, &name_key(p, name)).ok_or(OpsError::NotFound)?;
+        let b = self.owner(p);
+        let v = self.get(b, &name_key(0, name)).ok_or(OpsError::NotFound)?;
         Ok((identity(b, number(&v[..4])), v[4..].to_vec()))
     }
     pub fn list(&self, p: u64) -> OpsResult<Vec<(Vec<u8>, NodeInfo)>> {
@@ -170,8 +174,8 @@ impl Tree {
                 out.push((h.name.clone(), self.info(identity(id, 0))?));
             }
         } else {
-            let b = branch(p);
-            self.scan(b, &prefix(1, p), |_, v| {
+            let b = self.owner(p);
+            self.scan(b, &prefix(1, 0), |_, v| {
                 let id = identity(b, number(&v[..4]));
                 out.push((v[4..].to_vec(), self.info(id).expect("dangling entry")));
             });
@@ -179,6 +183,32 @@ impl Tree {
         Ok(out)
     }
     pub fn create(&mut self, p: u64, name: &[u8], kind: Kind) -> OpsResult<NodeInfo> {
+        self.insert(p, name, kind, None)
+    }
+    pub fn clone_dir(&mut self, src: u64, p: u64, name: &[u8]) -> OpsResult<u64> {
+        let n = self.info(src)?;
+        if src as u32 == 0 || n.kind != Kind::Directory {
+            return Err(OpsError::NotADirectory);
+        }
+        let mut ancestor = Some(p);
+        while let Some(id) = ancestor {
+            if id == src {
+                return Err(OpsError::InvalidParameter);
+            }
+            ancestor = self.parent_of(branch(id));
+        }
+        let root = self.root(self.owner(src)).unwrap();
+        Ok(self
+            .insert(p, name, Kind::Directory, Some((n, root)))?
+            .file_id)
+    }
+    fn insert(
+        &mut self,
+        p: u64,
+        name: &[u8],
+        kind: Kind,
+        copy: Option<(NodeInfo, u64)>,
+    ) -> OpsResult<NodeInfo> {
         if p == 0 {
             return Err(OpsError::AccessDenied);
         }
@@ -189,22 +219,36 @@ impl Tree {
             return Err(OpsError::NameCollision);
         }
         self.last_inode = self.last_inode.checked_add(1).ok_or(OpsError::OutOfRange)?;
-        let b = branch(p);
-        let n = fresh(identity(b, self.last_inode), kind);
+        let b = self.owner(p);
+        let id = identity(b, self.last_inode);
+        let mut n = fresh(id, kind);
+        if kind == Kind::Directory {
+            let root = if let Some((old, root)) = copy {
+                n = NodeInfo { file_id: id, ..old };
+                self.inc(root);
+                root
+            } else {
+                self.alloc(Page::new(0, vec![], 1))
+            };
+            self.put(b, directory(id).to_vec(), Some(root.to_be_bytes().to_vec()));
+        }
         self.save_info(&n);
         self.link(p, name, n.file_id);
         Ok(n)
     }
     pub fn link(&mut self, p: u64, name: &[u8], id: u64) {
-        assert_eq!(branch(p), branch(id));
+        assert_eq!(self.owner(p), branch(id));
         let mut v = (id as u32).to_be_bytes().to_vec();
         v.extend(name);
-        self.put(branch(p), name_key(p, name).into_vec(), Some(v));
+        self.put(self.owner(p), name_key(0, name).into_vec(), Some(v));
     }
     pub fn unbind(&mut self, p: u64, name: &[u8]) {
-        self.put(branch(p), name_key(p, name).into_vec(), None);
+        self.put(self.owner(p), name_key(0, name).into_vec(), None);
     }
     pub fn remove_file(&mut self, p: u64, name: &[u8], id: u64) -> OpsResult<()> {
+        self.remove(p, name, id, false)
+    }
+    pub fn remove(&mut self, p: u64, name: &[u8], id: u64, recursive: bool) -> OpsResult<()> {
         if p == 0 {
             return Err(OpsError::AccessDenied);
         }
@@ -213,10 +257,16 @@ impl Tree {
         }
         let n = self.info(id)?;
         if n.kind == Kind::Directory {
-            if !self.list(id)?.is_empty() {
+            if !recursive && !self.list(id)?.is_empty() {
                 return Err(OpsError::NotEmpty);
             }
+            let root = crate::pages::number(self.get(branch(id), &directory(id)).unwrap());
+            self.put(branch(id), directory(id).to_vec(), None);
+            self.dec(root);
         } else {
+            if recursive {
+                return Err(OpsError::NotADirectory);
+            }
             self.resize(id, 0)?;
         }
         self.unbind(p, name);
@@ -295,6 +345,7 @@ impl Tree {
                 if filled < done {
                     self.read_base(id, offset + filled as u64, &mut dst[filled..done])?;
                 }
+                let block = self.block(block)?;
                 let used = take.min(block.len().saturating_sub(start));
                 if used != 0 {
                     dst[done..done + used].copy_from_slice(&block[start..start + used]);
@@ -314,22 +365,16 @@ impl Tree {
         if n.kind != Kind::File {
             return Err(OpsError::IsADirectory);
         }
+        // Keep the dirty watermark overrun bounded to one dispatcher request.
+        if src.len() > 1 << 20 {
+            return Err(OpsError::OutOfRange);
+        }
         if src.is_empty() {
             return Ok(0);
         }
         let end = offset
             .checked_add(src.len() as u64)
             .ok_or(OpsError::OutOfRange)?;
-        if src.len() == BLOCK as usize
-            && offset % BLOCK == 0
-            && self.overwrite(branch(id), &data_key(id, offset / BLOCK), src)
-        {
-            n.size = n.size.max(end);
-            n.times.written = now();
-            n.times.changed = n.times.written;
-            self.save_info(&n);
-            return Ok(src.len());
-        }
         let mut blocks = Vec::new();
         let mut done = 0;
         while done < src.len() {
@@ -344,7 +389,8 @@ impl Tree {
                 let visible = (n.size.max(end) - (pos - start as u64)).min(BLOCK) as usize;
                 let mut block = vec![0; visible];
                 if let Some(v) = self.get(branch(id), &key) {
-                    block[..v.len()].copy_from_slice(v);
+                    let v = self.block(v)?;
+                    block[..v.len()].copy_from_slice(&v);
                 } else {
                     self.read_base(id, pos - start as u64, &mut block)?;
                 }
@@ -361,7 +407,7 @@ impl Tree {
             self.put(branch(id), descriptor.to_vec(), Some(changed));
         }
         for (key, block) in blocks {
-            self.put(branch(id), key, Some(block));
+            self.put_block(branch(id), key, Some(block));
         }
         n.size = n.size.max(end);
         n.times.written = now();
@@ -376,6 +422,16 @@ impl Tree {
         }
         let b = branch(id);
         if len < n.size {
+            // Resolve the only fallible data read before changing the descriptor.
+            let mut tail = None;
+            if len % BLOCK != 0 {
+                let k = data_key(id, len / BLOCK);
+                if let Some(edge) = self.get(b, &k) {
+                    let mut v = self.block(edge)?.to_vec();
+                    v.truncate((len % BLOCK) as usize);
+                    tail = Some((k.to_vec(), v));
+                }
+            }
             let key = prefix(3, id);
             if let Some(v) = self.get(b, &key) {
                 let mut value = v.to_vec();
@@ -390,15 +446,10 @@ impl Tree {
                 }
             });
             for k in keys {
-                self.put(b, k, None);
+                self.put_block(b, k, None);
             }
-            if len % BLOCK != 0 {
-                let k = data_key(id, len / BLOCK);
-                if let Some(bytes) = self.get(b, &k) {
-                    let mut v = bytes.to_vec();
-                    v.truncate((len % BLOCK) as usize);
-                    self.put(b, k.to_vec(), Some(v));
-                }
+            if let Some((k, v)) = tail {
+                self.put_block(b, k, Some(v));
             }
         }
         n.size = len;

@@ -1,4 +1,5 @@
-//! P15-F..I isolated prototype. Every invocation creates a new disposable directory.
+//! P15-F..J isolated prototype. Every invocation creates a new disposable directory.
+mod blocks;
 mod disk;
 mod files;
 #[allow(dead_code)]
@@ -104,15 +105,25 @@ fn mount(dir: &Path, mode: &str) -> Result {
                 let start = Instant::now();
                 match cmd.as_str() {
                     "quit" => break,
-                    "retire" if live.is_some() => {
-                        if mounted.open_handles() != 0 {
+                    "clone-dir" if live.is_some() => live
+                        .as_ref()
+                        .unwrap()
+                        .clone_subtree()
+                        .map_err(|e| format!("{e:?}"))?,
+                    "retire" | "retire-dir" if live.is_some() => {
+                        use fs_winfsp::admission::{Quiesce, QuiesceKind};
+                        let adapter = mounted.adapter();
+                        let admission = adapter
+                            .quiesce(QuiesceKind::Restore, std::time::Duration::from_secs(1));
+                        if !matches!(admission, Quiesce::Quiesced(_)) || mounted.open_handles() != 0
+                        {
                             println!("-1");
                             io::stdout().flush().unwrap();
                             continue;
                         }
                         live.as_ref()
                             .unwrap()
-                            .retire_copy()
+                            .retire_copy(cmd == "retire-dir")
                             .map_err(|e| format!("{e:?}"))?;
                     }
                     "collect" if live.is_some() => {
@@ -166,6 +177,7 @@ fn mount(dir: &Path, mode: &str) -> Result {
             "ok"
         );
         t.check_files();
+        eprintln!("cache (entries, misses) {:?}", t.payloads.stats());
     }
     {
         let root = dir.join("v2");
@@ -191,17 +203,16 @@ fn scale(dir: &Path, size: usize) -> Result {
     let api = Live::new(&path, size)?;
     let mut t = api.tree.write().unwrap();
     let start = Instant::now();
+    let root = identity(1, 0);
+    let project = t.create(root, b"project", Kind::Directory).unwrap().file_id;
+    let dest = t.create(root, b"target", Kind::Directory).unwrap().file_id;
     let mut parent = 0;
     let mut sample = 0;
     let mut touched = vec![];
     for i in 0..1_000_000 {
         if i % 48 == 0 {
             parent = t
-                .create(
-                    identity(1, 0),
-                    format!("Dir{i:07}").as_bytes(),
-                    Kind::Directory,
-                )
+                .create(project, format!("Dir{i:07}").as_bytes(), Kind::Directory)
                 .unwrap()
                 .file_id;
         }
@@ -222,7 +233,7 @@ fn scale(dir: &Path, size: usize) -> Result {
             }
             t.write_at(id, 0, &[17; 4096]).unwrap();
         }
-        if t.dirty.len() >= 128 {
+        if t.dirty.len() >= 128 || t.staged.len() >= blocks::WATERMARK {
             api.persist(&mut t).unwrap();
         }
     }
@@ -237,17 +248,15 @@ fn scale(dir: &Path, size: usize) -> Result {
     )?;
     let mut clone = Vec::new();
     let mut remove = Vec::new();
-    drop(t);
     for i in 0..100 {
-        let t = Instant::now();
-        api.fork(1, format!("b{i}").as_bytes()).unwrap();
-        clone.push(ms(t));
-    }
-    let mut t = api.tree.write().unwrap();
-    assert_eq!(t.pages.len(), pages);
-    for b in 2..=101 {
+        let name = format!("clone{i}");
         let start = Instant::now();
-        t.unlink(b);
+        let copy = t.clone_dir(project, dest, name.as_bytes()).unwrap();
+        api.persist(&mut t).unwrap();
+        clone.push(ms(start));
+        assert_eq!(t.pages.len(), pages);
+        let start = Instant::now();
+        t.remove(dest, name.as_bytes(), copy, true).unwrap();
         api.persist(&mut t).unwrap();
         remove.push(ms(start));
     }
@@ -282,16 +291,19 @@ fn scale(dir: &Path, size: usize) -> Result {
     let reopen = ms(start);
     t.check_files();
     let mut v = [0];
-    t.read_at(identity(102, sample as u32), 4095, &mut v)
-        .unwrap();
+    let mut other = identity(2, 0);
+    for name in ["project", "Dir0000000", "Asset0000000.prefab.meta"] {
+        other = t.child(other, name.as_bytes()).unwrap().0;
+    }
+    t.read_at(other, 4095, &mut v).unwrap();
     assert_eq!(v, [231]);
     t.read_at(sample, 4095, &mut v).unwrap();
     assert_eq!(v, [42]);
-    t.unlink(103);
+    t.unlink(3);
     disk::save(&mut c, &mut t)?;
     let start = Instant::now();
     t.unlink(1);
-    t.unlink(102);
+    t.unlink(2);
     disk::save(&mut c, &mut t)?;
     let last = ms(start);
     let start = Instant::now();
@@ -362,6 +374,7 @@ mod stress {
                 }
             }
             disk::save(&mut db, &mut t)?;
+            drop(t);
             drop(db);
             let (mut db, mut t) = disk::recover(&path)?;
             t.check_files();
@@ -376,10 +389,13 @@ mod stress {
             }
             t.collect(usize::MAX);
             disk::save(&mut db, &mut t)?;
+            drop(t);
             drop(db);
             let (db, t) = disk::recover(&path)?;
             assert!(t.pages.is_empty());
+            drop(t);
             drop(db);
+            fs::remove_file(path.with_extension("blocks"))?;
             fs::remove_file(path)?;
         }
         Ok(())
@@ -392,6 +408,7 @@ mod stress {
         assert_eq!(db.execute("UPDATE pages SET hash=zeroblob(32)", [])?, 1);
         drop(db);
         assert!(disk::recover(&path).is_err());
+        fs::remove_file(path.with_extension("blocks"))?;
         fs::remove_file(path)?;
         Ok(())
     }
