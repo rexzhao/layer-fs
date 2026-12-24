@@ -336,6 +336,51 @@ mod tests {
         });
     }
 
+    #[cfg(pack_mmap)]
+    #[test]
+    fn collector_releases_an_existing_mapping_before_unlink() {
+        use crate::chunker::{blake3_hash, Codec};
+        use crate::pack::{pack_path, ReadMode};
+
+        let root = std::env::temp_dir().join(format!("mapped-gc-{}", crate::meta::now_ns()));
+        let payload = [53; 4096];
+        let hash = blake3_hash(&payload);
+        let loc = {
+            let store = DedupStore::init(&root, crate::meta::StoreConfig {
+                codec: Codec::None,
+                ..Default::default()
+            }).unwrap();
+            let mut writer = store.packs.writer();
+            let loc = writer.append(&hash, Codec::None, 4096, &payload).unwrap();
+            writer.seal_active().unwrap();
+            // Fully released data and a newer high-water pack.
+            store.lock_meta().execute_batch(
+                "INSERT INTO packs VALUES(1,4160,0,4144,1);
+                 INSERT INTO packs VALUES(2,16,0,0,1);"
+            ).unwrap();
+            loc
+        };
+        {
+            let store = DedupStore::open_for_mount(&root, 16 << 20, true, true).unwrap();
+            let path = pack_path(store.packs.packs_dir(), loc.pack_id);
+            let mut gc = Collector::default();
+            let stop = AtomicBool::new(false);
+            let held = store.gc_readers.as_ref().unwrap().pin();
+            let mut out = [0; 4096];
+            store.packs.read_slice(&hash, loc, 0, &mut out, ReadMode::Stream { scan: false }).unwrap();
+            assert_eq!(out, payload);
+            assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+            gc.tick(&store, &stop).unwrap();
+            gc.tick(&store, &stop).unwrap();
+            assert!(gc.stats.deferred && path.exists());
+            drop(held);
+            gc.tick(&store, &stop).unwrap();
+            assert_eq!(gc.stats.deleted_packs, 1);
+            assert!(!path.exists());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn byte_budget_stops_before_opening_the_next_pack() {

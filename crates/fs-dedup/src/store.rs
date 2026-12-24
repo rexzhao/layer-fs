@@ -653,6 +653,12 @@ impl DedupStore {
             cache_bytes,
         )
         .with_verify_reads(config.verify_reads);
+        #[cfg(pack_mmap)]
+        let packs = if mounting && resident {
+            packs.with_sealed_reads(&conn)
+        } else {
+            packs
+        };
         let overlay = OverlayStore::new(root.join("overlay"));
         let inode_locks = (0..INODE_LOCK_STRIPES).map(|_| RwLock::new(())).collect();
         let chunk_loc_cache = (0..META_CACHE_SHARDS)

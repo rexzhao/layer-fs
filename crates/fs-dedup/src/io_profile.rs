@@ -86,6 +86,7 @@ pub(crate) fn stages() -> std::collections::BTreeMap<String, [u64; 6]> {
 }
 pub(crate) static REQUESTED_BYTES: Total = Total::new();
 pub(crate) static PACK_BYTES: Total = Total::new();
+pub(crate) static MAPPED_BYTES: Total = Total::new();
 pub(crate) static DECODED_BYTES: Total = Total::new();
 pub(crate) static DIR_CACHE_HITS: Total = Total::new();
 pub(crate) static DIR_FALLBACK: Total = Total::new();
@@ -101,6 +102,7 @@ pub(crate) fn counts() -> std::collections::BTreeMap<String, u64> {
         ),
         ("requested_bytes".to_owned(), REQUESTED_BYTES.get()),
         ("pack_bytes".to_owned(), PACK_BYTES.get()),
+        ("mapped_bytes".to_owned(), MAPPED_BYTES.get()),
         ("decoded_bytes".to_owned(), DECODED_BYTES.get()),
         ("dir_cache_hits".to_owned(), DIR_CACHE_HITS.get()),
         ("dir_fallback".to_owned(), DIR_FALLBACK.get()),

@@ -2333,10 +2333,10 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             (to_read, spans, cached.size)
         };
 
-        // Phase 2: Lock-free parallel pack reads + decompression directly into `dst`!
+        // Phase 2: parallel pack reads and decompression directly into `dst`.
         let (to_read, spans, file_size) = plan;
         let packs = self.store.packs();
-        let mode = packs.read_mode(file_id, file_size, offset, to_read);
+        let mode = packs.plan_mode(file_id, file_size, offset, to_read, &spans);
         let mut written = 0usize;
         for &(hash, loc, slice_start, slice_end) in &spans {
             let Some(chunk_len) = slice_end.checked_sub(slice_start) else {

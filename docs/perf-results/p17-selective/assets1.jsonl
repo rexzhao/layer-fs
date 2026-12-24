@@ -1,0 +1,18 @@
+{"trial": 0, "candidate": false, "profile": false, "load": 9.0, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 372.6667999999336}, {"ms": 124.91290000025401}]}
+{"trial": 0, "candidate": true, "profile": false, "load": 15.6, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 397.5414000001365}, {"ms": 124.031400000149}]}
+{"trial": 1, "candidate": true, "profile": false, "load": 13.5, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 357.39639999974315}, {"ms": 134.74420000011378}]}
+{"trial": 1, "candidate": false, "profile": false, "load": 16.0, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 421.7760999999882}, {"ms": 134.9703999999292}]}
+{"trial": 2, "candidate": false, "profile": false, "load": 16.7, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 391.0601999996288}, {"ms": 138.3042000002206}]}
+{"trial": 2, "candidate": true, "profile": false, "load": 17.7, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 493.9334000000599}, {"ms": 134.16010000037204}]}
+{"trial": 3, "candidate": true, "profile": false, "load": 18.9, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 435.73349999996935}, {"ms": 125.42100000018763}]}
+{"trial": 3, "candidate": false, "profile": false, "load": 15.4, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 415.47339999988253}, {"ms": 124.58719999995083}]}
+{"trial": 4, "candidate": false, "profile": false, "load": 16.0, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 381.858000000193}, {"ms": 127.16000000000349}]}
+{"trial": 4, "candidate": true, "profile": false, "load": 7.5, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 357.090099999823}, {"ms": 140.45320000013817}]}
+{"trial": 5, "candidate": true, "profile": false, "load": 12.8, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 381.5356000000065}, {"ms": 133.96330000023227}]}
+{"trial": 5, "candidate": false, "profile": false, "load": 18.3, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 391.802899999675}, {"ms": 132.79459999967003}]}
+{"trial": 6, "candidate": false, "profile": false, "load": 16.7, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 382.9918000001271}, {"ms": 143.87369999985822}]}
+{"trial": 6, "candidate": true, "profile": false, "load": 17.8, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 383.83429999976215}, {"ms": 130.6176000002779}]}
+{"trial": 7, "candidate": true, "profile": false, "load": 14.2, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 399.9456999999893}, {"ms": 153.82739999995465}]}
+{"trial": 7, "candidate": false, "profile": false, "load": 16.5, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 385.69090000009965}, {"ms": 112.7795000002152}]}
+{"trial": 8, "candidate": false, "profile": true, "load": 13.0, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 383.1175999998777, "pack_bytes": 86922072, "requested_bytes": 104432250}, {"ms": 124.53789999972287, "pack_bytes": 0, "requested_bytes": 104432250}]}
+{"trial": 8, "candidate": true, "profile": true, "load": 20.8, "files": 16, "size": 104432250, "packs": 3, "stored": 86922120, "rows": [{"ms": 436.59630000001926, "pack_bytes": 24045532, "requested_bytes": 104432250, "mapped_bytes": 67066168}, {"ms": 122.7469000000383, "pack_bytes": 0, "requested_bytes": 104432250, "mapped_bytes": 67066168}]}

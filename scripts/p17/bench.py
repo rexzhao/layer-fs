@@ -25,6 +25,36 @@ COPY.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_void_p,
                  ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
 
 
+def background():
+    return {p.pid: p.io_counters() for p in psutil.process_iter(["name"])
+            if (p.info["name"] or "").lower().startswith("dedupfs")}
+
+
+def read_load(before, after, seconds):
+    return [round(sum(getattr(after[k], field) - getattr(before[k], field)
+                      for k in before.keys() & after.keys()) / seconds, 1)
+            for field in ("read_count", "read_bytes", "write_bytes")]
+
+
+def wait_quiet(disk):
+    if not disk:
+        return
+    consecutive = 0
+    a, b = psutil.disk_io_counters(perdisk=True)[disk], background()
+    while consecutive < 2:
+        start = clock()
+        cpu = psutil.cpu_percent(1)
+        x, y = psutil.disk_io_counters(perdisk=True)[disk], background()
+        dt = clock() - start
+        physical = read_load({disk: a}, {disk: x}, dt)
+        other = read_load(b, y, dt)
+        quiet = (cpu < 50 and physical[0] < 1000 and physical[1] < 8*MIB
+                 and physical[2] < 16*MIB and other[0] < 500 and other[1] < 2*MIB)
+        consecutive = consecutive + 1 if quiet else 0
+        a, b = x, y
+    return dict(cpu=cpu, disk=physical, background=other)
+
+
 def check(ok, info):
     if not ok:
         raise RuntimeError(info)
@@ -57,9 +87,9 @@ def generate(src):
     return data
 
 
-def template(cli, lab, codec):
+def template(cli, lab, codec, pack_size="32M"):
     db = lab / codec
-    run(cli, "init", db, "--codec", codec, "--pack-size", "32M")
+    run(cli, "init", db, "--codec", codec, "--pack-size", pack_size)
     run(cli, "--store", db, "import", lab / "source", "--threads", "1")
     run(cli, "--store", db, "gc", "--threshold", "100")
     fsck(cli, db)
@@ -188,15 +218,19 @@ def measure(point, proc, status, data, trial, case, pool):
                    ms=elapsed * 1000, cpu_ms=used * 1000, private=post.private, rss=post.rss,
                    faults=post.num_page_faults - mem.num_page_faults,
                    **{k: after[k] - before[k] for k in ("hits", "misses", "evictions",
-                      "pack_bytes", "requested_bytes", "decoded_bytes") if k in before})
+                      "pack_bytes", "requested_bytes", "decoded_bytes", "mapped_bytes") if k in before})
         before = after
 
-def main(lab, cli, mapped, trials):
+
+def main(lab, cli, mapped, trials, selective=False):
+    modes = ("zstd", "raw", "select-zstd", "select-raw") if selective else MODES
     lab.mkdir()
     affinity = psutil.Process().cpu_affinity()
     check(len(affinity) <= 2, "set processor affinity first")
     psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
     os.environ.update(LOCALAPPDATA=str(lab / "local"), APPDATA=str(lab / "roam"))
+    disk = os.getenv("P17_QUIET_DISK")
+    wait_quiet(disk)
     data = generate(lab / "source")
     info = {codec: template(cli, lab, codec) for codec in ("none", "zstd1")}
     with (lab / "results.jsonl").open("x") as out:
@@ -204,19 +238,25 @@ def main(lab, cli, mapped, trials):
             profile = trial == trials
             os.environ["DEDUPFS_PROFILE_IO"] = str(int(profile))
             for i in (0, 1, 3, 2):
-                mode = MODES[(i + trial) % 4]
-                codec = "zstd1" if mode == "zstd" else "none"
-                cache = 256 * MIB if mode in ("zstd", "raw") else 0
+                mode = modes[(i + trial) % 4]
+                codec = "zstd1" if mode.endswith("zstd") else "none"
+                cache = 256 * MIB if selective or mode in ("zstd", "raw") else 0
                 folder = lab / f"{trial}-{mode}"
                 folder.mkdir()
                 db = folder / "store"
+                gate = wait_quiet(disk)
                 shutil.copytree(lab / codec, db, copy_function=copy)
                 while (load := psutil.cpu_percent(1)) >= 65:
                     sleep(2)
                 print(trial, mode, load, flush=True)
                 rows = []
-                with mount(mapped if mode == "mapped" else cli, folder, cache) as active:
+                candidate = mode.startswith("select-")
+                with mount(mapped if candidate or mode == "mapped" else cli, folder, cache) as active:
                     point, proc, status = active
+                    if disk:
+                        others = background()
+                        others.pop(proc.pid, None)
+                        observed = clock()
                     with ThreadPoolExecutor(8) as pool:
                         for case in (*CASES, "small"):
                             rows.extend(measure(point, proc, status, data, trial, case, pool))
@@ -224,18 +264,29 @@ def main(lab, cli, mapped, trials):
                         for offset in (123, SIZE - 7, SIZE, SIZE + 1):
                             f.seek(offset)
                             check(f.read(1234567) == data["seq"][offset:offset + 1234567], offset)
+                    if disk:
+                        gate["during"] = read_load(others, background(), clock() - observed)
                 log = (folder / "mount.log").read_text(encoding="utf8", errors="replace")
-                mapped_bytes = 0
+                mapped_bytes = None if selective and not profile else 0
+                if candidate and profile:
+                    for row in rows:
+                        if row["case"] != "seq":
+                            check(row["mapped_bytes"] == 0, row)
+                        elif mode == "select-raw":
+                            check(row["mapped_bytes"] == SIZE - MIB, row)
+                        mapped_bytes += row["mapped_bytes"]
+                    print(mode, "mapped bytes", mapped_bytes, flush=True)
                 if mode == "mapped":
                     match = re.search(r"P17 reads (\d+) bytes (\d+)", log)
                     check(match and f"P17 mapped {info[codec]['packs']}" in log, log[-500:])
                     mapped_bytes = int(match[2])
                     check(mapped_bytes >= sum(r["size"] * r["count"] for r in rows), mapped_bytes)
                 fsck(cli, db)
-                print(json.dumps(dict(trial=trial, mode=mode, profile=profile, load=load,
+                print(json.dumps(dict(trial=trial, mode=mode, profile=profile, load=load, gate=gate,
                       mapped_bytes=mapped_bytes, **info[codec], rows=rows)), file=out, flush=True)
                 shutil.rmtree(db)
 
 
 if __name__ == "__main__":
-    main(*map(lambda p: Path(p).resolve(), sys.argv[1:4]), int(sys.argv[4]))
+    check(sys.argv[5:] in ([], ["--selective"]), "expected optional --selective")
+    main(*map(lambda p: Path(p).resolve(), sys.argv[1:4]), int(sys.argv[4]), bool(sys.argv[5:]))

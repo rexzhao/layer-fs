@@ -35,7 +35,7 @@ if ($LASTEXITCODE) { throw 'VCS scan' }
 python scripts/p17/rollup.py $t "$t\census.csv"
 ```
 
-0B 从当前 HEAD 导出一次性副本，只在副本加入映射读路径。基线必须使用与 HEAD 一致的 fs-dedup 源码。挂载点在每轮新建的目录下，使用独立注册目录，命令行前台进程正常卸载，无需 GUI、管理员权限或系统缓存清空。若任一步报错，停止后检查本轮的日志。
+0B 从实验提交 `da878b9` 导出一次性副本，只在副本加入映射读路径。复测 0B 时基线也要从该版本构建。挂载点在每轮新建的目录下，使用独立注册目录，命令行前台进程正常卸载，无需 GUI、管理员权限或系统缓存清空。若任一步报错，停止后检查本轮的日志。
 
 ```powershell
 $me.ProcessorAffinity = [intptr]0x50000

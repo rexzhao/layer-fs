@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
+#[cfg(pack_mmap)]
+mod mapped;
+
 pub const PACK_MAGIC: &[u8; 8] = b"DDFSPCK1";
 pub const PACK_HEADER_BYTES: u64 = 16;
 pub const RECORD_MAGIC: u32 = 0x4348_4E4B; // "CHNK"
@@ -278,6 +281,8 @@ pub(crate) enum ReadMode {
     Normal,
     Small,
     Scan,
+    #[cfg(pack_mmap)]
+    Stream { scan: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -489,6 +494,8 @@ pub struct PackStore {
     cache_limit: AtomicUsize,
     // A collision only loses a sequential hint. Data is always keyed by content.
     read_ends: Mutex<[(u64, u64, bool); CACHE_SHARDS]>,
+    #[cfg(pack_mmap)]
+    mapped: Option<mapped::Pool>,
     verify_reads: bool,
 }
 
@@ -511,8 +518,46 @@ impl PackStore {
             cache,
             cache_limit: AtomicUsize::new(per_shard * CACHE_SHARDS),
             read_ends: Mutex::new([(0, 0, false); CACHE_SHARDS]),
+            #[cfg(pack_mmap)]
+            mapped: None,
             verify_reads: true,
         }
+    }
+
+    #[cfg(pack_mmap)]
+    pub(crate) fn with_sealed_reads(mut self, db: &rusqlite::Connection) -> Self {
+        if !self.verify_reads {
+            let target = self.writer.get_mut().unwrap().pack_target_bytes;
+            self.mapped = mapped::Pool::load(db, target).ok();
+        }
+        self
+    }
+
+    pub(crate) fn plan_mode(
+        &self,
+        id: u64,
+        size: u64,
+        offset: u64,
+        len: usize,
+        _spans: &crate::resident::ChunkSpans,
+    ) -> ReadMode {
+        let mode = self.read_mode(id, size, offset, len);
+        // Require long all-RAW streams. Short assets did not benefit, and
+        // alternating mapped faults with compressed reads regressed mixed I/O.
+        #[cfg(pack_mmap)]
+        if len >= 128 * 1024 && size >= 32 << 20 && !self.verify_reads {
+            if let Some(pool) = &self.mapped {
+                if self.cache_limit.load(Ordering::Relaxed) != 0
+                    && _spans.iter().all(|s| s.1.codec == Codec::None)
+                    && pool.adjacent(id, offset, len)
+                {
+                    return ReadMode::Stream {
+                        scan: mode == ReadMode::Scan,
+                    };
+                }
+            }
+        }
+        mode
     }
 
     pub(crate) fn read_mode(&self, id: u64, size: u64, offset: u64, len: usize) -> ReadMode {
@@ -569,9 +614,19 @@ impl PackStore {
         if let Some(bytes) = limit {
             self.cache_limit.store(bytes / CACHE_SHARDS * CACHE_SHARDS, Ordering::Relaxed);
         }
+        #[cfg(pack_mmap)]
+        if limit.unwrap_or(0) < CACHE_SHARDS {
+            if let Some(pool) = &self.mapped {
+                pool.clear();
+            }
+        }
     }
 
     pub(crate) fn trim_idle_readers(&self) {
+        #[cfg(pack_mmap)]
+        if let Some(pool) = &self.mapped {
+            pool.clear();
+        }
         let mut readers = self.readers.write().unwrap();
         let ReaderPool { handles, order } = &mut *readers;
         let mut retired = Vec::new();
@@ -612,7 +667,12 @@ impl PackStore {
     }
 
     pub(crate) fn reader_count(&self) -> usize {
-        self.readers.read().unwrap().handles.len()
+        let handles = self.readers.read().unwrap().handles.len();
+        #[cfg(pack_mmap)]
+        if let Some(pool) = &self.mapped {
+            return handles + pool.count();
+        }
+        handles
     }
 
     fn open_reader(&self, pack_id: u64) -> Result<Arc<ParallelFile>> {
@@ -671,7 +731,21 @@ impl PackStore {
         if slice_end > loc.raw_len as usize {
             return Err(Error::Corrupt("chunk slice exceeds raw length".into()));
         }
-        let scan = mode == ReadMode::Scan;
+        #[cfg(pack_mmap)]
+        if matches!(mode, ReadMode::Stream { .. }) && !self.verify_reads && loc.codec == Codec::None
+        {
+            if let Some(pool) = &self.mapped {
+                if pool.read(&self.packs_dir, hash, loc, slice_start, dst)? {
+                    io::MAPPED_BYTES.add(dst.len());
+                    return Ok(());
+                }
+            }
+        }
+        let scan = match mode {
+            #[cfg(pack_mmap)]
+            ReadMode::Stream { scan } => scan,
+            _ => mode == ReadMode::Scan,
+        };
         let partial = mode == ReadMode::Small
             && !self.verify_reads
             && loc.codec == Codec::None
@@ -1034,6 +1108,10 @@ impl PackStore {
     }
 
     pub(crate) fn unlink_pack(&self, pack_id: u64) -> std::io::Result<()> {
+        #[cfg(pack_mmap)]
+        if let Some(pool) = &self.mapped {
+            pool.evict(pack_id);
+        }
         let removed = self.readers.write().unwrap().evict(pack_id);
         drop(removed);
         fs::remove_file(pack_path(&self.packs_dir, pack_id))

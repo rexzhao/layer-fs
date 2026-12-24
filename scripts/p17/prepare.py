@@ -19,8 +19,8 @@ def prepare(work):
     work.mkdir()
     mirror = work / "src"
     archive = work / "src.tar"
-    subprocess.run(["git", "archive", "-o", archive, "HEAD", "Cargo.toml",
-                    "Cargo.lock", "crates", "upstream"], check=True)
+    subprocess.run(["git", "archive", "-o", archive, "da878b9", "Cargo.toml",
+                    "Cargo.lock", "crates", "upstream", "scripts/p17/mapped.c"], check=True)
     with tarfile.open(archive) as tar:
         tar.extractall(mirror, filter="data")
     archive.unlink()
@@ -28,7 +28,7 @@ def prepare(work):
     src = crate / "src"
     (src / "pack").mkdir(exist_ok=True)
     shutil.copyfile(Path(__file__).with_name("mapped.rs"), src / "pack/mapped.rs")
-    shutil.copyfile(Path(__file__).with_name("mapped.c"), crate / "mapped.c")
+    shutil.copyfile(mirror / "scripts/p17/mapped.c", crate / "mapped.c")
     with (crate / "Cargo.toml").open("a") as f:
         f.write('\n[build-dependencies]\ncc = "1"\n')
     (crate / "build.rs").write_text('fn main(){cc::Build::new().file("mapped.c").compile("p17");}\n')
