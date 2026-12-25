@@ -38,6 +38,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(test)]
 mod durability_tests;
+#[cfg(all(windows, feature = "bench-unity-db"))]
+mod unity;
 
 const MAX_RO_CONNS: usize = 16;
 const DENTRY_SHARDS: usize = 16;
@@ -321,6 +323,8 @@ impl DirtyInode {
 /// so foreground WinFsp mutations never contend on SQLite file write locks with background
 /// `dedup_workspace` or `checkpoint_wal`.
 pub struct DedupWorkspaceBackend {
+    #[cfg(all(windows, feature = "bench-unity-db"))]
+    unity: Option<unity::Projection>,
     resident: Option<Arc<crate::resident::LiveIndex>>,
     store: Arc<DedupStore>,
     ws_id: u64,
@@ -390,6 +394,8 @@ pub(crate) struct BackendStartup {
 
 impl DedupWorkspaceBackend {
     fn sync_payloads(&self) -> crate::Result<()> {
+        #[cfg(all(windows, feature = "bench-unity-db"))]
+        self.sync_unity(true)?;
         let overlay = self.store.overlay();
         let ids = overlay.pending_loose(self.ws_id);
         let sync = |batch: &[u64]| -> crate::Result<()> {
@@ -522,6 +528,10 @@ fn reconcile_overlay_sizes(conn: &mut Connection, store: &DedupStore, ws_id: u64
 
 impl DedupWorkspaceBackend {
     fn unlink_name(&self, parent: u64, name: &[u8], expected_id: u64, open: bool) -> OpsResult<()> {
+        #[cfg(all(windows, feature = "bench-unity-db"))]
+        if self.projected(expected_id).is_some() {
+            return Err(OpsError::AccessDenied);
+        }
         let _lock = self.store.lock_inode(self.ws_id, expected_id);
         let mut conn = self.store.lock_meta();
         let folded = fold_bytes(name);
@@ -689,6 +699,8 @@ impl DedupWorkspaceBackend {
             .map(|_| RwLock::new(DentryShardMap::default()))
             .collect();
         Ok(Self {
+            #[cfg(all(windows, feature = "bench-unity-db"))]
+            unity: None,
             store,
             ws_id,
             ws_name: ws_name.to_owned(),
@@ -737,6 +749,13 @@ impl DedupWorkspaceBackend {
     }
 
     fn read_info(&self, db: &mut DbConn<'_>, id: u64, manifest: bool) -> OpsResult<NodeInfo> {
+        #[cfg(all(windows, feature = "bench-unity-db"))]
+        if let Some(target) = self.projected(id) {
+            let row = self.load_inode_cached(db, id, false)?.ok_or(OpsError::NotFound)?;
+            let mut info = cached_to_node_info(&row);
+            target.present(&mut info)?;
+            return Ok(info);
+        }
         let _timer = io::INODE_LOOKUP.start();
         if let Some(info) = self.resident.as_ref().and_then(|r| r.info(id)) {
             return Ok(info);
@@ -1114,6 +1133,8 @@ impl DedupWorkspaceBackend {
     /// Entries remain in `dirty_inodes` until AFTER commit; any inode mutated concurrently during
     /// commit retains its newer dirty entry and stays marked dirty.
     pub(crate) fn flush_all_dirty(&self) -> OpsResult<()> {
+        #[cfg(all(windows, feature = "bench-unity-db"))]
+        self.sync_unity(false).map_err(map_err)?;
         let _timer = io::DIRTY_FLUSH.start();
         if self.dirty_count.load(Ordering::Acquire) == 0 {
             return Ok(());
@@ -1660,6 +1681,10 @@ impl DedupWorkspaceBackend {
         offset_opt: Option<u64>,
         bytes: &[u8],
     ) -> OpsResult<(u64, usize, NodeInfo)> {
+        #[cfg(all(windows, feature = "bench-unity-db"))]
+        if self.projected(file_id).is_some() {
+            return Err(OpsError::AccessDenied);
+        }
         let _lock = self.store.lock_inode(self.ws_id, file_id);
         if let Some(r) = &self.resident {
             r.invalidate(file_id);
@@ -1811,6 +1836,10 @@ impl WorkspaceOps for DedupWorkspaceBackend {
     }
 
     fn get_reparse(&self, id: u64) -> OpsResult<Option<Vec<u8>>> {
+        #[cfg(all(windows, feature = "bench-unity-db"))]
+        if let Some(target) = self.projected(id) {
+            return Ok(Some(target.link.clone()));
+        }
         let conn = self.ro_pool.get()?;
         let data = crate::reparse::load(&conn, self.ws_id, id).map_err(map_sql)?;
         if let Some(raw) = &data {
@@ -1825,6 +1854,10 @@ impl WorkspaceOps for DedupWorkspaceBackend {
     }
 
     fn change_reparse(&self, id: u64, data: &[u8], delete: bool) -> OpsResult<()> {
+        #[cfg(all(windows, feature = "bench-unity-db"))]
+        if self.projected(id).is_some() {
+            return Err(OpsError::AccessDenied);
+        }
         if id == ROOT_INODE || data.len() < 8 {
             return Err(OpsError::InvalidParameter);
         }
@@ -1989,11 +2022,25 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                     .map_err(map_sql)?;
                     drop(timer);
                     io::PARENT_TOUCH.measure(|| self.touch_dir_tx(&tx, parent_id, ts))?;
+                    // The creating handle already belongs to WinFsp. Keep all handles on
+                    // that path until the next mount rather than mixing two cache domains.
+                    #[cfg(all(windows, feature = "bench-unity-db"))]
+                    let loose = if self.unity_name(parent_id, &leaf_fold) {
+                        let path = self.store.overlay().file_path(self.ws_id, inode_id);
+                        std::fs::File::create_new(&path).map_err(|e| map_err(e.into()))?;
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(all(windows, feature = "bench-unity-db")))]
+                    let loose = false;
                     io::CREATE_COMMIT.measure(|| tx.commit()).map_err(map_sql)?;
                     self.touch_dir_cache(parent_id, ts);
-                    io::SLAB_REGISTER
-                        .measure(|| self.store.overlay().create_empty_new(self.ws_id, inode_id))
-                        .map_err(map_err)?;
+                    if !loose {
+                        io::SLAB_REGISTER
+                            .measure(|| self.store.overlay().create_empty_new(self.ws_id, inode_id))
+                            .map_err(map_err)?;
+                    }
 
                     let _timer = io::CREATE_CACHE.start();
                     self.cache_dentry_mutation(
@@ -2066,6 +2113,10 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                     let mut row = load_inode(&conn, self.ws_id, child_id)
                         .map_err(map_err)?
                         .ok_or(OpsError::NotFound)?;
+                    #[cfg(all(windows, feature = "bench-unity-db"))]
+                    if self.projected(child_id).is_some() {
+                        return Err(OpsError::AccessDenied);
+                    }
                     if row.attributes & REPARSE != 0 {
                         return Err(OpsError::AccessDenied);
                     }
@@ -2103,10 +2154,16 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                     .map_err(map_sql)?;
                     tx.commit().map_err(map_sql)?;
                     self.store.invalidate_chunk_locs(&deleted_chunks);
-                    self.store
-                        .overlay()
-                        .create_empty(self.ws_id, child_id)
-                        .map_err(map_err)?;
+                    let reset = || self.store.overlay().create_empty(self.ws_id, child_id);
+                    #[cfg(all(windows, feature = "bench-unity-db"))]
+                    let reset = || {
+                        if self.unity_name(parent_id, &leaf_fold) && row.storage_mode == STORAGE_OVERLAY {
+                            self.store.overlay().set_len(self.ws_id, child_id, 0)
+                        } else {
+                            reset()
+                        }
+                    };
+                    reset().map_err(map_err)?;
                     self.clear_dirty(child_id);
                     self.note_write_activity(ts);
                     self.store.put_cached_inode(
@@ -2382,6 +2439,10 @@ impl WorkspaceOps for DedupWorkspaceBackend {
     }
 
     fn set_size(&self, file_id: u64, len: u64) -> OpsResult<()> {
+        #[cfg(all(windows, feature = "bench-unity-db"))]
+        if self.projected(file_id).is_some() {
+            return Err(OpsError::AccessDenied);
+        }
         let _lock = self.store.lock_inode(self.ws_id, file_id);
         if let Some(r) = &self.resident {
             r.invalidate(file_id);
@@ -2532,10 +2593,17 @@ impl WorkspaceOps for DedupWorkspaceBackend {
 
     fn read_dir_with_info(&self, dir_id: u64) -> OpsResult<Vec<(Vec<u8>, NodeInfo)>> {
         let items = self.read_dir_inner(dir_id, true, <[u8]>::to_vec)?;
-        Ok(items
+        let entries: Vec<_> = items
             .into_iter()
             .map(|(name, _, info)| (name, info))
-            .collect())
+            .collect();
+        #[cfg(all(windows, feature = "bench-unity-db"))]
+        let entries = {
+            let mut entries = entries;
+            self.present_listing(dir_id, &mut entries)?;
+            entries
+        };
+        Ok(entries)
     }
 
     fn is_dir_empty(&self, dir_id: u64) -> OpsResult<bool> {
@@ -2589,6 +2657,10 @@ impl WorkspaceOps for DedupWorkspaceBackend {
     }
 
     fn set_basic_info(&self, file_id: u64, mut update: BasicInfoUpdate) -> OpsResult<NodeInfo> {
+        #[cfg(all(windows, feature = "bench-unity-db"))]
+        if self.projected(file_id).is_some() {
+            return Err(OpsError::AccessDenied);
+        }
         if let Some(attrs) = update.attributes {
             validate_attributes(attrs.0).map_err(|_| OpsError::InvalidParameter)?;
         }
@@ -2649,6 +2721,10 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         };
 
         // Case-only or identical rename within the same parent.
+        #[cfg(all(windows, feature = "bench-unity-db"))]
+        if self.projected(src_id).is_some() || self.unity_name(dst_parent, &dst_fold) {
+            return Err(OpsError::AccessDenied);
+        }
         if src_parent == dst_parent && src_fold == dst_fold {
             if src_disp != dst_disp {
                 let ts = now_ns();
@@ -3245,6 +3321,8 @@ impl WorkspaceOps for DedupWorkspaceBackend {
                 out.push((Arc::clone(u16_name), info));
             }
             if out.len() == names.len() + usize::from(dir_id != ROOT_INODE) * 2 {
+                #[cfg(all(windows, feature = "bench-unity-db"))]
+                self.present_listing(dir_id, &mut out)?;
                 return Ok(Arc::new(out));
             }
         }
@@ -3254,6 +3332,8 @@ impl WorkspaceOps for DedupWorkspaceBackend {
             Arc::<[u16]>::from(wide)
         })?;
         let mut children: Vec<_> = items.into_iter().map(|(name, _, info)| (name, info)).collect();
+        #[cfg(all(windows, feature = "bench-unity-db"))]
+        self.present_listing(dir_id, &mut children)?;
         children.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
 
         let names_arc: CachedSortedNames = Arc::new(
@@ -3298,6 +3378,10 @@ impl WorkspaceOps for DedupWorkspaceBackend {
         dir_id: u64,
         out: &mut fs_winfsp::dir_buffer::DirBuffer<'_>,
     ) -> OpsResult<Option<bool>> {
+        #[cfg(all(windows, feature = "bench-unity-db"))]
+        if self.unity.as_ref().is_some_and(|p| p.library == dir_id) {
+            return Ok(None);
+        }
         if let Some(r) = self.resident_dir(dir_id) {
             let result = r.first_page(dir_id, out, |id| self.get_info(id));
             if r.directory(dir_id) {
@@ -3534,6 +3618,10 @@ impl DedupWorkspaceBackend {
         opts: crate::copy::CopyOptions,
         counters: Option<&CopyCounters>,
     ) -> crate::Result<crate::copy::CopySummary> {
+        #[cfg(all(windows, feature = "bench-unity-db"))]
+        if self.unity.is_some() {
+            return Err(Error::InvalidInput("live copy disabled during Unity DB probe".into()));
+        }
         // Buffered overlay sizes live only in RAM while this backend serves writes, so a source read
         // through `load_inode` would report a stale `size`. Flush first: `flush_all_dirty` takes
         // `lock_inode` -> `lock_meta` itself, so it must run before we take the write connection.
@@ -3620,6 +3708,10 @@ impl DedupWorkspaceBackend {
         is_open: impl Fn(u64) -> bool,
         mut progress: impl FnMut(RemovePhase, usize, usize),
     ) -> crate::Result<RemoveSummary> {
+        #[cfg(all(windows, feature = "bench-unity-db"))]
+        if self.unity.is_some() {
+            return Err(Error::InvalidInput("live remove disabled during Unity DB probe".into()));
+        }
         let trimmed = rel_path.trim();
         let bytes = trimmed.as_bytes();
         let looks_like_os = matches!(bytes.first(), Some(b'/') | Some(b'\\'))

@@ -37,11 +37,11 @@ def unlink_dir(link, dest):
 
 
 @contextmanager
-def mounted(manager=False):
+def mounted(manager=False, *, meta_mode="sqlite"):
     check(not json.loads(run(exe, "mounts")), "unexpected isolated mount")
     check(free_drive() == drive, "test letter changed")
     args = [exe, "--store", db, "mount", "main", drive, "--cache", "268435456",
-            "--info-timeout", "5000", "--meta-mode", "sqlite", "--dedup-interval", "0", "--no-auto-gc"]
+            "--info-timeout", "5000", "--meta-mode", meta_mode, "--dedup-interval", "0", "--no-auto-gc"]
     if manager:
         args.append("--mount-manager")
     with (work / "mount.log").open("ab") as log:

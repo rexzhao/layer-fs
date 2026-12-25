@@ -15,6 +15,7 @@ name = "dedupfs"
 path = "src/main.rs"
 
 [features]
+bench-unity-db = []
 bench-close = []
 bench-snapshot = ["dep:bincode"]
 

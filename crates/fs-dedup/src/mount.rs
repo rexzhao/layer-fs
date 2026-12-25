@@ -1073,9 +1073,12 @@ fn run_mount_inner(
     }
     let registered = elapsed_ms();
     let mut startup = crate::backend::BackendStartup::default();
-    let backend = Arc::new(DedupWorkspaceBackend::open_mounted(
+    let backend = DedupWorkspaceBackend::open_mounted(
         Arc::clone(&store), ws_name, &mut startup,
-    )?);
+    )?;
+    #[cfg(all(windows, feature = "bench-unity-db"))]
+    let backend = backend.with_unity_probe(use_net)?;
+    let backend = Arc::new(backend);
     let backend_ready = elapsed_ms();
     if let Some(stats) = backend.resident_stats() {
         eprintln!("Loaded {stats:?}");
