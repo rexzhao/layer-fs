@@ -1586,6 +1586,9 @@ pub unsafe fn can_delete_shell(adapter: Option<&crate::DynAdapter>, context: *co
     let Some(adapter) = adapter else {
         return NOT_IMPLEMENTED;
     };
+    if let Err(err) = adapter.backend().check_delete(entry.file_id) {
+        return crate::error::to_status_of(&err).code() as i32;
+    }
     match adapter.backend().get_info(entry.file_id) {
         Ok(info) => {
             // **This is the only place a refused deletion can still be reported.** `Cleanup` and `Close` are `VOID`, so marking and removing a

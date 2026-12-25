@@ -2,11 +2,13 @@
 import argparse
 from contextlib import closing
 import ctypes
+import json
 import mmap
 import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -22,11 +24,11 @@ def mounted():
     return lab.mounted(meta_mode=opts.meta)
 
 
-def metadata():
+def metadata(directory=LIB):
     with closing(sqlite3.connect((lab.db / "meta.v2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
         check(not db.execute("SELECT 1 FROM inode_reparse LIMIT 1").fetchone(), "persistent link")
         parent = 0
-        for part in LIB.split("/"):
+        for part in directory.split("/"):
             parent, = db.execute("SELECT child_id FROM dentries WHERE parent_id=? AND folded_name=?",
                                  (parent, part.upper().encode())).fetchone()
         return {name.decode(): (ino, size, written) for name, ino, size, written in db.execute(
@@ -97,6 +99,11 @@ def loose():
         path.write_bytes(b"lock")
         check(not path.is_symlink(), "mixed caches")
         check(payload(metadata()[path.name.upper()][0]).read_bytes() == b"lock", "first create")
+        if opts.safety:
+            denied(path.unlink)
+        if opts.copy:
+            refused("--store", lab.db, "cp", "project", "incomplete", reason=b"InvalidParameter")
+            check(not (lab.root / "incomplete").exists(), "copied partial projection")
         (lib / "ArtifactDB-lock").write_bytes(b"small")
     with mounted():
         for name, data in (("SourceAssetDB-lock", b"lock"), ("ArtifactDB-lock", b"small"),
@@ -191,10 +198,201 @@ def lmdb_probe():
     os.environ.pop(VAR)
 
 
+def refused(*args, reason):
+    result = subprocess.run([lab.exe, *args], capture_output=True, timeout=15)
+    check(result.returncode != 0 and reason in result.stderr, (args, result))
+
+
+def denied(operation):
+    try:
+        operation()
+    except OSError as e:
+        check(e.winerror in (5, 32), e)
+    else:
+        raise AssertionError(f"unexpected success: {operation}")
+
+
+def mapped_writer(view, check_busy):
+    # Release both Win32 handles, leaving only a writable section view.
+    import msvcrt
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    ptr = ctypes.c_void_p
+    api.CreateFileMappingW.restype = api.MapViewOfFile.restype = ptr
+    with view.open("r+b") as f:
+        section = ptr(api.CreateFileMappingW(ptr(msvcrt.get_osfhandle(f.fileno())), None, 4, 0, 0, None))
+        check(section, ctypes.get_last_error())
+        try:
+            address = ptr(api.MapViewOfFile(section, 2, 0, 0, 4096))
+            check(address, ctypes.get_last_error())
+        finally:
+            api.CloseHandle(section)
+    try:
+        check_busy()
+    finally:
+        api.UnmapViewOfFile(address)
+
+
+def safety():
+    import lmdb
+    os.environ[VAR] = LIB
+    view = lib / "ArtifactDB"
+    with mounted():
+        host = direct(view.name)
+        alias = Path(str(host) + "-lock")
+        check(alias.exists(), "unguarded physical alias")
+        for path in (view, lib / "ArtifactDB-lock", host, direct("ArtifactDB-lock")):
+            denied(path.unlink)
+            denied(lambda: path.rename(path.with_name("renamed")))
+            check(path.exists(), path)
+        for directory in (lib, lib.parent, host.parent):
+            denied(lambda: directory.rename(directory.with_name("moved")))
+        replacement = lib / "temp"
+        replacement.write_bytes(b"replacement")
+        denied(lambda: replacement.replace(view))
+        replacement.unlink()
+        check(host.samefile(view), "target changed")
+        mapped_writer(view, lambda: refused("umount", lab.drive, reason=b"Unity DB busy"))
+        for path in (view, lib / "SourceAssetDB-lock"):
+            with path.open("rb") as reader, path.open("r+b") as writer:
+                check(reader.read(16) == writer.read(16), "concurrent reads")
+                refused("umount", lab.drive, reason=b"Unity DB busy")
+                refused("umount", lab.drive, "--force", reason=b"Unity DB busy")
+            with path.open("rb"):
+                refused("umount", lab.drive, reason=b"Unity DB busy")
+        with (lib / "other.db").open("rb"):
+            refused("umount", lab.drive, reason=b"open file handle")
+            check(view.read_bytes() == host.read_bytes(), "failed stop left fence")
+        with lmdb.open(str(view), subdir=False, map_size=32 << 20) as env:
+            refused("umount", lab.drive, reason=b"Unity DB busy")
+            with env.begin() as txn:
+                check(txn.get(b"data") == b"2" * (9 << 20), "live DB")
+        try:
+            wrong = lmdb.open(str(host), subdir=False, map_size=32 << 20)
+        except lmdb.Error:
+            pass
+        else:
+            wrong.close()
+            raise AssertionError("physical alias acquired independent LMDB lock")
+        lab.note("guards_ok")
+    check(not alias.exists() and not Path(str(host) + ":dedupfs-p18").exists(), "leaked guard")
+    # Kill only the child verified by lab.mounted, keeping its NTFS handle open.
+    survivor = None
+    try:
+        with lab.mounted(meta_mode=opts.meta, crash=True) as proc:
+            survivor = view.open("r+b", buffering=0)
+            proc.kill()
+            proc.wait(timeout=10)
+        check(not alias.exists(), "crash leaked alias")
+        check(lab.free_drive() == lab.drive, "test drive reused")
+        refused("--store", lab.db, "mount", "main", lab.drive, "--meta-mode", opts.meta,
+                reason=b"Unity DB busy")
+        check((lab.db / "overlay/1/.clean").read_bytes() == b"dirty", "failed remount marked clean")
+        survivor.seek(0, 2)
+        survivor.write(b"after crash")
+    finally:
+        if survivor:
+            survivor.close()
+    with mounted():
+        check(direct(view.name).read_bytes().endswith(b"after crash"), "lost survivor write")
+        check(metadata()["ARTIFACTDB"][1:] == snapshot(host), "crash recovery")
+        with view.open("r+b") as stream:
+            stream.truncate(snapshot(host)[0] - len(b"after crash"))
+    lab.note("recovery_ok")
+    os.environ.pop(VAR)
+
+
+def pipe_request(proc, command):
+    row, = json.loads(run(lab.exe, "mounts"))
+    check(row["pid"] == proc.pid and Path(row["store"]) == lab.db and row["mount_point"] == lab.drive, row)
+    with open(row["pipe_name"], "r+b", buffering=0) as pipe:
+        pipe.write((command + "\n").encode())
+        data = bytearray()
+        end = b"end\n" if command.startswith("cp\t") else b"\n"
+        while not data.endswith(end):
+            block = pipe.read(4096)
+            check(block, "short control reply")
+            data.extend(block)
+        return data.decode()
+
+
+def database(path, value=None):
+    import lmdb
+    with lmdb.open(str(path), subdir=False, map_size=32 << 20) as env:
+        with env.begin(write=value is not None) as txn:
+            if value is not None:
+                txn.put(b"branch", value)
+            check(txn.get(b"data") == b"2" * (9 << 20), path)
+            return txn.get(b"branch")
+
+
+def copies():
+    import lmdb
+    os.environ[VAR] = LIB
+    clone = lab.root / "clone/Library"
+    cp = ("--store", lab.db, "cp", "project")
+    names = ("ArtifactDB", "SourceAssetDB")
+    with mounted() as proc:
+        def busy():
+            refused(*cp, "blocked", reason=b"Unity DB busy")
+            check(not (lab.root / "blocked").exists(), "published rejected copy")
+        mapped_writer(lib / names[0], busy)
+        with lmdb.open(str(lib / names[0]), subdir=False, map_size=32 << 20):
+            busy()
+        with (lib / "SourceAssetDB-lock").open("r+b"):
+            busy()
+        for rel in ("project", LIB, LIB + "/ArtifactDB", LIB + "/SourceAssetDB-lock"):
+            check(pipe_request(proc, "rm\t" + rel).startswith("ERR "), rel)
+        for name in names:
+            database(lib / name, b"source")
+        check("through mount" in run(lab.exe, *cp, "clone"), "offline copy")
+        src, dst = metadata(), metadata("clone/Library")
+        check(set(src) == set(dst) and len(src) == 5, "incomplete copy")
+        for name in src:
+            a, b = lib / name, clone / name
+            check(src[name][0] != dst[name][0] and src[name][1:] == dst[name][1:], name)
+            check(not b.is_symlink() and not a.samefile(b) and a.read_bytes() == b.read_bytes(), name)
+        for name in names:
+            database(lib / name, b"changed")
+        result = pipe_request(proc, "cp\tpn\tproject\tdiscard")
+        check("OK " in result and "nodes " in result, result)
+        check(pipe_request(proc, "rm\tdiscard").startswith("OK "), "remove spare copy")
+        check(not (lab.root / "discard").exists(), "discard left behind")
+        lab.note("copy_ok")
+    os.environ[VAR] = "clone/Library"
+    with mounted() as proc:
+        check(metadata("clone/Library") == dst, "clone metadata changed on projection")
+        for name in names:
+            check((clone / name).samefile(payload(dst[name.upper()][0])), "clone target")
+            check(database(clone / name) == b"source", "source writes leaked")
+            database(clone / name, b"fork")
+        check(pipe_request(proc, "rm\tclone").startswith("ERR "), "removed selected clone")
+    os.environ[VAR] = LIB
+    with mounted():
+        for name in names:
+            check(database(lib / name) == b"changed", "clone writes leaked")
+    os.environ[VAR] = "clone/Library"
+    with mounted() as proc:
+        check(pipe_request(proc, "rm\tproject").startswith("OK "), "remove old source")
+        check(not lib.exists(), "source remained")
+        for name in names:
+            check(not payload(src[name.upper()][0]).exists(), "source file remained")
+            check(database(clone / name) == b"fork", "source removal damaged clone")
+    os.environ.pop(VAR)
+    lab.exe = baseline
+    with mounted():
+        for name in names:
+            view = clone / name
+            check(not view.is_symlink() and view.read_bytes() == payload(dst[name.upper()][0]).read_bytes(),
+                  "legacy view of clone")
+    lab.note("isolation_ok")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("base", type=Path)
     ap.add_argument("--lmdb", action="store_true")
+    ap.add_argument("--safety", action="store_true")
+    ap.add_argument("--copy", action="store_true")
     ap.add_argument("--meta", choices=("sqlite", "resident"), default="sqlite")
     opts = ap.parse_args()
     base = opts.base.resolve(strict=True)
@@ -220,8 +418,12 @@ if __name__ == "__main__":
     loose()
     lab.exe = base / "build/release/dedupfs.exe"
     sync()
-    if opts.lmdb:
+    if opts.lmdb or opts.safety or opts.copy:
         lab.exe = base / "build/release/dedupfs.exe"
         sys.path.insert(0, str(base / "deps"))
         lmdb_probe()
+        if opts.safety:
+            safety()
+        if opts.copy:
+            copies()
     lab.note("pass")

@@ -37,7 +37,7 @@ def unlink_dir(link, dest):
 
 
 @contextmanager
-def mounted(manager=False, *, meta_mode="sqlite"):
+def mounted(manager=False, *, meta_mode="sqlite", crash=False):
     check(not json.loads(run(exe, "mounts")), "unexpected isolated mount")
     check(free_drive() == drive, "test letter changed")
     args = [exe, "--store", db, "mount", "main", drive, "--cache", "268435456",
@@ -76,9 +76,16 @@ def mounted(manager=False, *, meta_mode="sqlite"):
                         time.sleep(2)
                 check(proc.wait(timeout=90) == 0, "mount exit")
             check(proc.poll() is not None and not live(), "unmount")
+            if crash:
+                check(proc.returncode != 0, "expected simulated crash")
+                deadline = time.monotonic() + 10
+                while root.exists() and time.monotonic() < deadline:
+                    time.sleep(.1)
+                note("crashed")
             check(not root.exists(), "drive still present")
-            result = run(exe, "--store", db, "fsck", "--verify-packs", "--verify-stats")
-            note("unmounted", fsck=result)
+            if not crash:
+                result = run(exe, "--store", db, "fsck", "--verify-packs", "--verify-stats")
+                note("unmounted", fsck=result)
 
 
 def layout(project, host, artifacts):

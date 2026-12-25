@@ -349,6 +349,11 @@ pub trait WorkspaceOps {
         Err(OpsError::AccessDenied)
     }
 
+    /// Reject protected entries before Windows reports a successful delete.
+    fn check_delete(&self, _id: u64) -> OpsResult<()> {
+        Ok(())
+    }
+
     /// Advertise write protection to the kernel before it can accept cached writes.
     fn read_only_volume(&self) -> bool {
         false
@@ -933,6 +938,9 @@ impl WorkspaceOps for Box<dyn WorkspaceOps + Send + Sync> {
     fn change_reparse(&self, id: u64, data: &[u8], delete: bool) -> OpsResult<()> {
         (**self).change_reparse(id, data, delete)
     }
+    fn check_delete(&self, id: u64) -> OpsResult<()> {
+        (**self).check_delete(id)
+    }
     fn read_file(&self, file_id: u64, offset: u64, dst: &mut [u8]) -> OpsResult<usize> {
         (**self).read_file(file_id, offset, dst)
     }
@@ -1114,6 +1122,9 @@ impl<T: WorkspaceOps + Send + Sync + ?Sized> WorkspaceOps for std::sync::Arc<T> 
     }
     fn change_reparse(&self, id: u64, data: &[u8], delete: bool) -> OpsResult<()> {
         (**self).change_reparse(id, data, delete)
+    }
+    fn check_delete(&self, id: u64) -> OpsResult<()> {
+        (**self).check_delete(id)
     }
     fn read_file(&self, file_id: u64, offset: u64, dst: &mut [u8]) -> OpsResult<usize> {
         (**self).read_file(file_id, offset, dst)

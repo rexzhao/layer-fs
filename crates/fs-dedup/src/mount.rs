@@ -1980,7 +1980,13 @@ pub(crate) mod win_pipe {
                 }
                 "umount" | "umount-force" => {
                     let force = cmd == "umount-force";
-                    if let Err(err) = prepare_unmount(adapter, cached_root, force) {
+                    let prepare = || prepare_unmount(adapter, cached_root, force);
+                    #[cfg(feature = "bench-unity-db")]
+                    let prepare = || match &rm_backend {
+                        Some(b) => b.prepare_unity_stop(prepare),
+                        None => prepare(),
+                    };
+                    if let Err(err) = prepare() {
                         format!("ERR {err}\n")
                     } else {
                         let (lock, cvar) = &**stop_pair;
