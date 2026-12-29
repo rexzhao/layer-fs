@@ -314,3 +314,186 @@ fn repeated_copies_do_not_grow_the_store() {
         "five manifest-sharing copies must not grow the packs"
     );
 }
+
+#[test]
+fn aggregated_refs_cancel_pending_and_survive_removing_the_source() {
+    let (_tmp, store, _) = fixture("pending");
+    let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+    let db = store.open_conn().unwrap();
+    // Two identical small files, plus one durable release not yet reflected in refcount.
+    backend
+        .copy_tree("Assets/Hero.prefab", "Assets/Twin", CopyOptions::default())
+        .unwrap();
+    let id: i64 = db
+        .query_row(
+            "SELECT inline_chunk_id FROM inodes WHERE size=7 AND inline_chunk_id>0 LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE chunks SET refcount=refcount+1 WHERE chunk_id=?1",
+        [id],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO pending_chunk_releases SELECT hash,1 FROM chunks WHERE chunk_id=?1",
+        [id],
+    )
+    .unwrap();
+    let cp = backend
+        .copy_tree("Assets", "Other", CopyOptions::default())
+        .unwrap();
+    assert_eq!(cp.files, 4);
+    let refs = || {
+        db.query_row("SELECT refcount FROM chunks WHERE chunk_id=?1", [id], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(refs(), 4);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM pending_chunk_releases", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let rm = backend.remove_tree("Assets", |_| false).unwrap();
+    assert_eq!(rm.released_chunks, 0);
+    assert_eq!(refs(), 2);
+    assert_eq!(
+        backend
+            .remove_tree("Other", |_| false)
+            .unwrap()
+            .released_chunks,
+        cp.shared_chunks - 1
+    );
+    assert_eq!(store.stats().unwrap().unique_chunks, 0);
+    DedupStore::verify_stats_readonly(store.root()).unwrap();
+}
+
+#[test]
+fn failed_ref_batch_rolls_back_names_and_prior_updates() {
+    let (_tmp, store, _) = fixture("bad-ref");
+    let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+    let db = store.open_conn().unwrap();
+    let snapshot = || {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM inodes), (SELECT count(*) FROM dentries),
+                (SELECT count(*) FROM inode_manifests), sum(refcount) FROM chunks",
+            [],
+            |r| Ok([r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+        )
+        .unwrap()
+    };
+    let initial = snapshot();
+    db.execute(
+        "UPDATE chunks SET corrupt=1 WHERE chunk_id=(SELECT max(chunk_id) FROM chunks)",
+        [],
+    )
+    .unwrap();
+    assert!(backend
+        .copy_tree("Assets", "Failed", CopyOptions::default())
+        .is_err());
+    assert_eq!(snapshot(), initial);
+    db.execute("UPDATE chunks SET corrupt=0", []).unwrap();
+    // Another allocation after a failed copy must not reuse a rolled-back reservation.
+    backend.mkdir(&OpsPath::new(b"/Next")).unwrap();
+    let safe: bool = db
+        .query_row(
+            "SELECT next_inode > (SELECT max(inode_id) FROM inodes) FROM workspaces",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(safe);
+    backend.remove_tree("Next", |_| false).unwrap();
+    backend
+        .copy_tree("Assets", "Failed", CopyOptions::default())
+        .unwrap();
+    backend.remove_tree("Failed", |_| false).unwrap();
+    assert_eq!(snapshot(), initial);
+}
+
+#[test]
+fn partial_copy_rolls_back_only_the_file_with_a_bad_chunk() {
+    let (_tmp, store, _) = fixture("partial");
+    let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+    let db = store.open_conn().unwrap();
+    let manifest: Vec<u8> = db
+        .query_row("SELECT entries FROM inode_manifests", [], |r| r.get(0))
+        .unwrap();
+    let ids = manifest
+        .chunks_exact(12)
+        .map(|entry| i64::from_le_bytes(entry[..8].try_into().unwrap()))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(ids.len() > 1);
+    db.execute(
+        "UPDATE chunks SET corrupt=1 WHERE chunk_id=?1",
+        [ids.last().unwrap()],
+    )
+    .unwrap();
+    let cp = backend
+        .copy_tree(
+            "Assets",
+            "Partial",
+            CopyOptions {
+                keep_going: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!((cp.errors.len(), cp.files), (1, 2));
+    assert!(cp.errors[0].contains("Big.bin"));
+    db.execute("UPDATE chunks SET corrupt=0", []).unwrap();
+    backend.remove_tree("Partial", |_| false).unwrap();
+    assert_eq!(
+        db.query_row("SELECT max(refcount) FROM chunks", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn deleting_ranges_preserves_unrelated_inodes_inside_gaps() {
+    let (_tmp, store, _) = fixture("gaps");
+    let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+    for to in ["Temp/a", "Temp/b", "Keep", "Temp/c", "Temp/d"] {
+        backend
+            .copy_tree("Assets/Hero.prefab", to, CopyOptions::default())
+            .unwrap();
+    }
+    assert_eq!(backend.remove_tree("Temp", |_| false).unwrap().files, 4);
+    let kept = backend
+        .create_or_open(
+            &OpsPath::new(b"/Keep"),
+            fs_semantics::disposition::Disposition::Open,
+        )
+        .unwrap();
+    assert_eq!(backend.read(kept.file_id, 0, 7).unwrap(), b"hero-v1");
+    DedupStore::verify_stats_readonly(store.root()).unwrap();
+}
+
+#[test]
+fn partial_self_copy_skips_the_new_destination_subtree() {
+    let (_tmp, store, _) = fixture("self");
+    let backend = DedupWorkspaceBackend::open(store.clone(), "ws").unwrap();
+    for target in ["Assets/Dst", "Assets/Dst/Nested"] {
+        let cp = backend
+            .copy_tree(
+                "Assets",
+                target,
+                CopyOptions {
+                    allow_self: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(cp.files, 3);
+        assert_eq!(
+            backend.remove_tree("Assets/Dst", |_| false).unwrap().files,
+            3
+        );
+    }
+}

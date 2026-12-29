@@ -13,7 +13,6 @@
 //!   automatic Copy-on-Write materialization and per-inode stripe locking shared with
 //!   background cold-file deduplication.
 
-use crate::chunker::Hash32;
 use crate::copy::{CopyCounters, CopyProgress, Paths};
 use crate::error::Error;
 use crate::io_profile as io;
@@ -3582,7 +3581,7 @@ impl DedupWorkspaceBackend {
     /// one SQLite transaction, and every cache this backend owns is invalidated before returning,
     /// so an immediately following `Open`/`ReadDir` through the mount sees the result.
     ///
-    /// Inode ids come from `alloc_inode`, so the batch-reserved `next_inode` window stays
+    /// Inode ids come from the same counter as `alloc_inode`, so the reserved window stays
     /// authoritative and ids are never double-allocated against a live mount.
     pub fn copy_tree(
         &self,
@@ -3647,14 +3646,24 @@ impl DedupWorkspaceBackend {
         let tx = begin_write_tx(&mut conn)?;
         let mut alloc = |tx: &rusqlite::Connection, ws_id: u64| {
             if ws_id == self.ws_id {
-                self.alloc_inode(tx)
-                    .map_err(|e| crate::Error::Other(format!("{e:?}")))
+                // The writer lock covers the entire tree. Persist its high-water mark
+                // once, without publishing an uncommitted reservation to later writers.
+                Ok(self.next_inode.fetch_add(1, Ordering::Relaxed))
             } else {
                 crate::copy::sql_alloc(tx, ws_id)
             }
         };
         let (summary, inv) =
             crate::copy::copy_reporting(&self.store, &tx, paths, opts, &mut alloc, counters)?;
+        if inv.dst_ws_id == self.ws_id {
+            let next = self.next_inode.load(Ordering::Relaxed);
+            if next > self.reserved_inode_end.load(Ordering::Relaxed) {
+                tx.execute(
+                    "UPDATE workspaces SET next_inode = MAX(next_inode, ?1) WHERE ws_id = ?2",
+                    params![next as i64, self.ws_id as i64],
+                )?;
+            }
+        }
         #[cfg(all(windows, feature = "bench-unity-db"))]
         if self.unity.is_some() {
             self.finish_unity_copy(&tx, &inv)?;
@@ -3878,7 +3887,7 @@ impl DedupWorkspaceBackend {
         }
 
         let mut summary = RemoveSummary::default();
-        let mut chunk_decs: HashMap<Hash32, u64> = HashMap::new();
+        let mut chunk_decs = std::collections::BTreeMap::<i64, u64>::new();
         let mut seen = std::collections::HashSet::new();
         let mut overlay_inodes: Vec<u64> = Vec::new();
         let mut all_inodes: Vec<u64> = Vec::with_capacity(nodes.len());
@@ -3904,9 +3913,7 @@ impl DedupWorkspaceBackend {
                 } else if !n.manifest.is_empty() {
                     let entries = decode_manifest(&n.manifest)?;
                     for entry in entries {
-                        *chunk_decs
-                            .entry(crate::meta::chunk_hash(&tx, entry.id)?)
-                            .or_insert(0) += 1;
+                        *chunk_decs.entry(entry.id).or_default() += 1;
                     }
                 }
             }
@@ -3914,22 +3921,52 @@ impl DedupWorkspaceBackend {
         }
 
         let mut deleted_chunks: Vec<i64> = Vec::new();
-        progress(RemovePhase::Chunks, 0, chunk_decs.len());
-        for (index, (hash, dec)) in chunk_decs.iter().enumerate() {
-            if let Some(id) = decrement_chunk_refs(&tx, hash, *dec)? {
-                deleted_chunks.push(id);
+        let chunk_total = chunk_decs.len();
+        progress(RemovePhase::Chunks, 0, chunk_total);
+        {
+            // A surviving shared chunk needs no hash lookup or Pack accounting.
+            let mut shared = tx.prepare_cached(
+                "UPDATE chunks SET refcount = refcount - ?1 WHERE chunk_id = ?2 AND refcount > ?1",
+            )?;
+            for (index, (id, dec)) in chunk_decs.into_iter().enumerate() {
+                if shared.execute(params![dec as i64, id])? == 0 {
+                    let hash = crate::meta::chunk_hash(&tx, id)?;
+                    if let Some(deleted) = decrement_chunk_refs(&tx, &hash, dec)? {
+                        deleted_chunks.push(deleted);
+                    }
+                }
+                progress(RemovePhase::Chunks, index + 1, chunk_total);
             }
-            progress(RemovePhase::Chunks, index + 1, chunk_decs.len());
         }
         summary.released_chunks = deleted_chunks.len() as u64;
 
         {
-            let mut del_inode_stmt =
+            // Copies tend to allocate consecutive IDs. Only coalesce exact runs
+            // after excluding surviving aliases, never bridge a gap in the set.
+            all_inodes.sort_unstable();
+            let mut single =
                 tx.prepare_cached("DELETE FROM inodes WHERE ws_id = ?1 AND inode_id = ?2")?;
+            let mut range = tx.prepare_cached(
+                "DELETE FROM inodes WHERE ws_id = ?1 AND inode_id BETWEEN ?2 AND ?3",
+            )?;
             progress(RemovePhase::Inodes, 0, all_inodes.len());
-            for (index, &inode_id) in all_inodes.iter().enumerate() {
-                del_inode_stmt.execute(params![self.ws_id as i64, inode_id as i64])?;
-                progress(RemovePhase::Inodes, index + 1, all_inodes.len());
+            let mut start = 0;
+            while start < all_inodes.len() {
+                let first = all_inodes[start] as i64;
+                let mut end = start + 1;
+                while end < all_inodes.len()
+                    && end - start < 1024
+                    && (all_inodes[end - 1] as i64).checked_add(1) == Some(all_inodes[end] as i64)
+                {
+                    end += 1;
+                }
+                if end == start + 1 {
+                    single.execute(params![self.ws_id as i64, first])?;
+                } else {
+                    range.execute(params![self.ws_id as i64, first, all_inodes[end - 1] as i64])?;
+                }
+                progress(RemovePhase::Inodes, end, all_inodes.len());
+                start = end;
             }
         }
 

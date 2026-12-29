@@ -34,7 +34,6 @@
 //! workspace's batch-reserved `next_inode` window stays authoritative, and apply the returned
 //! [`CopyInvalidations`] afterwards.
 
-use crate::chunker::Hash32;
 use crate::error::{Error, Result};
 use crate::meta::{
     decode_manifest, is_hot_db_name, load_inode, now_ns, KIND_DIR, KIND_FILE, ROOT_INODE,
@@ -43,7 +42,7 @@ use crate::meta::{
 use crate::store::DedupStore;
 use fs_semantics::name::fold_bytes;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
@@ -335,26 +334,41 @@ fn contains(conn: &Connection, ws_id: u64, ancestor: u64, candidate: u64) -> Res
     }
 }
 
-/// One entry of a directory listing: `(folded name, display name, child id, kind)`.
-type DirChild = (Vec<u8>, Vec<u8>, u64, u8);
-
-fn list_dir(conn: &Connection, ws_id: u64, dir_id: u64) -> Result<Vec<DirChild>> {
+fn list_dir(conn: &Connection, ws_id: u64, dir_id: u64) -> Result<Vec<(Vec<u8>, u64)>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT display_name(folded_name,case_mask), child_id, kind FROM dentries WHERE ws_id = ?1 AND parent_id = ?2",
+        "SELECT display_name(folded_name,case_mask), child_id FROM dentries WHERE ws_id = ?1 AND parent_id = ?2",
     )?;
     let rows = stmt.query_map(params![ws_id as i64, dir_id as i64], |r| {
-        Ok((
-            r.get::<_, Vec<u8>>(0)?,
-            r.get::<_, i64>(1)? as u64,
-            r.get::<_, i64>(2)? as u8,
-        ))
+        Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))
     })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (display, child_id, kind) = row?;
-        out.push((fold_bytes(&display), display, child_id, kind));
-    }
-    Ok(out)
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn insert_dentry(
+    conn: &Connection,
+    ws_id: u64,
+    parent_id: u64,
+    display: &[u8],
+    inode_id: u64,
+    kind: u8,
+    inv: &mut CopyInvalidations,
+) -> Result<()> {
+    let folded = fold_bytes(display);
+    conn.prepare_cached(
+        "INSERT INTO dentries (ws_id, parent_id, folded_name, case_mask, child_id, kind)
+         VALUES (?1, ?2, ?3, case_mask(?4), ?5, ?6)",
+    )?
+    .execute(params![
+        ws_id as i64,
+        parent_id as i64,
+        folded,
+        display,
+        inode_id as i64,
+        kind
+    ])?;
+    inv.dentries.push((parent_id, folded));
+    inv.inodes.push(inode_id);
+    Ok(())
 }
 
 fn create_dir(
@@ -367,31 +381,17 @@ fn create_dir(
 ) -> Result<u64> {
     let ts = now_ns();
     let inode_id = alloc(conn, ws_id)?;
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, dirty_since_ns, pinned_overlay)
          VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?4, ?4, ?5, 0, 0)",
-        params![
-            ws_id as i64,
-            inode_id as i64,
-            i64::from(KIND_DIR),
-            ts,
-            i64::from(STORAGE_CHUNKS),
-        ],
-    )?;
-    conn.execute(
-        "INSERT INTO dentries (ws_id, parent_id, folded_name, case_mask, child_id, kind)
-         VALUES (?1, ?2, ?3, case_mask(?4), ?5, ?6)",
-        params![
-            ws_id as i64,
-            parent_id as i64,
-            fold_bytes(display),
-            display,
-            inode_id as i64,
-            i64::from(KIND_DIR),
-        ],
-    )?;
-    inv.dentries.push((parent_id, fold_bytes(display)));
-    inv.inodes.push(inode_id);
+    )?.execute(params![
+        ws_id as i64,
+        inode_id as i64,
+        i64::from(KIND_DIR),
+        ts,
+        i64::from(STORAGE_CHUNKS),
+    ])?;
+    insert_dentry(conn, ws_id, parent_id, display, inode_id, KIND_DIR, inv)?;
     Ok(inode_id)
 }
 
@@ -424,65 +424,29 @@ fn ensure_dir(
     Ok(cur)
 }
 
-fn manifest_ref_counts(conn: &Connection, manifest: &[u8]) -> Result<HashMap<Hash32, u64>> {
-    let mut counts = HashMap::new();
-    for entry in decode_manifest(manifest)? {
-        *counts
-            .entry(crate::meta::chunk_hash(conn, entry.id)?)
-            .or_insert(0) += 1;
+// Within one write transaction chunk IDs are stable. Visit them in primary-key order.
+// Releases are keyed by hash, so resolve it only if there is something to cancel.
+fn add_counts(tx: &Transaction<'_>, counts: &mut BTreeMap<i64, u64>) -> Result<()> {
+    if counts.is_empty() {
+        return Ok(());
     }
-    Ok(counts)
-}
-
-/// Adds `+n` references to every hash in `counts`, cancelling against durably queued releases first
-/// so a pending `-n` and this `+n` cannot later cancel each other into a wrong `-n`.
-fn add_counts(conn: &Connection, counts: HashMap<Hash32, u64>) -> Result<()> {
-    for (hash, add) in counts {
-        let pending: Option<i64> = conn
-            .query_row(
-                "SELECT count FROM pending_chunk_releases WHERE hash = ?1",
-                params![hash.as_slice()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let mut add = add;
-        if let Some(pending) = pending {
-            let pending = pending.max(0) as u64;
-            let cancel = add.min(pending);
-            add -= cancel;
-            let remaining = pending - cancel;
-            if remaining == 0 {
-                conn.execute(
-                    "DELETE FROM pending_chunk_releases WHERE hash = ?1",
-                    params![hash.as_slice()],
-                )?;
-            } else {
-                conn.execute(
-                    "UPDATE pending_chunk_releases SET count = ?1 WHERE hash = ?2",
-                    params![remaining as i64, hash.as_slice()],
-                )?;
-            }
+    let batch = std::mem::take(counts);
+    let pending: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_chunk_releases)",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut update = tx.prepare_cached(
+        "UPDATE chunks SET refcount = refcount + ?1 WHERE chunk_id = ?2 AND corrupt = 0",
+    )?;
+    for (id, mut add) in batch {
+        if pending {
+            let hash = crate::meta::chunk_hash(tx, id)?;
+            add -= crate::meta::cancel_pending_chunk_release(tx, &hash, add)?;
         }
-        if add == 0 {
-            continue;
-        }
-        // The source inode references this chunk, so a missing location row is a corrupt store,
-        // not a race: fail loudly instead of storing a manifest that cannot be read back.
-        if crate::meta::get_chunk_loc(conn, &hash)?.is_none() {
+        if update.execute(params![add as i64, id])? != 1 {
             return Err(Error::Corrupt(format!(
-                "chunk {:02x?} is referenced by the source manifest but has no location row; \
-                 run `dedupfs fsck` before copying",
-                &hash[..4]
-            )));
-        }
-        let updated = conn.execute(
-            "UPDATE chunks SET refcount = refcount + ?1 WHERE hash = ?2",
-            params![add as i64, hash.as_slice()],
-        )?;
-        if updated != 1 {
-            return Err(Error::Corrupt(format!(
-                "chunk {:02x?} vanished during the copy",
-                &hash[..4]
+                "missing or corrupt chunk {id} in source manifest"
             )));
         }
     }
@@ -493,7 +457,8 @@ fn add_counts(conn: &Connection, counts: HashMap<Hash32, u64>) -> Result<()> {
 struct Ctx<'a> {
     counters: Option<&'a CopyCounters>,
     store: &'a DedupStore,
-    conn: &'a Connection,
+    conn: &'a Transaction<'a>,
+    counts: BTreeMap<i64, u64>,
     opts: CopyOptions,
     alloc: &'a mut AllocFn<'a>,
     summary: CopySummary,
@@ -520,29 +485,34 @@ fn copy_file(
     if src.storage_mode == STORAGE_CHUNKS {
         // Share the manifest verbatim: the payload is already in a pack, so the only state that
         // changes is one inode row, one dentry row and `refcount += 1` per chunk.
-        let counts = manifest_ref_counts(conn, &src.manifest)?;
-        add_counts(conn, counts.clone())?;
+        let entries = decode_manifest(&src.manifest)?;
+        for entry in &entries {
+            *ctx.counts.entry(entry.id).or_default() += 1;
+        }
+        // Bound the working set. Partial copies must report errors at the failing file.
+        if ctx.opts.keep_going || ctx.counts.len() >= 65_536 {
+            add_counts(conn, &mut ctx.counts)?;
+        }
         let (inline, count) = crate::meta::store_manifest(conn, dst_ws, inode_id, &src.manifest)?;
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, inline_chunk_id, chunk_count, dirty_since_ns, pinned_overlay)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?6, ?9, ?10, ?12, 0, ?11)",
-            params![
-                dst_ws as i64,
-                inode_id as i64,
-                i64::from(KIND_FILE),
-                src.size as i64,
-                i64::from(src.attributes),
-                ts,
-                src.accessed_ns,
-                src.written_ns,
-                i64::from(STORAGE_CHUNKS),
-                inline,
-                i64::from(pinned),
-                count,
-            ],
-        )?;
+        )?.execute(params![
+            dst_ws as i64,
+            inode_id as i64,
+            i64::from(KIND_FILE),
+            src.size as i64,
+            i64::from(src.attributes),
+            ts,
+            src.accessed_ns,
+            src.written_ns,
+            i64::from(STORAGE_CHUNKS),
+            inline,
+            i64::from(pinned),
+            count,
+        ])?;
         ctx.summary.chunk_files += 1;
-        ctx.summary.shared_chunks += counts.values().sum::<u64>();
+        ctx.summary.shared_chunks += entries.len() as u64;
     } else {
         // Overlay payload: copy the bytes (small payloads land directly in the destination slab).
         // `dirty_since_ns = now` keeps a background sweep from touching the destination while it
@@ -567,44 +537,37 @@ fn copy_file(
         if written != src.size {
             store.overlay().set_len(dst_ws, inode_id, src.size)?;
         }
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO inodes (ws_id, inode_id, kind, size, attributes, created_ns, accessed_ns, written_ns, changed_ns, storage_mode, dirty_since_ns, pinned_overlay)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?6, ?9, ?6, ?10)",
-            params![
-                dst_ws as i64,
-                inode_id as i64,
-                i64::from(KIND_FILE),
-                src.size as i64,
-                i64::from(src.attributes),
-                ts,
-                src.accessed_ns,
-                src.written_ns,
-                i64::from(STORAGE_OVERLAY),
-                i64::from(pinned),
-            ],
-        )?;
-        ctx.summary.overlay_bytes += written;
-    }
-
-    conn.execute(
-        "INSERT INTO dentries (ws_id, parent_id, folded_name, case_mask, child_id, kind)
-         VALUES (?1, ?2, ?3, case_mask(?4), ?5, ?6)",
-        params![
+        )?.execute(params![
             dst_ws as i64,
-            parent_id as i64,
-            fold_bytes(display),
-            display,
             inode_id as i64,
             i64::from(KIND_FILE),
-        ],
+            src.size as i64,
+            i64::from(src.attributes),
+            ts,
+            src.accessed_ns,
+            src.written_ns,
+            i64::from(STORAGE_OVERLAY),
+            i64::from(pinned),
+        ])?;
+        ctx.summary.overlay_bytes += written;
+    }
+    insert_dentry(
+        conn,
+        dst_ws,
+        parent_id,
+        display,
+        inode_id,
+        KIND_FILE,
+        &mut ctx.inv,
     )?;
     ctx.summary.files += 1;
     if let Some(c) = ctx.counters {
         c.files.store(ctx.summary.files, Relaxed);
     }
     ctx.summary.bytes += src.size;
-    ctx.inv.dentries.push((parent_id, fold_bytes(display)));
-    ctx.inv.inodes.push(inode_id);
     Ok(inode_id)
 }
 
@@ -618,12 +581,6 @@ fn copy_entry(
     display: &[u8],
 ) -> Result<()> {
     let conn = ctx.conn;
-    if lookup_child(conn, dst_ws, parent_id, &fold_bytes(display))?.is_some() {
-        return Err(Error::AlreadyExists(format!(
-            "`{}` already exists inside the destination",
-            String::from_utf8_lossy(display)
-        )));
-    }
     let row = load_inode(conn, src_ws, src_id)?
         .ok_or_else(|| Error::NotFound(format!("inode {src_id} vanished during the copy")))?;
     // Links are leaves even if their Windows kind is directory.
@@ -649,17 +606,7 @@ fn copy_entry(
                 row.written_ns
             ],
         )?;
-        conn.execute(
-            "INSERT INTO dentries VALUES(?1,?2,?3,case_mask(?4),?5,?6)",
-            params![
-                dst_ws as i64,
-                parent_id as i64,
-                fold_bytes(display),
-                display,
-                id as i64,
-                row.kind
-            ],
-        )?;
+        insert_dentry(conn, dst_ws, parent_id, display, id, row.kind, &mut ctx.inv)?;
         crate::reparse::put(conn, dst_ws, id, &data)?;
         if row.kind == KIND_DIR {
             ctx.summary.dirs += 1;
@@ -672,8 +619,6 @@ fn copy_entry(
                 c.files.store(ctx.summary.files, Relaxed);
             }
         }
-        ctx.inv.dentries.push((parent_id, fold_bytes(display)));
-        ctx.inv.inodes.push(id);
         return Ok(());
     }
     match row.kind {
@@ -704,15 +649,26 @@ fn copy_children(
     dst_ws: u64,
     dst_dir: u64,
 ) -> Result<()> {
-    for (_, display, child_id, _) in list_dir(ctx.conn, src_ws, src_dir)? {
+    for (display, child_id) in list_dir(ctx.conn, src_ws, src_dir)? {
+        // With --allow-self the first newly created directory (possibly an
+        // implicit parent) can itself appear in this source listing.
+        if ctx.opts.allow_self && src_ws == dst_ws && ctx.inv.inodes.first() == Some(&child_id) {
+            continue;
+        }
+        if !ctx.opts.keep_going {
+            copy_entry(ctx, src_ws, child_id, dst_ws, dst_dir, &display)?;
+            continue;
+        }
+        // A bad chunk late in a file must not leave earlier increments (or
+        // cancelled pending releases) in a partially successful copy.
+        ctx.conn.execute_batch("SAVEPOINT copy_child")?;
         if let Err(e) = copy_entry(ctx, src_ws, child_id, dst_ws, dst_dir, &display) {
-            if !ctx.opts.keep_going {
-                return Err(e);
-            }
+            ctx.conn.execute_batch("ROLLBACK TO copy_child")?;
             ctx.summary
                 .errors
                 .push(format!("{}: {e}", String::from_utf8_lossy(&display)));
         }
+        ctx.conn.execute_batch("RELEASE copy_child")?;
     }
     Ok(())
 }
@@ -816,6 +772,7 @@ pub(crate) fn copy_reporting(
         counters,
         store,
         conn: tx,
+        counts: BTreeMap::new(),
         opts,
         alloc,
         summary: CopySummary::default(),
@@ -898,11 +855,27 @@ pub(crate) fn copy_reporting(
         (parent, dst_path.displays.last().unwrap().clone())
     };
 
-    copy_entry(&mut ctx, src_path.ws_id, src_id, dst_path.ws_id, parent_id, &target_display)?;
+    // Only the root can collide. Each recursive parent was just created in this
+    // transaction and its source directory already has unique folded names.
+    if lookup_child(tx, dst_path.ws_id, parent_id, &fold_bytes(&target_display))?.is_some() {
+        return Err(Error::AlreadyExists(format!(
+            "`{}` already exists inside the destination",
+            String::from_utf8_lossy(&target_display)
+        )));
+    }
+    copy_entry(
+        &mut ctx,
+        src_path.ws_id,
+        src_id,
+        dst_path.ws_id,
+        parent_id,
+        &target_display,
+    )?;
     if let Some(c) = counters {
         c.finalizing.store(true, Release);
     }
 
+    add_counts(tx, &mut ctx.counts)?;
     if !ctx.inv.dentries.is_empty() {
         let touch_ts = now_ns();
         let mut seen = std::collections::HashSet::new();

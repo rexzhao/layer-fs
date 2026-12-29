@@ -1,0 +1,412 @@
+{"series":"profile_ns","stage":"base","v2":"wide","trial":0,"add_counts":202647500,"alloc":1368800,"cp_cache":1635200,"cp_commit":11496700,"dentry":204761500,"list":10082900,"load":44810700,"lookup":84792900,"manifest_hash":26821900,"pack_inode":307764000,"store_manifest":4458800,"touch":243400}
+{"series":"profile_ns","stage":"base","v2":"wide","trial":0,"rm_cleanup":555900,"rm_collect":42278800,"rm_commit":8591500,"rm_dentries":12135200,"rm_inode":60344100,"rm_open":0,"rm_refs":58418400,"rm_scan":29031400}
+{"series":"profile_ns","stage":"base","v2":"wide","trial":1,"add_counts":206432400,"alloc":1247100,"cp_cache":1602300,"cp_commit":10154600,"dentry":238917200,"list":9195800,"load":45116300,"lookup":83769600,"manifest_hash":26490200,"pack_inode":306711300,"store_manifest":3236900,"touch":234600}
+{"series":"profile_ns","stage":"base","v2":"wide","trial":1,"rm_cleanup":555400,"rm_collect":20829900,"rm_commit":5975500,"rm_dentries":10825400,"rm_inode":53769600,"rm_open":0,"rm_refs":56018300,"rm_scan":27827100}
+{"series":"profile_ns","stage":"base","v2":"wide","trial":2,"add_counts":208482100,"alloc":1262400,"cp_cache":1636300,"cp_commit":10271000,"dentry":211125700,"list":9069300,"load":45764900,"lookup":85617200,"manifest_hash":26917000,"pack_inode":318081800,"store_manifest":3717800,"touch":239900}
+{"series":"profile_ns","stage":"base","v2":"wide","trial":2,"rm_cleanup":556500,"rm_collect":23908000,"rm_commit":7220500,"rm_dentries":11805800,"rm_inode":58763400,"rm_open":0,"rm_refs":59723100,"rm_scan":29678900}
+{"series":"profile_ns","stage":"base","v2":"project","trial":0,"add_counts":201988500,"alloc":1302900,"cp_cache":1753500,"cp_commit":8775200,"dentry":219880000,"list":11369100,"load":47537800,"lookup":97320700,"manifest_hash":26725700,"pack_inode":308254700,"store_manifest":3346300,"touch":955300}
+{"series":"profile_ns","stage":"base","v2":"project","trial":0,"rm_cleanup":588000,"rm_collect":25624600,"rm_commit":7254200,"rm_dentries":13538900,"rm_inode":55770900,"rm_open":0,"rm_refs":62954000,"rm_scan":29112100}
+{"series":"profile_ns","stage":"base","v2":"project","trial":1,"add_counts":231790500,"alloc":1462600,"cp_cache":1726900,"cp_commit":12601300,"dentry":213267300,"list":11064700,"load":50167800,"lookup":90870100,"manifest_hash":29427800,"pack_inode":340950400,"store_manifest":3630600,"touch":1053500}
+{"series":"profile_ns","stage":"base","v2":"project","trial":1,"rm_cleanup":600800,"rm_collect":26349300,"rm_commit":9542500,"rm_dentries":13310700,"rm_inode":58817400,"rm_open":0,"rm_refs":60809300,"rm_scan":31657600}
+{"series":"profile_ns","stage":"base","v2":"project","trial":2,"add_counts":265098100,"alloc":1667600,"cp_cache":1700200,"cp_commit":9412900,"dentry":222653500,"list":11368700,"load":52722700,"lookup":93064500,"manifest_hash":31261500,"pack_inode":341513200,"store_manifest":3951500,"touch":983800}
+{"series":"profile_ns","stage":"base","v2":"project","trial":2,"rm_cleanup":604000,"rm_collect":29836600,"rm_commit":10073800,"rm_dentries":12329400,"rm_inode":58650700,"rm_open":100,"rm_refs":62012900,"rm_scan":30813400}
+{"series":"direct","stage":"base","copy_ms":979.2735,"delete_ms":189.4102,"files":30000,"round":0,"scan_ms":19.1431,"v2":"Dir_00000001"}
+{"series":"direct","stage":"base","copy_ms":954.5562,"delete_ms":203.9857,"files":30000,"round":1,"scan_ms":19.4291,"v2":"Dir_00000001"}
+{"series":"direct","stage":"base","copy_ms":923.4561,"delete_ms":191.5887,"files":30000,"round":2,"scan_ms":21.0136,"v2":"Dir_00000001"}
+{"series":"direct","stage":"base","copy_ms":991.8537,"delete_ms":208.3183,"files":30000,"round":0,"scan_ms":24.5166,"v2":"project"}
+{"series":"direct","stage":"base","copy_ms":1014.1687,"delete_ms":193.4347,"files":30000,"round":1,"scan_ms":22.6175,"v2":"project"}
+{"series":"direct","stage":"base","copy_ms":998.5034,"delete_ms":308.9998,"files":30000,"round":2,"scan_ms":21.1744,"v2":"project"}
+{"series":"direct","stage":"B","copy_ms":672.7019,"delete_ms":112.3664,"files":30000,"round":0,"scan_ms":18.5315,"v2":"Dir_00000001"}
+{"series":"direct","stage":"B","copy_ms":662.1663,"delete_ms":122.9977,"files":30000,"round":1,"scan_ms":19.3363,"v2":"Dir_00000001"}
+{"series":"direct","stage":"B","copy_ms":674.6289,"delete_ms":120.8073,"files":30000,"round":2,"scan_ms":19.1623,"v2":"Dir_00000001"}
+{"series":"direct","stage":"B","copy_ms":692.9793,"delete_ms":113.1703,"files":30000,"round":0,"scan_ms":25.7992,"v2":"project"}
+{"series":"direct","stage":"B","copy_ms":771.0016,"delete_ms":115.4668,"files":30000,"round":1,"scan_ms":22.571,"v2":"project"}
+{"series":"direct","stage":"B","copy_ms":700.0695,"delete_ms":112.3493,"files":30000,"round":2,"scan_ms":20.9926,"v2":"project"}
+{"series":"direct","stage":"C1","copy_ms":286.3558,"delete_ms":178.8337,"files":30000,"round":0,"scan_ms":19.9631,"v2":"Dir_00000001"}
+{"series":"direct","stage":"C1","copy_ms":244.677,"delete_ms":113.0203,"files":30000,"round":1,"scan_ms":19.3098,"v2":"Dir_00000001"}
+{"series":"direct","stage":"C1","copy_ms":250.3128,"delete_ms":120.4515,"files":30000,"round":2,"scan_ms":20.0299,"v2":"Dir_00000001"}
+{"series":"direct","stage":"C1","copy_ms":276.5794,"delete_ms":120.0374,"files":30000,"round":0,"scan_ms":21.4001,"v2":"project"}
+{"series":"direct","stage":"C1","copy_ms":248.2548,"delete_ms":119.8303,"files":30000,"round":1,"scan_ms":21.5838,"v2":"project"}
+{"series":"direct","stage":"C1","copy_ms":245.8359,"delete_ms":115.1569,"files":30000,"round":2,"scan_ms":26.7411,"v2":"project"}
+{"series":"direct","stage":"C2","copy_ms":339.5534,"delete_ms":149.1879,"files":30000,"round":0,"scan_ms":20.6569,"v2":"Dir_00000001"}
+{"series":"direct","stage":"C2","copy_ms":254.614,"delete_ms":84.4903,"files":30000,"round":1,"scan_ms":22.1536,"v2":"Dir_00000001"}
+{"series":"direct","stage":"C2","copy_ms":260.3675,"delete_ms":83.7441,"files":30000,"round":2,"scan_ms":27.7272,"v2":"Dir_00000001"}
+{"series":"direct","stage":"C2","copy_ms":291.0426,"delete_ms":92.6651,"files":30000,"round":0,"scan_ms":24.7874,"v2":"project"}
+{"series":"direct","stage":"C2","copy_ms":269.9801,"delete_ms":102.7174,"files":30000,"round":1,"scan_ms":22.8089,"v2":"project"}
+{"series":"direct","stage":"C2","copy_ms":241.6118,"delete_ms":83.8386,"files":30000,"round":2,"scan_ms":23.0673,"v2":"project"}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"original","trial":0,"folder":"project","ms":350.1917,"hits":110439,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"original","trial":1,"folder":"project","ms":365.8378,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"cp","trial":0,"ms":3531.2171,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0"}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"created","trial":0,"folder":"clone","ms":534.0195,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"repeat","trial":0,"folder":"clone","ms":369.2245,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"rm","trial":0,"ms":893.326,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0"}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"cp","trial":1,"ms":3776.5009,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0"}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"created","trial":1,"folder":"clone","ms":569.2364,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"repeat","trial":1,"folder":"clone","ms":379.5095,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"rm","trial":1,"ms":954.5643,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0"}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"cp","trial":2,"ms":3995.5713,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0"}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"created","trial":2,"folder":"clone","ms":554.938,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"repeat","trial":2,"folder":"clone","ms":355.0685,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"change10","trial":0,"folder":"project","ms":412.863,"hits":100424,"fallbacks":10000,"invalid":10001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"change10","trial":1,"folder":"project","ms":520.0611,"hits":100424,"fallbacks":10000,"invalid":10001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"change30","trial":0,"folder":"project","ms":1085.4202,"hits":80424,"fallbacks":30000,"invalid":30001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"change30","trial":1,"folder":"project","ms":455.3817,"hits":80424,"fallbacks":30000,"invalid":30001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"change50","trial":0,"folder":"project","ms":387.27,"hits":60424,"fallbacks":50000,"invalid":50001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"change50","trial":1,"folder":"project","ms":390.874,"hits":60424,"fallbacks":50000,"invalid":50001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"remount","trial":0,"folder":"clone","ms":387.0025,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"remount","trial":0,"folder":"project","ms":351.4961,"hits":110439,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"remount","trial":1,"folder":"clone","ms":356.1828,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"remount","trial":1,"folder":"project","ms":351.9382,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"rm","trial":2,"ms":890.2511,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0"}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"source","trial":0,"folder":"project","ms":428.4068,"hits":110424,"fallbacks":0,"invalid":102086,"dirs":2086,"entries":102084}
+{"series":"mounted","stage":"base","files":100000,"run":0,"phase":"checked","fsck":"statistics verified\nfsck (check): scanned 200000 files (268750 chunk refs, 64928 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=64928\n"}
+{"series":"mounted","stage":"base","files":1000000,"run":0,"phase":"original","trial":0,"folder":"project","ms":3923.4585,"hits":1104184,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"base","files":1000000,"run":0,"phase":"original","trial":1,"folder":"project","ms":3718.4973,"hits":1104174,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"base","files":1000000,"run":0,"phase":"cp","trial":0,"ms":35878.0726,"result":"files=1000000 dirs=20835 shared_files=1000000 bytes=22656000000 written_bytes=0 errors=0"}
+{"series":"mounted","stage":"base","files":1000000,"run":0,"phase":"created","trial":0,"folder":"clone","ms":5583.7357,"hits":0,"fallbacks":83340,"invalid":1,"dirs":1,"entries":1020834}
+{"series":"mounted","stage":"base","files":1000000,"run":0,"phase":"repeat","trial":0,"folder":"clone","ms":3387.6207,"hits":0,"fallbacks":62505,"invalid":1,"dirs":1,"entries":1020834}
+{"series":"mounted","stage":"base","files":1000000,"run":0,"phase":"remount","trial":0,"folder":"clone","ms":3867.4902,"hits":1104184,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"base","files":1000000,"run":0,"phase":"remount","trial":0,"folder":"project","ms":3532.8876,"hits":1104174,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"base","files":1000000,"run":0,"phase":"remount","trial":1,"folder":"clone","ms":3614.0544,"hits":1104174,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"base","files":1000000,"run":0,"phase":"remount","trial":1,"folder":"project","ms":3813.9884,"hits":1104174,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"base","files":1000000,"run":0,"phase":"rm","trial":0,"ms":7236.8882,"result":"files=1000000 dirs=20835 bytes=22656000000 overlay_bytes=0 released_chunks=0"}
+{"series":"mounted","stage":"base","files":1000000,"run":0,"phase":"source","trial":0,"folder":"project","ms":4492.4438,"hits":1104174,"fallbacks":0,"invalid":1020836,"dirs":20836,"entries":1020834}
+{"series":"mounted","stage":"base","files":1000000,"run":0,"phase":"checked","fsck":"statistics verified\nfsck (check): scanned 1102546 files (1481551 chunk refs, 357352 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=357352\n"}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"original","trial":0,"folder":"project","ms":413.554,"hits":110449,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"original","trial":1,"folder":"project","ms":383.1221,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"cp","trial":0,"ms":846.9175,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0"}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"created","trial":0,"folder":"clone","ms":555.2699,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"repeat","trial":0,"folder":"clone","ms":356.4411,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"rm","trial":0,"ms":568.9815,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0"}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"cp","trial":1,"ms":850.3204,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0"}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"created","trial":1,"folder":"clone","ms":528.9645,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"repeat","trial":1,"folder":"clone","ms":357.7112,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"rm","trial":1,"ms":539.7676,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0"}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"cp","trial":2,"ms":922.4921,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0"}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"created","trial":2,"folder":"clone","ms":568.6514,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"repeat","trial":2,"folder":"clone","ms":350.4683,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"change10","trial":0,"folder":"project","ms":363.498,"hits":100424,"fallbacks":10000,"invalid":10001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"change10","trial":1,"folder":"project","ms":394.1867,"hits":100424,"fallbacks":10000,"invalid":10001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"change30","trial":0,"folder":"project","ms":385.2842,"hits":80424,"fallbacks":30000,"invalid":30001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"change30","trial":1,"folder":"project","ms":424.0713,"hits":80424,"fallbacks":30000,"invalid":30001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"change50","trial":0,"folder":"project","ms":718.7879,"hits":60424,"fallbacks":50000,"invalid":50001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"change50","trial":1,"folder":"project","ms":433.372,"hits":60424,"fallbacks":50000,"invalid":50001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"remount","trial":0,"folder":"clone","ms":401.5857,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"remount","trial":0,"folder":"project","ms":381.5051,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"remount","trial":1,"folder":"clone","ms":383.9922,"hits":110434,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"remount","trial":1,"folder":"project","ms":376.8736,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"rm","trial":2,"ms":550.8849,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0"}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"source","trial":0,"folder":"project","ms":385.9266,"hits":110424,"fallbacks":0,"invalid":102086,"dirs":2086,"entries":102084}
+{"series":"mounted","stage":"C1","files":100000,"run":0,"phase":"checked","fsck":"statistics verified\nfsck (check): scanned 200000 files (268750 chunk refs, 64928 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=64928\n"}
+{"series":"mounted","stage":"C1","files":1000000,"run":0,"phase":"original","trial":0,"folder":"project","ms":3549.1031,"hits":1104184,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"C1","files":1000000,"run":0,"phase":"original","trial":1,"folder":"project","ms":3543.5373,"hits":1104174,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"C1","files":1000000,"run":0,"phase":"cp","trial":0,"ms":9267.4049,"result":"files=1000000 dirs=20835 shared_files=1000000 bytes=22656000000 written_bytes=0 errors=0"}
+{"series":"mounted","stage":"C1","files":1000000,"run":0,"phase":"created","trial":0,"folder":"clone","ms":5782.5693,"hits":0,"fallbacks":83340,"invalid":1,"dirs":1,"entries":1020834}
+{"series":"mounted","stage":"C1","files":1000000,"run":0,"phase":"repeat","trial":0,"folder":"clone","ms":3526.6984,"hits":0,"fallbacks":62505,"invalid":1,"dirs":1,"entries":1020834}
+{"series":"mounted","stage":"C1","files":1000000,"run":0,"phase":"remount","trial":0,"folder":"clone","ms":3571.4808,"hits":1104184,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"C1","files":1000000,"run":0,"phase":"remount","trial":0,"folder":"project","ms":3559.5977,"hits":1104174,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"C1","files":1000000,"run":0,"phase":"remount","trial":1,"folder":"clone","ms":4059.7322,"hits":1104174,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"C1","files":1000000,"run":0,"phase":"remount","trial":1,"folder":"project","ms":3500.4364,"hits":1104174,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"C1","files":1000000,"run":0,"phase":"rm","trial":0,"ms":5486.5916,"result":"files=1000000 dirs=20835 bytes=22656000000 overlay_bytes=0 released_chunks=0"}
+{"series":"mounted","stage":"C1","files":1000000,"run":0,"phase":"source","trial":0,"folder":"project","ms":3567.9425,"hits":1104174,"fallbacks":0,"invalid":1020836,"dirs":20836,"entries":1020834}
+{"series":"mounted","stage":"C1","files":1000000,"run":0,"phase":"checked","fsck":"statistics verified\nfsck (check): scanned 1102546 files (1481551 chunk refs, 357352 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=357352\n"}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"original","trial":0,"folder":"project","ms":428.3947,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"original","trial":1,"folder":"project","ms":407.824,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"cp","trial":0,"ms":885.661,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0"}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"created","trial":0,"folder":"clone","ms":537.89,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"repeat","trial":0,"folder":"clone","ms":371.9231,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"rm","trial":0,"ms":461.1179,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0"}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"cp","trial":1,"ms":858.855,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0"}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"created","trial":1,"folder":"clone","ms":594.0898,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"repeat","trial":1,"folder":"clone","ms":417.8644,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"rm","trial":1,"ms":461.0264,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0"}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"cp","trial":2,"ms":858.7799,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0"}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"created","trial":2,"folder":"clone","ms":534.3981,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"repeat","trial":2,"folder":"clone","ms":383.9059,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"change10","trial":0,"folder":"project","ms":450.0264,"hits":100424,"fallbacks":10000,"invalid":10001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"change10","trial":1,"folder":"project","ms":375.4117,"hits":100424,"fallbacks":10000,"invalid":10001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"change30","trial":0,"folder":"project","ms":405.452,"hits":80424,"fallbacks":30000,"invalid":30001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"change30","trial":1,"folder":"project","ms":399.3477,"hits":80424,"fallbacks":30000,"invalid":30001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"change50","trial":0,"folder":"project","ms":417.3985,"hits":60424,"fallbacks":50000,"invalid":50001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"change50","trial":1,"folder":"project","ms":434.6308,"hits":60424,"fallbacks":50000,"invalid":50001,"dirs":1,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"remount","trial":0,"folder":"clone","ms":553.561,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"remount","trial":0,"folder":"project","ms":473.0592,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"remount","trial":1,"folder":"clone","ms":396.0619,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"remount","trial":1,"folder":"project","ms":456.2801,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"rm","trial":2,"ms":445.7331,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0"}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"source","trial":0,"folder":"project","ms":401.893,"hits":110424,"fallbacks":0,"invalid":102086,"dirs":2086,"entries":102084}
+{"series":"mounted","stage":"C2","files":100000,"run":0,"phase":"checked","fsck":"statistics verified\nfsck (check): scanned 200000 files (268750 chunk refs, 64928 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=64928\n"}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"original","trial":0,"folder":"project","ms":3699.7971,"hits":1104199,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"original","trial":1,"folder":"project","ms":3609.8329,"hits":1104174,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"cp","trial":0,"ms":9337.8932,"result":"files=1000000 dirs=20835 shared_files=1000000 bytes=22656000000 written_bytes=0 errors=0"}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"created","trial":0,"folder":"clone","ms":5828.4936,"hits":0,"fallbacks":83340,"invalid":1,"dirs":1,"entries":1020834}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"repeat","trial":0,"folder":"clone","ms":3449.1154,"hits":0,"fallbacks":62505,"invalid":1,"dirs":1,"entries":1020834}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"rm","trial":0,"ms":4841.4917,"result":"files=1000000 dirs=20835 bytes=22656000000 overlay_bytes=0 released_chunks=0"}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"cp","trial":1,"ms":9971.7238,"result":"files=1000000 dirs=20835 shared_files=1000000 bytes=22656000000 written_bytes=0 errors=0"}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"created","trial":1,"folder":"clone","ms":6018.1897,"hits":0,"fallbacks":83340,"invalid":1,"dirs":1,"entries":1020834}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"repeat","trial":1,"folder":"clone","ms":3515.7704,"hits":0,"fallbacks":62505,"invalid":1,"dirs":1,"entries":1020834}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"remount","trial":0,"folder":"clone","ms":4205.9492,"hits":1104184,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"remount","trial":0,"folder":"project","ms":3850.9328,"hits":1104174,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"remount","trial":1,"folder":"clone","ms":3676.8348,"hits":1104174,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"remount","trial":1,"folder":"project","ms":3768.4429,"hits":1104174,"fallbacks":0,"invalid":0,"dirs":0,"entries":1020834}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"rm","trial":1,"ms":4309.884,"result":"files=1000000 dirs=20835 bytes=22656000000 overlay_bytes=0 released_chunks=0"}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"source","trial":0,"folder":"project","ms":3576.5639,"hits":1104174,"fallbacks":0,"invalid":1020836,"dirs":20836,"entries":1020834}
+{"series":"mounted","stage":"C2","files":1000000,"run":0,"phase":"checked","fsck":"statistics verified\nfsck (check): scanned 1102546 files (1481551 chunk refs, 357352 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=357352\n"}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"original","trial":0,"folder":"project","ms":399.3041,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"original","trial":1,"folder":"project","ms":397.0256,"hits":110449,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"cp","trial":0,"ms":4049.1251,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0","target":"clone","wal_before":0,"wal_after":21918432}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"created","trial":0,"folder":"clone","ms":634.8772,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"repeat","trial":0,"folder":"clone","ms":350.2834,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"rm-progress","trial":0,"ms":868.3604,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0","target":"clone","wal_before":21918432,"wal_after":41921032}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"cp","trial":1,"ms":3770.7037,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0","target":"clone","wal_before":41921032,"wal_after":63831192}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"created","trial":1,"folder":"clone","ms":721.1408,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"repeat","trial":1,"folder":"clone","ms":405.1532,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"rm-progress","trial":1,"ms":847.0593,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0","target":"clone","wal_before":63831192,"wal_after":83833792}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"cp","trial":2,"ms":3277.8463,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0","target":"clone","wal_before":83833792,"wal_after":105743952}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"created","trial":2,"folder":"clone","ms":570.144,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"repeat","trial":2,"folder":"clone","ms":363.6351,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"remount","trial":0,"folder":"clone","ms":389.8087,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"remount","trial":0,"folder":"project","ms":362.3216,"hits":110439,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"remount","trial":1,"folder":"clone","ms":416.3481,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"remount","trial":1,"folder":"project","ms":352.8336,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"rm-progress","trial":2,"ms":850.5222,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0","target":"clone","wal_before":0,"wal_after":20002632}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"source","trial":0,"folder":"project","ms":387.3819,"hits":110424,"fallbacks":0,"invalid":102086,"dirs":2086,"entries":102084}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"checked","fsck":"statistics verified\nfsck (check): scanned 200000 files (268750 chunk refs, 64928 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=64928\n"}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"rm-progress","trial":0,"ms":1034.879,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=64928","target":"project","wal_before":13332352,"wal_after":36861672}
+{"series":"progress","stage":"base","files":100000,"run":0,"phase":"empty","fsck":"statistics verified\nfsck (check): scanned 0 files (0 chunk refs, 0 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=0\n"}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"original","trial":0,"folder":"project","ms":413.4844,"hits":110449,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"original","trial":1,"folder":"project","ms":507.0061,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"original","trial":2,"folder":"project","ms":359.4762,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"original","trial":3,"folder":"project","ms":371.9418,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"original","trial":4,"folder":"project","ms":370.0899,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"cp","trial":0,"ms":827.2382,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0","target":"clone","wal_before":0,"wal_after":21918432}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"created","trial":0,"folder":"clone","ms":851.8768,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"repeat","trial":0,"folder":"clone","ms":380.8821,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"rm-progress","trial":0,"ms":555.3532,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0","target":"clone","wal_before":21918432,"wal_after":38460232}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"cp","trial":1,"ms":853.5354,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0","target":"clone","wal_before":38460232,"wal_after":60370392}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"created","trial":1,"folder":"clone","ms":573.3337,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"repeat","trial":1,"folder":"clone","ms":355.0471,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"rm-progress","trial":1,"ms":455.3367,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0","target":"clone","wal_before":60370392,"wal_after":60370392}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"cp","trial":2,"ms":891.3867,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0","target":"clone","wal_before":60370392,"wal_after":60370392}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"created","trial":2,"folder":"clone","ms":633.9373,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"repeat","trial":2,"folder":"clone","ms":499.0682,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"change10","trial":0,"folder":"project","ms":487.7844,"hits":100424,"fallbacks":10000,"invalid":10001,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"change10","trial":1,"folder":"project","ms":471.6057,"hits":100424,"fallbacks":10000,"invalid":10001,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"change10","trial":2,"folder":"project","ms":503.8845,"hits":100424,"fallbacks":10000,"invalid":10001,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"change10","trial":3,"folder":"project","ms":555.9719,"hits":100424,"fallbacks":10000,"invalid":10001,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"change10","trial":4,"folder":"project","ms":494.7101,"hits":100424,"fallbacks":10000,"invalid":10001,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"change30","trial":0,"folder":"project","ms":467.3097,"hits":80424,"fallbacks":30000,"invalid":30001,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"change30","trial":1,"folder":"project","ms":443.4147,"hits":80424,"fallbacks":30000,"invalid":30001,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"change30","trial":2,"folder":"project","ms":424.1782,"hits":80424,"fallbacks":30000,"invalid":30001,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"change30","trial":3,"folder":"project","ms":410.2465,"hits":80424,"fallbacks":30000,"invalid":30001,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"change30","trial":4,"folder":"project","ms":415.3331,"hits":80424,"fallbacks":30000,"invalid":30001,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"change50","trial":0,"folder":"project","ms":471.772,"hits":60424,"fallbacks":50000,"invalid":50001,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"change50","trial":1,"folder":"project","ms":405.1994,"hits":60424,"fallbacks":50000,"invalid":50001,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"change50","trial":2,"folder":"project","ms":398.0663,"hits":60424,"fallbacks":50000,"invalid":50001,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"change50","trial":3,"folder":"project","ms":422.6738,"hits":60424,"fallbacks":50000,"invalid":50001,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"change50","trial":4,"folder":"project","ms":407.0465,"hits":60424,"fallbacks":50000,"invalid":50001,"dirs":1,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"remount","trial":0,"folder":"clone","ms":385.0161,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"remount","trial":0,"folder":"project","ms":449.7839,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"remount","trial":1,"folder":"clone","ms":431.2891,"hits":110434,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"remount","trial":1,"folder":"project","ms":394.9534,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"remount","trial":2,"folder":"clone","ms":395.9123,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"remount","trial":2,"folder":"project","ms":463.5596,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"remount","trial":3,"folder":"clone","ms":394.6526,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"remount","trial":3,"folder":"project","ms":376.9175,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"remount","trial":4,"folder":"clone","ms":485.9788,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"remount","trial":4,"folder":"project","ms":370.5133,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"rm-progress","trial":2,"ms":458.1943,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0","target":"clone","wal_before":0,"wal_after":17571832}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"source","trial":0,"folder":"project","ms":440.572,"hits":110424,"fallbacks":0,"invalid":102086,"dirs":2086,"entries":102084}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"checked","fsck":"statistics verified\nfsck (check): scanned 200000 files (268750 chunk refs, 64928 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=64928\n"}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"rm-progress","trial":0,"ms":1148.7645,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=64928","target":"project","wal_before":12083992,"wal_after":35024152}
+{"series":"progress","stage":"final","files":100000,"run":0,"phase":"empty","fsck":"statistics verified\nfsck (check): scanned 0 files (0 chunk refs, 0 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=0\n"}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"original","trial":0,"folder":"project","ms":470.7165,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"original","trial":1,"folder":"project","ms":489.3986,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"original","trial":2,"folder":"project","ms":426.8966,"hits":110439,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"original","trial":3,"folder":"project","ms":451.8024,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"original","trial":4,"folder":"project","ms":439.2546,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"original","trial":5,"folder":"project","ms":443.9231,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"cp","trial":0,"ms":904.2131,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0","target":"clone","wal_before":0,"wal_after":21918432}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"created","trial":0,"folder":"clone","ms":671.0653,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"repeat","trial":0,"folder":"clone","ms":441.5298,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change0","trial":0,"folder":"project","ms":427.3729,"hits":110434,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change0","trial":0,"folder":"clone","ms":397.7334,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change0","trial":1,"folder":"clone","ms":403.8012,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change0","trial":1,"folder":"project","ms":379.2183,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change0","trial":2,"folder":"project","ms":377.0104,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change0","trial":2,"folder":"clone","ms":379.3647,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change0","trial":3,"folder":"clone","ms":388.0872,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change0","trial":3,"folder":"project","ms":401.7106,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change0","trial":4,"folder":"project","ms":444.5404,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change0","trial":4,"folder":"clone","ms":414.743,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change0","trial":5,"folder":"clone","ms":463.0585,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change0","trial":5,"folder":"project","ms":461.02,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change10","trial":0,"folder":"project","ms":417.2371,"hits":100424,"fallbacks":10000,"invalid":10000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change10","trial":0,"folder":"clone","ms":481.563,"hits":110424,"fallbacks":0,"invalid":10000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change10","trial":1,"folder":"clone","ms":411.7724,"hits":110424,"fallbacks":0,"invalid":10000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change10","trial":1,"folder":"project","ms":455.0939,"hits":100424,"fallbacks":10000,"invalid":10000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change10","trial":2,"folder":"project","ms":421.2386,"hits":100424,"fallbacks":10000,"invalid":10000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change10","trial":2,"folder":"clone","ms":432.7238,"hits":110424,"fallbacks":0,"invalid":10000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change10","trial":3,"folder":"clone","ms":445.2564,"hits":110424,"fallbacks":0,"invalid":10000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change10","trial":3,"folder":"project","ms":400.3488,"hits":100424,"fallbacks":10000,"invalid":10000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change10","trial":4,"folder":"project","ms":428.345,"hits":100424,"fallbacks":10000,"invalid":10000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change10","trial":4,"folder":"clone","ms":388.9087,"hits":110424,"fallbacks":0,"invalid":10000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change10","trial":5,"folder":"clone","ms":445.8492,"hits":110424,"fallbacks":0,"invalid":10000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change10","trial":5,"folder":"project","ms":393.9579,"hits":100424,"fallbacks":10000,"invalid":10000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change30","trial":0,"folder":"project","ms":431.9137,"hits":80424,"fallbacks":30000,"invalid":30000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change30","trial":0,"folder":"clone","ms":398.552,"hits":110424,"fallbacks":0,"invalid":30000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change30","trial":1,"folder":"clone","ms":380.5716,"hits":110424,"fallbacks":0,"invalid":30000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change30","trial":1,"folder":"project","ms":403.5761,"hits":80424,"fallbacks":30000,"invalid":30000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change30","trial":2,"folder":"project","ms":475.3379,"hits":80424,"fallbacks":30000,"invalid":30000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change30","trial":2,"folder":"clone","ms":393.3587,"hits":110424,"fallbacks":0,"invalid":30000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change30","trial":3,"folder":"clone","ms":376.454,"hits":110424,"fallbacks":0,"invalid":30000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change30","trial":3,"folder":"project","ms":435.7091,"hits":80424,"fallbacks":30000,"invalid":30000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change30","trial":4,"folder":"project","ms":411.7597,"hits":80424,"fallbacks":30000,"invalid":30000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change30","trial":4,"folder":"clone","ms":409.7294,"hits":110424,"fallbacks":0,"invalid":30000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change30","trial":5,"folder":"clone","ms":503.1307,"hits":110424,"fallbacks":0,"invalid":30000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change30","trial":5,"folder":"project","ms":478.6317,"hits":80424,"fallbacks":30000,"invalid":30000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change50","trial":0,"folder":"project","ms":445.3598,"hits":60424,"fallbacks":50000,"invalid":50000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change50","trial":0,"folder":"clone","ms":395.9509,"hits":110424,"fallbacks":0,"invalid":50000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change50","trial":1,"folder":"clone","ms":387.4599,"hits":110424,"fallbacks":0,"invalid":50000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change50","trial":1,"folder":"project","ms":473.568,"hits":60424,"fallbacks":50000,"invalid":50000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change50","trial":2,"folder":"project","ms":503.6355,"hits":60424,"fallbacks":50000,"invalid":50000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change50","trial":2,"folder":"clone","ms":473.3041,"hits":110424,"fallbacks":0,"invalid":50000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change50","trial":3,"folder":"clone","ms":437.2155,"hits":110424,"fallbacks":0,"invalid":50000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change50","trial":3,"folder":"project","ms":471.3836,"hits":60424,"fallbacks":50000,"invalid":50000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change50","trial":4,"folder":"project","ms":486.9559,"hits":60424,"fallbacks":50000,"invalid":50000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change50","trial":4,"folder":"clone","ms":387.7444,"hits":110424,"fallbacks":0,"invalid":50000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change50","trial":5,"folder":"clone","ms":462.7536,"hits":110424,"fallbacks":0,"invalid":50000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"change50","trial":5,"folder":"project","ms":474.6451,"hits":60424,"fallbacks":50000,"invalid":50000,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"remount","trial":0,"folder":"clone","ms":382.7373,"hits":110439,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"remount","trial":0,"folder":"project","ms":402.4026,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"remount","trial":1,"folder":"clone","ms":397.9547,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"remount","trial":1,"folder":"project","ms":395.5612,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"remount","trial":2,"folder":"clone","ms":413.8785,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"remount","trial":2,"folder":"project","ms":385.4978,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"remount","trial":3,"folder":"clone","ms":395.5743,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"remount","trial":3,"folder":"project","ms":406.7794,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"remount","trial":4,"folder":"clone","ms":457.0076,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"remount","trial":4,"folder":"project","ms":437.4,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"remount","trial":5,"folder":"clone","ms":392.2276,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"remount","trial":5,"folder":"project","ms":397.9049,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"rm-progress","trial":0,"ms":481.8901,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0","target":"clone","wal_before":0,"wal_after":17736632}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"source","trial":0,"folder":"project","ms":432.8453,"hits":110424,"fallbacks":0,"invalid":102086,"dirs":2086,"entries":102084}
+{"series":"paired","stage":"final","files":100000,"run":0,"phase":"checked","fsck":"statistics verified\nfsck (check): scanned 200000 files (268750 chunk refs, 64928 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=64928\n"}
+{"series":"release","stage":"base","files":100000,"run":0,"phase":"original","trial":0,"folder":"project","ms":404.4494,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":0,"phase":"cp","trial":0,"ms":4081.5766,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0","target":"clone","wal_before":0,"wal_after":21918432}
+{"series":"release","stage":"base","files":100000,"run":0,"phase":"created","trial":0,"folder":"clone","ms":661.5495,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":0,"phase":"repeat","trial":0,"folder":"clone","ms":433.8121,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":0,"phase":"remount","trial":0,"folder":"clone","ms":481.9381,"hits":110439,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":0,"phase":"remount","trial":0,"folder":"project","ms":450.0833,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":0,"phase":"rm-progress","trial":0,"ms":893.2654,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0","target":"clone","wal_before":0,"wal_after":20002632}
+{"series":"release","stage":"base","files":100000,"run":0,"phase":"source","trial":0,"folder":"project","ms":392.8261,"hits":110424,"fallbacks":0,"invalid":102086,"dirs":2086,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":0,"phase":"checked","fsck":"statistics verified\nfsck (check): scanned 200000 files (268750 chunk refs, 64928 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=64928\n"}
+{"series":"release","stage":"base","files":100000,"run":0,"phase":"rm-progress","trial":0,"ms":1138.95,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=64928","target":"project","wal_before":13332352,"wal_after":36861672}
+{"series":"release","stage":"base","files":100000,"run":0,"phase":"empty","fsck":"statistics verified\nfsck (check): scanned 0 files (0 chunk refs, 0 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=0\n"}
+{"series":"release","stage":"final","files":100000,"run":0,"phase":"original","trial":0,"folder":"project","ms":429.0487,"hits":110449,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":0,"phase":"cp","trial":0,"ms":1178.5472,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0","target":"clone","wal_before":0,"wal_after":21918432}
+{"series":"release","stage":"final","files":100000,"run":0,"phase":"created","trial":0,"folder":"clone","ms":651.3613,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":0,"phase":"repeat","trial":0,"folder":"clone","ms":391.7992,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":0,"phase":"remount","trial":0,"folder":"clone","ms":389.2811,"hits":110429,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":0,"phase":"remount","trial":0,"folder":"project","ms":392.3799,"hits":110434,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":0,"phase":"rm-progress","trial":0,"ms":470.9007,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0","target":"clone","wal_before":0,"wal_after":16541832}
+{"series":"release","stage":"final","files":100000,"run":0,"phase":"source","trial":0,"folder":"project","ms":439.5521,"hits":110424,"fallbacks":0,"invalid":102086,"dirs":2086,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":0,"phase":"checked","fsck":"statistics verified\nfsck (check): scanned 200000 files (268750 chunk refs, 64928 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=64928\n"}
+{"series":"release","stage":"final","files":100000,"run":0,"phase":"rm-progress","trial":0,"ms":1310.4436,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=64928","target":"project","wal_before":12092232,"wal_after":35551512}
+{"series":"release","stage":"final","files":100000,"run":0,"phase":"empty","fsck":"statistics verified\nfsck (check): scanned 0 files (0 chunk refs, 0 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=0\n"}
+{"series":"release","stage":"final","files":100000,"run":1,"phase":"original","trial":0,"folder":"project","ms":449.397,"hits":110449,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":1,"phase":"cp","trial":0,"ms":1186.5925,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0","target":"clone","wal_before":0,"wal_after":21918432}
+{"series":"release","stage":"final","files":100000,"run":1,"phase":"created","trial":0,"folder":"clone","ms":619.44,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":1,"phase":"repeat","trial":0,"folder":"clone","ms":405.7113,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":1,"phase":"remount","trial":0,"folder":"clone","ms":388.3909,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":1,"phase":"remount","trial":0,"folder":"project","ms":399.0106,"hits":110439,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":1,"phase":"rm-progress","trial":0,"ms":463.4421,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0","target":"clone","wal_before":0,"wal_after":16541832}
+{"series":"release","stage":"final","files":100000,"run":1,"phase":"source","trial":0,"folder":"project","ms":385.5744,"hits":110424,"fallbacks":0,"invalid":102086,"dirs":2086,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":1,"phase":"checked","fsck":"statistics verified\nfsck (check): scanned 200000 files (268750 chunk refs, 64928 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=64928\n"}
+{"series":"release","stage":"final","files":100000,"run":1,"phase":"rm-progress","trial":0,"ms":1124.2105,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=64928","target":"project","wal_before":12092232,"wal_after":35551512}
+{"series":"release","stage":"final","files":100000,"run":1,"phase":"empty","fsck":"statistics verified\nfsck (check): scanned 0 files (0 chunk refs, 0 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=0\n"}
+{"series":"release","stage":"base","files":100000,"run":1,"phase":"original","trial":0,"folder":"project","ms":450.6197,"hits":110449,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":1,"phase":"cp","trial":0,"ms":4054.1197,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0","target":"clone","wal_before":0,"wal_after":21918432}
+{"series":"release","stage":"base","files":100000,"run":1,"phase":"created","trial":0,"folder":"clone","ms":781.7961,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":1,"phase":"repeat","trial":0,"folder":"clone","ms":617.9047,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":1,"phase":"remount","trial":0,"folder":"clone","ms":488.7883,"hits":110439,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":1,"phase":"remount","trial":0,"folder":"project","ms":387.4292,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":1,"phase":"rm-progress","trial":0,"ms":871.5291,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0","target":"clone","wal_before":0,"wal_after":20002632}
+{"series":"release","stage":"base","files":100000,"run":1,"phase":"source","trial":0,"folder":"project","ms":388.8021,"hits":110424,"fallbacks":0,"invalid":102086,"dirs":2086,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":1,"phase":"checked","fsck":"statistics verified\nfsck (check): scanned 200000 files (268750 chunk refs, 64928 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=64928\n"}
+{"series":"release","stage":"base","files":100000,"run":1,"phase":"rm-progress","trial":0,"ms":1216.7333,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=64928","target":"project","wal_before":13332352,"wal_after":36861672}
+{"series":"release","stage":"base","files":100000,"run":1,"phase":"empty","fsck":"statistics verified\nfsck (check): scanned 0 files (0 chunk refs, 0 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=0\n"}
+{"series":"release","stage":"base","files":100000,"run":2,"phase":"original","trial":0,"folder":"project","ms":497.9152,"hits":110449,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":2,"phase":"cp","trial":0,"ms":4174.5925,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0","target":"clone","wal_before":0,"wal_after":21918432}
+{"series":"release","stage":"base","files":100000,"run":2,"phase":"created","trial":0,"folder":"clone","ms":676.6273,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":2,"phase":"repeat","trial":0,"folder":"clone","ms":452.1221,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":2,"phase":"remount","trial":0,"folder":"clone","ms":495.9716,"hits":110439,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":2,"phase":"remount","trial":0,"folder":"project","ms":480.7045,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":2,"phase":"rm-progress","trial":0,"ms":964.7958,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0","target":"clone","wal_before":0,"wal_after":20002632}
+{"series":"release","stage":"base","files":100000,"run":2,"phase":"source","trial":0,"folder":"project","ms":474.7039,"hits":110424,"fallbacks":0,"invalid":102086,"dirs":2086,"entries":102084}
+{"series":"release","stage":"base","files":100000,"run":2,"phase":"checked","fsck":"statistics verified\nfsck (check): scanned 200000 files (268750 chunk refs, 64928 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=64928\n"}
+{"series":"release","stage":"base","files":100000,"run":2,"phase":"rm-progress","trial":0,"ms":1290.6232,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=64928","target":"project","wal_before":13332352,"wal_after":36861672}
+{"series":"release","stage":"base","files":100000,"run":2,"phase":"empty","fsck":"statistics verified\nfsck (check): scanned 0 files (0 chunk refs, 0 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=0\n"}
+{"series":"release","stage":"final","files":100000,"run":2,"phase":"original","trial":0,"folder":"project","ms":459.4349,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":2,"phase":"cp","trial":0,"ms":969.5817,"result":"files=100000 dirs=2085 shared_files=100000 bytes=2265600000 written_bytes=0 errors=0","target":"clone","wal_before":0,"wal_after":21918432}
+{"series":"release","stage":"final","files":100000,"run":2,"phase":"created","trial":0,"folder":"clone","ms":604.0012,"hits":0,"fallbacks":8340,"invalid":1,"dirs":1,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":2,"phase":"repeat","trial":0,"folder":"clone","ms":381.1284,"hits":0,"fallbacks":6255,"invalid":1,"dirs":1,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":2,"phase":"remount","trial":0,"folder":"clone","ms":461.3419,"hits":110424,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":2,"phase":"remount","trial":0,"folder":"project","ms":444.4088,"hits":110434,"fallbacks":0,"invalid":0,"dirs":0,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":2,"phase":"rm-progress","trial":0,"ms":518.2141,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=0","target":"clone","wal_before":0,"wal_after":16541832}
+{"series":"release","stage":"final","files":100000,"run":2,"phase":"source","trial":0,"folder":"project","ms":437.3335,"hits":110424,"fallbacks":0,"invalid":102086,"dirs":2086,"entries":102084}
+{"series":"release","stage":"final","files":100000,"run":2,"phase":"checked","fsck":"statistics verified\nfsck (check): scanned 200000 files (268750 chunk refs, 64928 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=64928\n"}
+{"series":"release","stage":"final","files":100000,"run":2,"phase":"rm-progress","trial":0,"ms":1147.7409,"result":"files=100000 dirs=2085 bytes=2265600000 overlay_bytes=0 released_chunks=64928","target":"project","wal_before":12092232,"wal_after":35551512}
+{"series":"release","stage":"final","files":100000,"run":2,"phase":"empty","fsck":"statistics verified\nfsck (check): scanned 0 files (0 chunk refs, 0 stored chunks)\n  missing_chunks=0 corrupt_chunks=0 mismatched_refcounts=0 orphan_chunks=0 pack_accounting_diffs=0\n  verified_chunks=0\n"}
+{"series":"daily","run":0,"phase":"daily","trial":0,"variant":"base","create":390.6841,"open_read":252.0977,"read4k":34.4612,"write4k":26.2507,"overlay_cp":166.7883}
+{"series":"daily","run":0,"phase":"daily","trial":0,"variant":"candidate","create":488.5276,"open_read":346.5463,"read4k":41.7076,"write4k":28.4118,"overlay_cp":143.3337}
+{"series":"daily","run":0,"phase":"daily","trial":1,"variant":"candidate","create":443.554,"open_read":283.2973,"read4k":36.1716,"write4k":40.6565,"overlay_cp":173.5624}
+{"series":"daily","run":0,"phase":"daily","trial":1,"variant":"base","create":403.9486,"open_read":252.3029,"read4k":33.6583,"write4k":27.2165,"overlay_cp":155.7551}
+{"series":"daily","run":0,"phase":"daily","trial":2,"variant":"base","create":513.7793,"open_read":291.2708,"read4k":33.5865,"write4k":25.9871,"overlay_cp":256.6696}
+{"series":"daily","run":0,"phase":"daily","trial":2,"variant":"candidate","create":479.1882,"open_read":269.6269,"read4k":32.9202,"write4k":23.8987,"overlay_cp":123.539}
+{"series":"daily","run":0,"phase":"daily","trial":3,"variant":"candidate","create":427.4598,"open_read":299.5881,"read4k":35.1531,"write4k":25.4965,"overlay_cp":170.5642}
+{"series":"daily","run":0,"phase":"daily","trial":3,"variant":"base","create":479.8351,"open_read":313.2923,"read4k":45.8443,"write4k":29.9299,"overlay_cp":195.2406}
+{"series":"daily","run":0,"phase":"daily","trial":4,"variant":"base","create":405.3507,"open_read":302.5255,"read4k":44.1606,"write4k":28.0633,"overlay_cp":166.6344}
+{"series":"daily","run":0,"phase":"daily","trial":4,"variant":"candidate","create":394.4343,"open_read":250.1619,"read4k":36.7466,"write4k":26.506,"overlay_cp":146.4013}
+{"series":"daily","run":0,"phase":"daily","trial":5,"variant":"candidate","create":472.1877,"open_read":230.3078,"read4k":35.2988,"write4k":26.2454,"overlay_cp":127.0374}
+{"series":"daily","run":0,"phase":"daily","trial":5,"variant":"base","create":409.9164,"open_read":236.9338,"read4k":33.5228,"write4k":24.1619,"overlay_cp":162.0368}
+{"series":"daily","run":0,"phase":"daily","trial":6,"variant":"base","create":455.0971,"open_read":293.0295,"read4k":33.5377,"write4k":22.8008,"overlay_cp":184.8699}
+{"series":"daily","run":0,"phase":"daily","trial":6,"variant":"candidate","create":415.906,"open_read":246.8069,"read4k":32.4259,"write4k":25.2721,"overlay_cp":139.0687}
+{"series":"daily","run":0,"phase":"daily","trial":7,"variant":"candidate","create":476.6087,"open_read":273.2619,"read4k":36.7666,"write4k":23.5067,"overlay_cp":178.9765}
+{"series":"daily","run":0,"phase":"daily","trial":7,"variant":"base","create":456.4236,"open_read":296.2359,"read4k":49.8171,"write4k":28.7102,"overlay_cp":185.8657}
+{"series":"daily","run":1,"phase":"daily","trial":0,"variant":"base","create":515.8169,"open_read":396.5713,"read4k":42.776,"write4k":50.5156,"overlay_cp":218.4614}
+{"series":"daily","run":1,"phase":"daily","trial":0,"variant":"candidate","create":925.0723,"open_read":384.9983,"read4k":42.9499,"write4k":27.5297,"overlay_cp":158.2256}
+{"series":"daily","run":1,"phase":"daily","trial":1,"variant":"candidate","create":571.1104,"open_read":344.5558,"read4k":42.6715,"write4k":27.7688,"overlay_cp":168.901}
+{"series":"daily","run":1,"phase":"daily","trial":1,"variant":"base","create":418.1618,"open_read":242.7584,"read4k":60.6215,"write4k":33.62,"overlay_cp":221.4288}
+{"series":"daily","run":1,"phase":"daily","trial":2,"variant":"base","create":549.7861,"open_read":393.0061,"read4k":43.2436,"write4k":28.1763,"overlay_cp":188.9232}
+{"series":"daily","run":1,"phase":"daily","trial":2,"variant":"candidate","create":413.7406,"open_read":331.3108,"read4k":48.3845,"write4k":30.068,"overlay_cp":191.4593}
+{"series":"daily","run":1,"phase":"daily","trial":3,"variant":"candidate","create":767.1795,"open_read":323.6924,"read4k":44.9845,"write4k":29.8998,"overlay_cp":130.755}
+{"series":"daily","run":1,"phase":"daily","trial":3,"variant":"base","create":439.3795,"open_read":258.6861,"read4k":33.8169,"write4k":27.2206,"overlay_cp":185.2482}
+{"series":"daily","run":1,"phase":"daily","trial":4,"variant":"base","create":420.1599,"open_read":303.5662,"read4k":27.3421,"write4k":24.6438,"overlay_cp":170.4725}
+{"series":"daily","run":1,"phase":"daily","trial":4,"variant":"candidate","create":389.6898,"open_read":271.7042,"read4k":39.7842,"write4k":25.736,"overlay_cp":153.1399}
+{"series":"daily","run":1,"phase":"daily","trial":5,"variant":"candidate","create":442.2111,"open_read":246.9525,"read4k":33.8346,"write4k":24.2226,"overlay_cp":156.6602}
+{"series":"daily","run":1,"phase":"daily","trial":5,"variant":"base","create":457.5679,"open_read":212.5047,"read4k":35.5993,"write4k":25.1245,"overlay_cp":185.9615}
+{"series":"daily","run":1,"phase":"daily","trial":6,"variant":"base","create":521.1377,"open_read":324.9512,"read4k":44.7171,"write4k":25.4078,"overlay_cp":161.6639}
+{"series":"daily","run":1,"phase":"daily","trial":6,"variant":"candidate","create":437.7085,"open_read":246.398,"read4k":34.8298,"write4k":24.1848,"overlay_cp":133.6535}
+{"series":"daily","run":1,"phase":"daily","trial":7,"variant":"candidate","create":484.4578,"open_read":282.8793,"read4k":41.648,"write4k":50.2324,"overlay_cp":178.3552}
+{"series":"daily","run":1,"phase":"daily","trial":7,"variant":"base","create":437.0608,"open_read":325.933,"read4k":51.4024,"write4k":43.1308,"overlay_cp":236.4063}
+{"series":"daily","run":1,"phase":"daily","trial":8,"variant":"base","create":635.1637,"open_read":246.8545,"read4k":33.3809,"write4k":34.509,"overlay_cp":188.8741}
+{"series":"daily","run":1,"phase":"daily","trial":8,"variant":"candidate","create":400.7925,"open_read":247.1659,"read4k":34.4033,"write4k":30.7804,"overlay_cp":168.4456}
+{"series":"daily","run":1,"phase":"daily","trial":9,"variant":"candidate","create":500.1682,"open_read":393.9548,"read4k":47.4444,"write4k":32.3725,"overlay_cp":195.8883}
+{"series":"daily","run":1,"phase":"daily","trial":9,"variant":"base","create":456.2445,"open_read":334.7362,"read4k":48.6615,"write4k":38.2885,"overlay_cp":192.3615}
+{"series":"daily","run":1,"phase":"daily","trial":10,"variant":"base","create":498.9137,"open_read":414.3713,"read4k":43.1141,"write4k":37.4109,"overlay_cp":204.4163}
+{"series":"daily","run":1,"phase":"daily","trial":10,"variant":"candidate","create":525.035,"open_read":382.0957,"read4k":45.109,"write4k":32.6654,"overlay_cp":175.4966}
+{"series":"daily","run":1,"phase":"daily","trial":11,"variant":"candidate","create":494.2125,"open_read":390.8421,"read4k":42.1256,"write4k":29.2649,"overlay_cp":167.1247}
+{"series":"daily","run":1,"phase":"daily","trial":11,"variant":"base","create":572.2665,"open_read":413.0003,"read4k":43.7172,"write4k":29.447,"overlay_cp":222.7363}
+{"series":"flush","variant":"candidate","trial":1,"mode":"resident","volume":true,"small_ms":977.1961,"fsync_ms":41.758,"loose_ms":923.5082,"stream_ms":58.988,"volume_ms":113.6774,"umount_ms":99.8213}
+{"series":"flush","variant":"base","trial":1,"mode":"resident","volume":true,"small_ms":881.0383,"fsync_ms":44.3751,"loose_ms":732.2225,"stream_ms":55.4724,"volume_ms":102.749,"umount_ms":116.407}
+{"series":"flush","variant":"base","trial":1,"mode":"resident","volume":false,"small_ms":1252.4134,"fsync_ms":125.2979,"loose_ms":729.8431,"stream_ms":55.9167,"umount_ms":233.6706}
+{"series":"flush","variant":"candidate","trial":1,"mode":"resident","volume":false,"small_ms":1115.9934,"fsync_ms":43.5566,"loose_ms":808.1029,"stream_ms":52.3162,"umount_ms":237.4375}
+{"series":"flush","variant":"base","trial":2,"mode":"resident","volume":true,"small_ms":1059.3012,"fsync_ms":95.3405,"loose_ms":791.8643,"stream_ms":55.5592,"volume_ms":177.7317,"umount_ms":149.823}
+{"series":"flush","variant":"candidate","trial":2,"mode":"resident","volume":true,"small_ms":1130.0608,"fsync_ms":44.6745,"loose_ms":827.8952,"stream_ms":53.7773,"volume_ms":119.6884,"umount_ms":109.5121}
+{"series":"flush","variant":"candidate","trial":2,"mode":"resident","volume":false,"small_ms":989.9784,"fsync_ms":37.6196,"loose_ms":726.9125,"stream_ms":69.2481,"umount_ms":204.0886}
+{"series":"flush","variant":"base","trial":2,"mode":"resident","volume":false,"small_ms":1070.1971,"fsync_ms":48.777,"loose_ms":816.2486,"stream_ms":61.5744,"umount_ms":220.3596}
+{"series":"flush","variant":"candidate","trial":3,"mode":"resident","volume":true,"small_ms":914.6867,"fsync_ms":41.2755,"loose_ms":665.7224,"stream_ms":52.9457,"volume_ms":156.8332,"umount_ms":114.0977}
+{"series":"flush","variant":"base","trial":3,"mode":"resident","volume":true,"small_ms":1001.9433,"fsync_ms":46.5957,"loose_ms":858.2448,"stream_ms":54.1862,"volume_ms":108.8664,"umount_ms":144.0571}
+{"series":"flush","variant":"base","trial":3,"mode":"resident","volume":false,"small_ms":987.4541,"fsync_ms":44.9908,"loose_ms":801.4764,"stream_ms":53.556,"umount_ms":232.137}
+{"series":"flush","variant":"candidate","trial":3,"mode":"resident","volume":false,"small_ms":1037.4417,"fsync_ms":41.1826,"loose_ms":711.0022,"stream_ms":50.6069,"umount_ms":216.2335}
