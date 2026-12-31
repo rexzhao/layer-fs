@@ -111,6 +111,20 @@ pub fn online(_: &Path, _: &str, _: &str, _: u64) -> Result<(), String> {
 mod tests {
     use fs_dedup::store::rename_destination as destination;
 
+    #[test]
+    fn main_window_can_invoke_rename() {
+        use tauri::ipc::Origin;
+
+        let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let acl = context.runtime_authority_mut();
+        let allowed = |window| {
+            acl.resolve_access("rename_store_path", window, window, &Origin::Local)
+                .is_some()
+        };
+        assert!(allowed("main"));
+        assert!(!allowed("other"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn native_rename_refuses_replacement_stale_ids_and_exclusive_handles() {

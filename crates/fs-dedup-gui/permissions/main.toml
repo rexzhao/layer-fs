@@ -22,6 +22,7 @@ commands.allow = [
   "check_store_path",
   "copy_store_path",
   "delete_store_path",
+  "rename_store_path",
   "manage_cache",
   "run_dedup",
   "run_gc",
